@@ -11,7 +11,8 @@
 //! `coeffs.rs`, which generate.py writes.
 
 mod coeffs;
-mod ffi;
+#[doc(hidden)]
+pub mod ffi; // public only so the Rust tests can call the plugin through its C ABI
 mod kernel;
 
 use std::ffi::{CString, c_char, c_int, c_ulong, c_void};

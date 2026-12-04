@@ -4,6 +4,13 @@ Position-based PipeWire "Master" for this machine: apps play into 35 named posit
 
 Keep this file current: update it in the same commit as any change it describes, and delete lines that go stale.
 
+## v2 in progress: runtime HRTF for any layout
+
+`docs/plan-v2.md` is the approved plan and the source of truth for v2: DTS-style headphones / speakers with virtual speakers / pass-through per device, any layout, HRTF from SOFA at runtime, objects with distance and Doppler, psychoacoustics across rates and bit depths. Its milestones are M0–M8; commits, tags and live installs happen only after asking the user.
+
+- Done: M0 (facts verified on 1.6.12, notes, crate testable from Rust, zero-allocation test harness).
+- Next: M1a (worker and swap, settings, runtime AllRAD + VBAP, 35 outputs, 1:1 beds, LFE routing, soft limiter).
+
 ## How it runs
 
 - `generate.py` computes the matrices, writes `matrix-plugin/src/coeffs.rs`, builds the Rust LADSPA plugin, installs it to `~/.local/lib/ladspa/master-ambisonics.so`, and writes the PipeWire config and the WirePlumber script. Those live files are build outputs: change `generate.py` and rerun it.
@@ -15,14 +22,14 @@ Keep this file current: update it in the same commit as any change it describes,
 ## Applying a change
 
 1. Edit `generate.py` or `matrix-plugin/`.
-2. Build both kernels into a scratch target dir (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, and `cargo build --release --features intrinsics`) and run `python3 -I tests/check_plugin.py <built .so>` on each. Every check passes before anything is installed.
+2. In `matrix-plugin/`, run `cargo test` and `RUSTFLAGS="-C target-cpu=native" cargo test --release` (includes `tests/no_alloc.rs`: `run()` must make zero allocator calls). Build both kernels into a scratch target dir (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, and `cargo build --release --features intrinsics`) and run `python3 -I tests/check_plugin.py <built .so>` on each. Every check passes before anything is installed.
 3. Ask the user before applying: the restart cuts their audio.
 4. Copy the live files (PipeWire config, Lua script, installed `.so`) somewhere safe, run `python3 generate.py` (`--intrinsics` for the AVX2 kernel), then `systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service`.
 5. Verify live: no errors in `journalctl --user -u pipewire -u wireplumber`; `pw-link -l` shows both `.output` nodes linked to the device; both `Layout` controls match the device (`pw-dump`); cost with `pw-top -b`; `python3 -I tests/check_recording.py` while something plays into the Master.
 
 ## Decisions (the user's; they stand until the user changes them)
 
-- Plugin in Rust, LADSPA interface declared by hand, no crates.
+- Plugin in Rust, LADSPA interface declared by hand. Crates: only rustfft + realfft for v2's FFTs (the user chose "most efficient, zero allocations"); everything else hand-written.
 - Two kernels: the default is the portable one, auto-vectorized for this CPU (`-C target-cpu=native`); `--intrinsics` builds hand-written AVX2/FMA with a runtime CPU check.
 - The plugin is installed on the system drive because `/mnt/CachyOS-data` mounts with `nofail` and PipeWire loads the plugin at login.
 - Both modules carry `flags = [ nofail ]`: if the plugin fails to load, PipeWire starts without the Master.
@@ -41,6 +48,11 @@ Keep this file current: update it in the same commit as any change it describes,
 - A `context.modules` entry that fails to load stops PipeWire unless it has `nofail`.
 - `generate.py` replaces the installed `.so` by atomic rename; the running PipeWire keeps its mapped copy until restart.
 - Block lengths vary (min-quantum 32, quantum-limit 8192); the plugin handles partial tiles.
+- Plugin instances are short-lived: `impl_deactivate` cleans up every instance on suspend (Format cleared) and on rate change, and `impl_activate` creates new ones (`filter-graph.c`). A pause only calls `deactivate` then `activate` on the same instance (`impl_reset`). Anything expensive must be cached outside the instance.
+- Props write control ports directly from the main thread with no lock (`port_set_control_value`), while `run()` may be reading them on the data thread.
+- A LADSPA output control port named `latency` is added to the graph's latency (`plugin_ladspa.c:134`), but only read in `impl_activate`: a change is reported after the next activation.
+- The WirePlumber Lua sandbox (`sandbox.lua` inside `libwireplumber-module-lua-scripting.so`) exposes `table string math package utf8 debug coroutine` and only `os.clock/difftime/time/date/getenv`: no `io`, so scripts can't read or write files. `State(name)` keyfiles in `~/.local/state/wireplumber/` are the way to persist.
+- When PipeWire converts float to an integer device format it hard-clips (`SPA_CLAMPF` in `audioconvert/fmt-ops.h`). Its dither methods: `none rectangular triangular triangular-hf wannamaker3 shaped5`; all device outputs here had `none` on 2026-12-05.
 
 ## Baseline (v1.0.0: quantum 1024 at 48 kHz, Brave stereo, Sound Blaster X4 7.1)
 
@@ -51,5 +63,9 @@ Keep this file current: update it in the same commit as any change it describes,
 ## Open items
 
 - Layout switching was tested live on 2026-12-04 (v1.0.1). With the built-in stereo output (`alsa_output.pci-0000_80_1f.3.analog-stereo`, volume 150%) as the default, the Master and Master Ambisonics moved to it and switched to stereo. `tests/check_recording.py` matched the stereo mix (FL = 0.8450·L + 0.1594·R) to -136 dB. Switching back to `master_position` returned both to 7.1 on the Sound Blaster. Changing the default output interrupts the user's listening; ask first.
-- Untested live: an app playing Ambisonics into Master Ambisonics, the brief misrouting at login.
+- Feeding Master Ambisonics from mpv was tested live on 2026-12-04 with a 4-channel AmbiX-style WAV (independent noise per channel) on the Sound Blaster 7.1:
+  - `mpv --audio-device=pipewire/master_ambisonics --audio-channels=na-na-na-na <file>` (one `na` per channel) works. mpv's PipeWire output labels the channels AUX0–AUX3, each reached the matching sink input bit-exact, and the output matched the 7.1 decoder to -146 dB.
+  - Without `--audio-channels`, it fails. mpv reads an unlabelled 4-channel file as 4.0 speakers, PipeWire mixes that down to stereo, and the two channels land on AUX0/AUX1, scrambling the scene.
+- Untested live: Ambisonics above 1st order through mpv (more `na` channels), the brief misrouting at login.
+- After the 2026-12-04 21:36 restart, the built-in card shows as `...HiFi__Speaker__sink` plus HDMI sinks instead of `...analog-stereo`; the Master works the same.
 - Brave opens a 2-channel stream although the PulseAudio default is 7.1 (`~/.config/pipewire/pipewire-pulse.conf.d/60-default-7.1.conf`, added for a Cider surround attempt). Not investigated.

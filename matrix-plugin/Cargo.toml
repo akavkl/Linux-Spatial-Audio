@@ -6,7 +6,7 @@ description = "LADSPA matrix plugins for the PipeWire Master: 35 positions -> 7t
 publish = false
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]   # rlib: lets `cargo test` call the plugin through its C ABI
 
 [features]
 # Hand-written AVX2/FMA kernel with a runtime CPU check and a portable fallback.
