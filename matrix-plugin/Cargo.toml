@@ -1,0 +1,21 @@
+[package]
+name = "master-ambisonics"
+version = "1.0.0"
+edition = "2024"
+description = "LADSPA matrix plugins for the PipeWire Master: 35 positions -> 7th-order Ambisonics -> speakers"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Hand-written AVX2/FMA kernel with a runtime CPU check and a portable fallback.
+# Without it, the portable kernel is auto-vectorized for the CPU given in
+# RUSTFLAGS (generate.py builds with -C target-cpu=native).
+intrinsics = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
