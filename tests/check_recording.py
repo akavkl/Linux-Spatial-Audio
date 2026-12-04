@@ -11,7 +11,7 @@ set to, records both for a few seconds, and prints:
   - the same with left and right swapped in the prediction, as a control that
     the test can see a swap.
 
-usage: python3 -I tests/check_recording.py [seconds]   (default 5)
+usage: python3 -I tests/check_recording.py [seconds]   (default 6)
 """
 import array
 import json
@@ -20,11 +20,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import generate as g  # noqa: E402
 
-SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 5.0
+SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 6.0
 RATE = 48000
 NAMES = [n for n, _, _ in g.POSITIONS]
 
@@ -51,16 +52,42 @@ print("Master plays into %s (%s), layout %s" % (dev["node.name"], " ".join(dev_p
 
 
 # ---------------------------------------------------------------- record
-def record(target, positions, path):
+# The recorders link themselves to the exact monitor ports (node.autoconnect =
+# false): with --target, WirePlumber puts the Master in front of a recorder
+# aimed at the default device, so it would record the Master's input instead.
+def record(name, positions, path):
     return subprocess.Popen(
         ["timeout", str(SECONDS), "pw-record", "-a", "--format", "f32", "--rate", str(RATE),
          "--channels", str(len(positions)), "--channel-map", ",".join(positions),
-         "--target", target, "-P", "{ stream.capture.sink = true }", path])
+         "-P", "{ stream.capture.sink = true node.autoconnect = false node.name = %s }" % name, path])
+
+
+def input_ports(name):
+    out = subprocess.run(["pw-link", "-i"], capture_output=True, text=True).stdout
+    return sum(1 for line in out.splitlines() if line.startswith(name + ":input_"))
+
+
+def link(src, dst):
+    for _ in range(5):
+        if subprocess.run(["pw-link", src, dst], capture_output=True).returncode == 0:
+            return
+        time.sleep(0.1)
+    sys.exit("could not link %s -> %s" % (src, dst))
 
 
 tmp = tempfile.mkdtemp(prefix="master-check-")
 in_path, out_path = os.path.join(tmp, "master_in.raw"), os.path.join(tmp, "device_out.raw")
-procs = [record("master_position", NAMES, in_path), record(dev["node.name"], dev_pos, out_path)]
+rec_in, rec_out = "master_check_in.%d" % os.getpid(), "master_check_out.%d" % os.getpid()
+procs = [record(rec_in, NAMES, in_path), record(rec_out, dev_pos, out_path)]
+for _ in range(50):
+    if input_ports(rec_in) == len(NAMES) and input_ports(rec_out) == len(dev_pos):
+        break
+    time.sleep(0.1)
+time.sleep(0.3)
+for p in NAMES:
+    link("master_position:monitor_" + p, "%s:input_%s" % (rec_in, p))
+for p in dev_pos:
+    link("%s:monitor_%s" % (dev["node.name"], p), "%s:input_%s" % (rec_out, p))
 for p in procs:
     p.wait()
 
@@ -129,7 +156,8 @@ def predict(swap=False):
 
 pred = predict()
 
-# Align the recordings: coarse on 64-sample block energy, then sample-exact.
+# Align the recordings (they start up to ~0.5 s apart): coarse on 64-sample
+# block energy within +-1 s, then sample-exact.
 B = 64
 
 
@@ -138,13 +166,13 @@ def env(x):
 
 
 ep, em = env(pred[0]), env(yout[0])
-best = max(range(-150, 151), key=lambda L: sum(ep[k] * em[k + L] for k in range(200, min(len(ep), len(em)) - 200)
+best = max(range(-750, 751), key=lambda L: sum(ep[k] * em[k + L] for k in range(200, min(len(ep), len(em)) - 200)
                                                  if 0 <= k + L < len(em)))
 seg = range(RATE, RATE + 16384)
 lag = max(range(best * B - 2 * B, best * B + 2 * B + 1),
           key=lambda L: sum(pred[0][k] * yout[0][k + L] for k in seg))
 print("\ndevice recording offset vs Master recording: %d samples" % lag)
-a, b = 12000, min(n_in, n_out - lag) - 12000
+a, b = max(12000, 12000 - lag), min(n_in, n_out - lag) - 12000
 
 
 def compare(pr, label):

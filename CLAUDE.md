@@ -37,6 +37,7 @@ Keep this file current: update it in the same commit as any change it describes,
 - filter-graph passes no config to LADSPA plugins, so the matrices are compiled in.
 - Smart filters with the same target form one serial chain. A non-smart filter's output stream gets that chain inserted in front of its target. A stream with a defined target (property or `default` metadata) skips smart filters that have no `filter.smart.target` (`/usr/share/wireplumber/scripts/lib/filter-utils.lua`, `linking/get-filter-from-target.lua`).
 - The default sink is `master_position` itself, so the Master's device is the node its output links to.
+- A recorder aimed at the default device (`pw-record --target <device>` with `stream.capture.sink`) gets the Master inserted in front of it and records the Master's input. To measure a device's output, create the recorder with `node.autoconnect = false` and link it to the device's `monitor_*` ports with `pw-link`, as `tests/check_recording.py` does.
 - A `context.modules` entry that fails to load stops PipeWire unless it has `nofail`.
 - `generate.py` replaces the installed `.so` by atomic rename; the running PipeWire keeps its mapped copy until restart.
 - Block lengths vary (min-quantum 32, quantum-limit 8192); the plugin handles partial tiles.
@@ -49,5 +50,6 @@ Keep this file current: update it in the same commit as any change it describes,
 
 ## Open items
 
-- Untested live: layout switching when the Master's device changes (needs switching the user's output device; ask first), an app playing Ambisonics into Master Ambisonics, the brief misrouting at login.
+- Layout switching was tested live on 2026-12-04 (v1.0.1). With the built-in stereo output (`alsa_output.pci-0000_80_1f.3.analog-stereo`, volume 150%) as the default, the Master and Master Ambisonics moved to it and switched to stereo. `tests/check_recording.py` matched the stereo mix (FL = 0.8450·L + 0.1594·R) to -136 dB. Switching back to `master_position` returned both to 7.1 on the Sound Blaster. Changing the default output interrupts the user's listening; ask first.
+- Untested live: an app playing Ambisonics into Master Ambisonics, the brief misrouting at login.
 - Brave opens a 2-channel stream although the PulseAudio default is 7.1 (`~/.config/pipewire/pipewire-pulse.conf.d/60-default-7.1.conf`, added for a Cider surround attempt). Not investigated.
