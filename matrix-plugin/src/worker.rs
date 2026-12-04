@@ -1,0 +1,139 @@
+//! The worker thread: builds render sets off the audio thread and hands them
+//! over without locks.
+//!
+//! - The worker publishes a new set with `pending.swap(new)`. A non-null old
+//!   value was never seen by the audio thread, so the worker frees it.
+//! - `run()` takes `pending` only when no crossfade is running and `retired` is
+//!   empty, crossfades from its current set, then stores the old set in
+//!   `retired`. Only the worker frees it: the audio thread never frees memory.
+//! - The worker wakes when `run()` sees the `Serial` control change (unpark),
+//!   and every second to notice hand edits of the settings files (mtime).
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::config::{self, Config};
+use crate::design::{self, Design, Kind};
+use crate::kernel::Plan;
+use crate::positions::{NAMES, N_POS};
+
+/// One design plus the per-instance state needed to render it.
+pub struct RenderSet {
+    pub design: Arc<Design>,
+    /// The configuration serial it was built for (reported on `Applied`).
+    pub serial: u32,
+    pub plan: Plan,
+    /// The active-input mask `plan` was built for.
+    pub plan_key: Option<u64>,
+}
+
+impl RenderSet {
+    pub fn boxed(design: Arc<Design>, serial: u32, n_in: usize) -> *mut RenderSet {
+        Box::into_raw(Box::new(RenderSet { design, serial, plan: Plan::with_capacity(n_in, N_POS), plan_key: None }))
+    }
+}
+
+/// Frees a set made by `RenderSet::boxed`. Never called on the audio thread.
+///
+/// # Safety
+/// `p` is null or came from `RenderSet::boxed` and is not used afterwards.
+pub unsafe fn free(p: *mut RenderSet) {
+    if !p.is_null() {
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+pub struct Shared {
+    pub kind: Kind,
+    pub label: &'static str,
+    pub pending: AtomicPtr<RenderSet>,
+    pub retired: AtomicPtr<RenderSet>,
+    /// Latest `Serial` control value seen by `run()`.
+    pub requested: AtomicU32,
+    pub shutdown: AtomicBool,
+}
+
+impl Shared {
+    pub fn new(kind: Kind, label: &'static str, serial: u32) -> Shared {
+        Shared {
+            kind,
+            label,
+            pending: AtomicPtr::new(ptr::null_mut()),
+            retired: AtomicPtr::new(ptr::null_mut()),
+            requested: AtomicU32::new(serial),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+}
+
+/// The design for a configuration; a panic while computing it becomes an error.
+pub fn build(kind: Kind, cfg: &Config) -> Result<Arc<Design>, String> {
+    catch_unwind(AssertUnwindSafe(|| design::get(kind, cfg))).map_err(|e| {
+        e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "panic while building the design".to_string())
+    })
+}
+
+pub fn spawn(shared: Arc<Shared>, built_serial: u32) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new().name(format!("spatial-{}", shared.label)).spawn(move || {
+        let mut last_serial = built_serial;
+        let mut last_stamps = config::stamps();
+        loop {
+            thread::park_timeout(Duration::from_secs(1));
+            if shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            unsafe { free(shared.retired.swap(ptr::null_mut(), Ordering::AcqRel)) };
+            let serial = shared.requested.load(Ordering::Acquire);
+            let stamps = config::stamps();
+            if serial == last_serial && stamps == last_stamps {
+                continue;
+            }
+            last_serial = serial;
+            last_stamps = stamps;
+            let cfg = Config::load();
+            match build(shared.kind, &cfg) {
+                Ok(d) => {
+                    write_status(shared.label, &cfg, Some(&d), None);
+                    let set = RenderSet::boxed(d, cfg.serial, shared.kind.n_in());
+                    unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
+                }
+                Err(e) => write_status(shared.label, &cfg, None, Some(&e)),
+            }
+        }
+    })
+}
+
+/// `$XDG_RUNTIME_DIR/spatial-audio/<label>.status`, replaced atomically.
+pub fn write_status(label: &str, cfg: &Config, d: Option<&Design>, error: Option<&str>) {
+    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else { return };
+    let dir = std::path::Path::new(&dir).join("spatial-audio");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut s = format!(
+        "plugin={label}\nserial={}\ndevice={}\npositions={}\nmode={}\n",
+        cfg.serial,
+        cfg.device,
+        cfg.position_names(),
+        cfg.mode.name()
+    );
+    if let Some(d) = d {
+        let live: Vec<&str> = (0..N_POS).filter(|i| d.live >> i & 1 != 0).map(|i| NAMES[i]).collect();
+        s += &format!("rendering={}\noutputs={}\nlatency_samples={}\n", d.rendering, live.join(","), d.latency);
+        let imag: Vec<String> = d.imaginary.iter().map(|(a, e)| format!("{a}:{e}")).collect();
+        s += &format!("imaginary={}\n", imag.join(","));
+    }
+    for w in &cfg.warnings {
+        s += &format!("warning={w}\n");
+    }
+    if let Some(e) = error {
+        s += &format!("error={e}\n");
+    }
+    let tmp = dir.join(format!("{label}.status.tmp"));
+    if std::fs::write(&tmp, s).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(format!("{label}.status")));
+    }
+}

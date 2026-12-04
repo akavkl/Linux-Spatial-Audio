@@ -8,8 +8,16 @@ Keep this file current: update it in the same commit as any change it describes,
 
 `docs/plan-v2.md` is the approved plan and the source of truth for v2: DTS-style headphones / speakers with virtual speakers / pass-through per device, any layout, HRTF from SOFA at runtime, objects with distance and Doppler, psychoacoustics across rates and bit depths. Its milestones are M0–M8; commits, tags and live installs happen only after asking the user.
 
-- Done: M0 (facts verified on 1.6.12, notes, crate testable from Rust, zero-allocation test harness).
-- Next: M1a (worker and swap, settings, runtime AllRAD + VBAP, 35 outputs, 1:1 beds, LFE routing, soft limiter).
+- Done: M0 (facts verified on 1.6.12, notes, crate testable from Rust, zero-allocation test harness); M1a (on branch `v2`, not installed: worker + lock-free swap + 20 ms crossfade, config files + `Serial`/`Applied`/`latency` ports, runtime AllRAD + VBAP for any layout, 35 outputs, 1:1 beds, LFE routing, linked soft limiter).
+- Next: M1b (WirePlumber script v2 writing the active-device file, `spatial-audio` CLI, PipeWire config for the v2 ports, live install after asking).
+- While v2 is unfinished, the installed setup is v1 (`main`, v1.0.1); "How it runs" below describes v1. On `v2`, `generate.py` only does `--check` and `--build`; installing comes back with M1b.
+
+Decisions made while building M1a (beyond the plan's wording):
+- Imaginary speakers: one at each pole unless a real speaker is within 20°; horizontal gaps wider than 120° get evenly spaced ones (`ceil(gap/120) - 1`). A horizontal one hands its share only to real hull neighbours within 15° of the horizon (if any; poles to all), and every pan is renormalised to unit power. Without this, panned beds came out up to +2.9 dB loud and a back source leaked into height speakers.
+- Silent outputs are cleared every block, not once per buffer: PipeWire's output buffers rotate and nothing guarantees they keep earlier zeros (a "clear once" cache failed the C-ABI check).
+- The limiter tracks attenuation (1 - gain) and decays it multiplicatively; adding small release steps to a gain near 1.0 stalls in f32 just below unity, so audio after limiting would never be bit-exact again.
+- Known limit: each plugin limits its own outputs; if Master, Master Ambisonics (and later Master Objects) all play loud into one device, their sum can still exceed full scale in PipeWire's mix.
+- Speed (P-core, 1024 samples, 48 kHz): `master` on 7.1: stereo stream 3.2 µs, 7.1 stream 3.4 µs, all 35 positions 13.7 µs; `master_decoder` 7.1 with 64 channels 8.5 µs.
 
 ## How it runs
 

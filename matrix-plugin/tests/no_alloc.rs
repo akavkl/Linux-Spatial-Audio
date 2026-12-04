@@ -1,12 +1,16 @@
 //! The audio thread must never allocate or free: `run()` is called on
 //! PipeWire's real-time data thread. A counting global allocator records every
 //! allocation, reallocation and free made while `track()` is active on the
-//! current thread, and each test drives `run()` through the cases that change
-//! the plugin's internal state.
+//! current thread (the plugin's worker thread is not tracked: it is allowed to
+//! allocate). Each test drives `run()` through block-length changes, silence
+//! patterns and configuration changes, which make the worker build new
+//! designs and `run()` crossfade to them.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use master_ambisonics::{ffi, ladspa_descriptor};
 
@@ -45,8 +49,8 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// Runs `f` with allocation tracking on and returns how many allocator
-/// events it caused on this thread.
+/// Runs `f` with allocation tracking on and returns how many allocator calls
+/// it made on this thread.
 fn track(f: impl FnOnce()) -> usize {
     let before = EVENTS.load(Ordering::Relaxed);
     TRACKING.with(|t| t.set(true));
@@ -57,12 +61,35 @@ fn track(f: impl FnOnce()) -> usize {
 
 const MAX_N: usize = 8192;
 
+/// Points the plugin at private config files (never the user's real ones).
+fn config_dir() -> std::path::PathBuf {
+    static INIT: Once = Once::new();
+    let dir = std::env::temp_dir().join(format!("spatial-audio-test-{}", std::process::id()));
+    INIT.call_once(|| {
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe {
+            std::env::set_var("SPATIAL_AUDIO_CONFIG", dir.join("active"));
+            std::env::set_var("SPATIAL_AUDIO_SETTINGS", dir.join("settings.ini"));
+            std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        }
+        std::fs::write(dir.join("settings.ini"), "[global]\nmode = auto\n").unwrap();
+        write_active(&dir, 1, "FL,FR,FC,LFE,RL,RR,SL,SR");
+    });
+    dir
+}
+
+fn write_active(dir: &std::path::Path, serial: u32, positions: &str) {
+    let tmp = dir.join("active.tmp");
+    std::fs::write(&tmp, format!("[spatial-audio-active]\nserial={serial}\ndevice=test\npositions={positions}\ntype=speakers\n")).unwrap();
+    std::fs::rename(tmp, dir.join("active")).unwrap();
+}
+
 /// One plugin instance with its own buffers, driven through the C ABI.
 struct Instance {
     desc: &'static ffi::Descriptor,
     handle: ffi::Handle,
     audio: Vec<Vec<f32>>,
-    controls: Vec<Box<f32>>,
+    controls: Vec<Box<f32>>, // Serial, Applied, latency
     n_in: usize,
 }
 
@@ -76,12 +103,11 @@ impl Instance {
             .unwrap_or_else(|| panic!("no plugin labelled {label}"));
         let handle = unsafe { (desc.instantiate.unwrap())(desc, 48000) };
         assert!(!handle.is_null());
-        let kinds: Vec<i32> =
-            (0..desc.port_count as usize).map(|p| unsafe { *desc.port_descriptors.add(p) }).collect();
         let mut audio = Vec::new();
         let mut controls = Vec::new();
         let mut n_in = 0;
-        for (p, &k) in kinds.iter().enumerate() {
+        for p in 0..desc.port_count as usize {
+            let k = unsafe { *desc.port_descriptors.add(p) };
             let data: *mut f32 = if k & ffi::PORT_AUDIO != 0 {
                 if k & ffi::PORT_INPUT != 0 {
                     n_in += 1;
@@ -94,10 +120,11 @@ impl Instance {
             };
             unsafe { (desc.connect_port.unwrap())(handle, p as _, data) };
         }
+        unsafe { (desc.activate.unwrap())(handle) };
         Instance { desc, handle, audio, controls, n_in }
     }
 
-    /// Fills the inputs: channel i gets a deterministic signal when its bit is set, else silence.
+    /// Inputs: channel i gets a deterministic signal when its bit is set, else silence.
     fn fill(&mut self, active: u64, n: usize) {
         for (i, buf) in self.audio.iter_mut().take(self.n_in).enumerate() {
             for (k, s) in buf[..n].iter_mut().enumerate() {
@@ -109,6 +136,10 @@ impl Instance {
     fn run(&self, n: usize) {
         unsafe { (self.desc.run.unwrap())(self.handle, n as _) };
     }
+
+    fn applied(&self) -> u32 {
+        *self.controls[1] as u32
+    }
 }
 
 impl Drop for Instance {
@@ -117,25 +148,29 @@ impl Drop for Instance {
     }
 }
 
-/// Block lengths PipeWire can hand to `run()`: powers of two from min-quantum to
-/// quantum-limit, plus odd lengths from partial cycles.
+/// Block lengths PipeWire can hand to `run()`.
 const LENGTHS: [usize; 9] = [32, 64, 1024, 8192, 1, 63, 1000, 4097, 256];
+const LAYOUTS: [&str; 5] = ["FL,FR", "FL,FR,FC,LFE,SL,SR", "FL,FR,FC,LFE,RL,RR,SL,SR,TFL,TFR,TRL,TRR", "MONO", "FL,FR,FC,LFE,RL,RR,SL,SR"];
 
 fn exercise(label: &str) {
+    let dir = config_dir();
     let mut inst = Instance::new(label);
     let all = if inst.n_in >= 64 { u64::MAX } else { (1u64 << inst.n_in) - 1 };
     let patterns = [all, 0b11, 0, 0x0F0F_0F0F, all, 1];
-    let layouts = [0.0f32, 3.0, 1.0, 2.0];
-
-    // Warm-up outside tracking: the first call may legitimately set things up
-    // in a later design (e.g. lazily); everything after must be allocation-free.
-    inst.fill(all, 1024);
-    inst.run(1024);
 
     let mut events = 0;
-    for &layout in &layouts {
-        if let Some(c) = inst.controls.first_mut() {
-            **c = layout;
+    let mut serial = 100 + if label == "master" { 0 } else { 1000 };
+    for layout in LAYOUTS {
+        // A new configuration: the worker builds it, run() crossfades to it.
+        serial += 1;
+        write_active(&dir, serial, layout);
+        *inst.controls[0] = serial as f32;
+        let start = Instant::now();
+        while inst.applied() != serial {
+            assert!(start.elapsed() < Duration::from_secs(10), "{label}: serial {serial} never applied");
+            inst.fill(all, 256);
+            events += track(|| inst.run(256));
+            std::thread::sleep(Duration::from_millis(2));
         }
         for &active in &patterns {
             for &n in &LENGTHS {
@@ -147,19 +182,15 @@ fn exercise(label: &str) {
     assert_eq!(events, 0, "{label}: run() made {events} allocator calls");
 }
 
+/// One test for both plugins: they share the (process-wide) config files.
 #[test]
-fn master_run_never_allocates() {
+fn run_never_allocates() {
     exercise("master");
-}
-
-#[test]
-fn decoder_run_never_allocates() {
     exercise("master_decoder");
 }
 
 #[test]
 fn tracking_counts_allocations() {
-    // The harness itself must see an allocation when one happens.
     let events = track(|| {
         let v: Vec<u8> = Vec::with_capacity(16);
         std::hint::black_box(&v);

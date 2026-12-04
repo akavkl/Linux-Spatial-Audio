@@ -1,37 +1,30 @@
 #!/usr/bin/env python3
-"""Generate a position-based master for PipeWire: 7th-order Ambisonics (64 ch).
+"""Linux Spatial Audio: build and configure the PipeWire Master (v2 in progress).
 
-Signal flow (follows the output device the Master plays into):
+v2 renders for whatever output the Master plays into (see docs/plan-v2.md):
+headphones, speakers with HRTF virtual speakers, or pass-through, for any
+layout. The Rust LADSPA plugin in matrix-plugin/ computes its decoders at
+runtime from the device's channels; this script provides
 
-  apps (any channel layout) -> "Master" sink (35 named positions; a WirePlumber
-  smart filter in front of the default output device)
-      -> every position is encoded at its direction into 7th-order Ambisonics
-         (ACN order, SN3D normalisation = AmbiX, 64 channels) and decoded with
-         AllRAD (max-rE) to the speakers: 7.1, 5.1 (rear or side surrounds) or
-         stereo. Both stages run in one node, tile by tile, so the Ambisonics
-         bus stays inside it.
-  apps that render their own scene/objects into Ambisonics
-      -> "Master Ambisonics" sink (64 ch, AUX0..AUX63 = ACN 0..63)
-      -> the same AllRAD decoder -> the same device.
-
-The WirePlumber script master-ambisonics.lua follows the Master's output links
-to its device, sets both decoders to that device's speaker layout and sends
-Master Ambisonics' output to it.
+  - the reference maths the plugin is tested against (pure Python):
+    spherical harmonics (ACN/SN3D, 7th order), the speaker hull with
+    imaginary speakers, VBAP, the AllRAD decoder for the Ambisonics scene and
+    the 1:1 + VBAP router for channel beds;
+  - matrix-plugin/src/positions.rs (the 35 PipeWire positions and their
+    directions), which the plugin compiles in;
+  - building the plugin (installing it, the PipeWire config and the
+    WirePlumber script arrive with milestone M1b).
 
 Directions are PipeWire's own (spa/param/audio/raw.h), azimuth positive to the
 left, except TSL/TSR: raw.h lists elevation 0 for these "top side" speakers;
 they are placed at elevation 30 (ITU-R BS.2051 U+090/U-090).
 
-Each sink runs one node: the LADSPA plugins master and master_decoder in
-matrix-plugin/ (Rust), with the gain matrices compiled in from
-matrix-plugin/src/coeffs.rs, which this script writes. The plugin is installed
-to ~/.local/lib/ladspa/master-ambisonics.so and loaded from there.
-
-Run: python3 generate.py [--check] [--intrinsics]
-  --check       compute and self-test only; write and build nothing
-  --intrinsics  build the hand-written AVX2/FMA kernel (runtime CPU check,
-                portable fallback) instead of the default: the portable kernel
-                auto-vectorized for this CPU (-C target-cpu=native)
+Run: python3 generate.py [--check] [--build] [--intrinsics]
+  --check       self-test the reference maths only; write and build nothing
+  --build       write positions.rs and build the plugin (no install)
+  --intrinsics  with --build: the hand-written AVX2/FMA kernel (runtime CPU
+                check, portable fallback) instead of the default portable
+                kernel auto-vectorized for this CPU (-C target-cpu=native)
 """
 import math
 import os
@@ -46,16 +39,12 @@ HOME = os.path.expanduser("~")
 PROJECT = os.path.dirname(os.path.abspath(__file__))
 GENERATOR = os.path.join(PROJECT, "generate.py")
 CRATE = os.path.join(PROJECT, "matrix-plugin")
-COEFFS_RS = os.path.join(CRATE, "src", "coeffs.rs")
+POSITIONS_RS = os.path.join(CRATE, "src", "positions.rs")
 BUILT_SO = os.path.join(CRATE, "target", "release", "libmaster_ambisonics.so")
 PLUGIN_SO = os.path.join(HOME, ".local/lib/ladspa/master-ambisonics.so")
-PW_CONF = os.path.join(HOME, ".config/pipewire/pipewire.conf.d/60-master-ambisonics.conf")
-WP_SCRIPT = os.path.join(HOME, ".local/share/wireplumber/scripts/master-ambisonics.lua")
-WP_CONF = os.path.join(HOME, ".config/wireplumber/wireplumber.conf.d/60-master-ambisonics.conf")
 
-# Gains this small are rounding noise from the matrix computation; in 32-bit
-# float they do not change the output, so they are stored as exact zeros and
-# the plugin skips them.
+# Gains this small are rounding noise; in 32-bit float they do not change the
+# output, so they are stored as exact zeros and the plugin skips them.
 ZERO = 1e-12
 
 # Every named position PipeWire has (enum spa_audio_channel), in enum order:
@@ -71,17 +60,27 @@ POSITIONS = [
     ("TSL", 90, 30), ("TSR", -90, 30), ("LLFE", 45, -30), ("RLFE", -45, -30),
     ("BC", 0, -30), ("BLC", 45, -30), ("BRC", -45, -30),
 ]
+NAMES = [n for n, _, _ in POSITIONS]
+IDX = {n: i for i, n in enumerate(NAMES)}
 POS = {n: (a, e) for n, a, e in POSITIONS}
+NPOS = len(POSITIONS)
+# Low-frequency channels: never part of the scene or of speaker panning.
+LFE_POSITIONS = ("LFE", "LFE2", "LLFE", "RLFE")
 
-# Decoder outputs (fixed ports); a layout uses a subset, the rest stay silent.
-DEC_OUT = ["FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR"]
-LAYOUTS = {
+# Standard layouts, used by the self-test printout and the tests.
+STANDARD_LAYOUTS = {
     "7.1": ["FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR"],
     "5.1": ["FL", "FR", "FC", "LFE", "RL", "RR"],
     "5.1-side": ["FL", "FR", "FC", "LFE", "SL", "SR"],
     "stereo": ["FL", "FR"],
+    "7.1.4": ["FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR", "TFL", "TFR", "TRL", "TRR"],
 }
-LAYOUT_INDEX = {name: i for i, name in enumerate(LAYOUTS)}   # the plugin's Layout control
+
+# Imaginary speakers: added in every horizontal gap wider than this, and at a
+# pole unless a real speaker is within POLE_REACH of it.
+MAX_GAP = 120.0
+POLE_REACH = 20.0
+RING_EL = 60.0             # speakers with |el| below this count for horizontal gaps
 
 # ---------------------------------------------------------------- maths
 def unit(az, el):
@@ -222,56 +221,110 @@ def vbap(p, vecs, tris):
     return out
 
 
-def allrad(layout):
-    """Decoder matrix: rows = len(layout) speakers, cols = 64 ACN channels."""
-    real = [(s, POS[s]) for s in layout]
-    # Imaginary speakers close the hull where the layout has no speakers;
-    # their signal is handed on to real speakers (equal power), so nothing is lost.
-    imag = [("top", (0, 90)), ("bottom", (0, -90))]
-    if len(layout) == 2:
-        imag += [("left", (90, 0)), ("right", (-90, 0))]
-    if not any(abs(POS[s][0]) > 90 for s in layout):
-        imag += [("back", (180, 0))]
-    spk = real + imag
-    vecs = [unit(*d) for _, d in spk]
-    tris = hull_triangles(vecs)
 
-    ring = [i for i, (s, _) in enumerate(real) if s != "LFE"]
-    left = [i for i in ring if real[i][1][0] > 0]
-    right = [i for i in ring if real[i][1][0] < 0]
-    redistribute = {}
-    for ii, (name, (az, el)) in enumerate(imag, start=len(real)):
-        if abs(el) == 90:
-            dst = ring                                   # top/bottom: all speakers
-        elif az == 180:                                  # back: rearmost left + right
-            dst = [max(left, key=lambda i: real[i][1][0]),
-                   min(right, key=lambda i: real[i][1][0])]
-        else:                                            # left/right: same side
-            dst = left if az > 0 else right
-        redistribute[ii] = [(i, 1.0 / math.sqrt(len(dst))) for i in dst]
+def wrap180(a):
+    """Azimuth into [-180, 180)."""
+    return (a + 180.0) % 360.0 - 180.0
 
-    grid = sphere_grid(2 * N + 7)          # degree 21, as recommended for AllRAD
-    a = max_re_weights(N)
-    D = [[0.0] * NCH for _ in real]
-    for az, el, w in grid:
-        g = vbap(unit(az, el), vecs, tris)
-        y = sh(az, el)
-        # beam toward this virtual speaker, max-rE weighted, quadrature weight w
-        row = [w / (4 * math.pi) * (2 * n + 1) * a[n] * y[n * n + n + m]
-               for n in range(N + 1) for m in range(-n, n + 1)]
+
+# ---------------------------------------------------------------- layouts
+def speaker_set(device_positions, angles):
+    """The device's real speakers (not LFE) as (name, (az, el)), in enum order.
+    A device without any (only MONO / AUX channels) gets FL/FR, which
+    PipeWire's channel mixer folds onto its channels."""
+    real = [p for p in NAMES if p in device_positions and p not in LFE_POSITIONS]
+    if not real:
+        real = ["FL", "FR"]
+    return [(p, tuple(angles.get(p, POS[p]))) for p in real]
+
+
+def imaginary_speakers(real_dirs):
+    """Directions (az, el) that close the hull where the layout has no speakers."""
+    imag = []
+    ring = sorted(az % 360.0 for az, el in real_dirs if abs(el) < RING_EL)
+    uniq = []
+    for a in ring:
+        if not uniq or a - uniq[-1] > 1e-9:
+            uniq.append(a)
+    if not uniq:
+        uniq = [0.0]
+        imag.append((0.0, 0.0))
+    for i, a in enumerate(uniq):
+        b = uniq[i + 1] if i + 1 < len(uniq) else uniq[0] + 360.0
+        gap = b - a
+        if gap > MAX_GAP + 1e-9:
+            k = math.ceil(gap / MAX_GAP - 1e-9) - 1
+            for j in range(1, k + 1):
+                imag.append((wrap180(a + gap * j / (k + 1)), 0.0))
+    if not any(el > 90.0 - POLE_REACH for _, el in real_dirs):
+        imag.append((0.0, 90.0))
+    if not any(el < -90.0 + POLE_REACH for _, el in real_dirs):
+        imag.append((0.0, -90.0))
+    return imag
+
+
+FLAT_EL = 15.0             # "near the horizon" for handing on a horizontal imaginary speaker
+
+
+class Hull:
+    """Real + imaginary speakers, their convex hull, and VBAP with each
+    imaginary speaker's share handed on, equal-power, to its real hull
+    neighbours: a pole to all of them, a horizontal one only to those near the
+    horizon (if it has any), so a back source doesn't leak into height
+    speakers. Every pan is renormalised to unit power, since handed-on shares
+    can add up on a speaker that is already playing."""
+
+    def __init__(self, real_dirs):
+        self.n_real = len(real_dirs)
+        self.imag = imaginary_speakers(real_dirs)
+        dirs = list(real_dirs) + self.imag
+        self.vecs = [unit(*d) for d in dirs]
+        self.tris = hull_triangles(self.vecs)
+        self.redist = {}
+        for ii in range(self.n_real, len(dirs)):
+            nb = sorted({v for t in self.tris if ii in t for v in t if v < self.n_real})
+            if abs(dirs[ii][1]) < RING_EL:
+                flat = [r for r in nb if abs(real_dirs[r][1]) <= FLAT_EL]
+                if flat:
+                    nb = flat
+            self.redist[ii] = [(r, 1.0 / math.sqrt(len(nb))) for r in nb]
+
+    def pan(self, az, el):
+        """VBAP gains for the real speakers, unit power."""
+        g = vbap(unit(az, el), self.vecs, self.tris)
+        out = [0.0] * self.n_real
         for si, gs in enumerate(g):
             if gs == 0.0:
                 continue
-            targets = [(si, 1.0)] if si < len(real) else redistribute[si]
-            for ti, tg in targets:
-                f = gs * tg
-                Dt = D[ti]
-                for c in range(NCH):
-                    Dt[c] += f * row[c]
-    # Energy normalisation: mean output energy over the sphere = 1.
-    test = sphere_grid(2 * N + 7)
+            if si < self.n_real:
+                out[si] += gs
+            else:
+                for r, tg in self.redist[si]:
+                    out[r] += gs * tg
+        p = math.sqrt(sum(x * x for x in out))
+        return [x / p for x in out] if p > 0.0 else out
+
+
+def allrad_decoder(real_dirs):
+    """AllRAD (max-rE) decoder: rows = real speakers, cols = 64 ACN channels,
+    energy-normalised so the mean output energy over the sphere is 1."""
+    hull = Hull(real_dirs)
+    grid = sphere_grid(2 * N + 7)          # degree 21, as recommended for AllRAD
+    a = max_re_weights(N)
+    D = [[0.0] * NCH for _ in real_dirs]
+    for az, el, w in grid:
+        g = hull.pan(az, el)
+        y = sh(az, el)
+        row = [w / (4 * math.pi) * (2 * n + 1) * a[n] * y[n * n + n + m]
+               for n in range(N + 1) for m in range(-n, n + 1)]
+        for r, gs in enumerate(g):
+            if gs == 0.0:
+                continue
+            Dr = D[r]
+            for c in range(NCH):
+                Dr[c] += gs * row[c]
     e_sum, w_sum = 0.0, 0.0
-    for az, el, w in test:
+    for az, el, w in grid:
         y = sh(az, el)
         o = [sum(r[c] * y[c] for c in range(NCH)) for r in D]
         e_sum += w * sum(x * x for x in o)
@@ -280,9 +333,52 @@ def allrad(layout):
     return [[x * scale for x in r] for r in D]
 
 
+def clean(x):
+    return x if abs(x) > ZERO else 0.0
+
+
+def scene_matrix(device_positions, angles):
+    """Master Ambisonics: gains [35 outputs][64 ACN]; LFE outputs stay silent."""
+    real = speaker_set(device_positions, angles)
+    D = allrad_decoder([d for _, d in real])
+    G = [[0.0] * NCH for _ in range(NPOS)]
+    for (name, _), row in zip(real, D):
+        G[IDX[name]] = [clean(x) for x in row]
+    return G
+
+
+def bed_matrix(device_positions, angles, lfe_gain_db=0.0):
+    """Master (channel beds), speakers / pass-through: gains [35 outputs][35 inputs].
+    A channel the device has goes 1:1 to it; any other is panned with VBAP over
+    the device's speakers; LFE-type channels go to an LFE output, else to the
+    front pair at -6 dB each (else equally to all speakers)."""
+    real = speaker_set(device_positions, angles)
+    names = [n for n, _ in real]
+    hull = Hull([d for _, d in real])
+    lfe_outs = [p for p in NAMES if p in device_positions and p in LFE_POSITIONS]
+    lfe_g = 10.0 ** (lfe_gain_db / 20.0)
+    G = [[0.0] * NPOS for _ in range(NPOS)]
+    for i, p in enumerate(NAMES):
+        if p in LFE_POSITIONS:
+            if p in lfe_outs:
+                G[IDX[p]][i] = lfe_g
+            elif lfe_outs:
+                G[IDX["LFE" if "LFE" in lfe_outs else lfe_outs[0]]][i] = lfe_g
+            elif "FL" in names and "FR" in names:
+                G[IDX["FL"]][i] = G[IDX["FR"]][i] = 0.5 * lfe_g
+            else:
+                for n in names:
+                    G[IDX[n]][i] = lfe_g / len(names)
+        elif p in names:
+            G[IDX[p]][i] = 1.0
+        else:
+            for n, g in zip(names, hull.pan(*POS[p])):
+                G[IDX[n]][i] = clean(g)
+    return G
+
 
 # ---------------------------------------------------------------- checks
-def self_test(decoders):
+def self_test():
     # Addition theorem for SN3D: sum_m Y_nm(a) Y_nm(b) = P_n(cos gamma)
     a, b = (37.0, 12.0), (-81.0, -44.0)
     ya, yb = sh(*a), sh(*b)
@@ -291,70 +387,48 @@ def self_test(decoders):
         s = sum(ya[n * n + n + m] * yb[n * n + n + m] for m in range(-n, n + 1))
         assert abs(s - legendre_p(n, cg)) < 1e-9, (n, s, legendre_p(n, cg))
     print("self-test: SN3D addition theorem OK (orders 0-%d)" % N)
-    for name, D in decoders.items():
-        lay = LAYOUTS[name]
-        print("\n%s decoder: output gain for a source at each input position" % name)
-        print("        " + " ".join("%6s" % s for s in lay))
-        for src in ["FL", "FR", "FC", "LFE", "SL", "RL", "RC", "TFL", "TC", "BC", "FLW", "TSL"]:
-            y = sh(*POS[src])
-            o = [sum(r[c] * y[c] for c in range(NCH)) for r in D]
-            print("  %-5s " % src + " ".join("%6.3f" % x for x in o) +
-                  "   energy %.3f" % sum(x * x for x in o))
-
-
-
-# ---------------------------------------------------------------- matrices
-def encoder_matrix():
-    """Rows = NCH ACN channels, cols = POSITIONS."""
-    Y = [sh(az, el) for _, az, el in POSITIONS]
-    return [[y[c] if abs(y[c]) > ZERO else 0.0 for y in Y] for c in range(NCH)]
-
-
-def decoder_matrix(decoders, name):
-    """Rows = DEC_OUT (speakers not in the layout are all zero), cols = NCH."""
-    D, lay = decoders[name], LAYOUTS[name]
-    return [[x if abs(x) > ZERO else 0.0 for x in D[lay.index(spk)]] if spk in lay
-            else [0.0] * NCH for spk in DEC_OUT]
+    for name, lay in STANDARD_LAYOUTS.items():
+        real = speaker_set(lay, {})
+        hull = Hull([d for _, d in real])
+        G = bed_matrix(lay, {})
+        out = [IDX[n] for n, _ in real] + [IDX[p] for p in lay if p in LFE_POSITIONS]
+        print("\n%s: imaginary speakers %s" % (name, ", ".join("(%g, %g)" % d for d in hull.imag)))
+        print("  bed     " + " ".join("%6s" % NAMES[o] for o in out))
+        for src in ["FL", "FC", "LFE", "SL", "RL", "RC", "TFL", "TC", "BC", "FLW"]:
+            col = [G[o][IDX[src]] for o in out]
+            print("  %-6s " % src + " ".join("%6.3f" % x for x in col) +
+                  "   power %.3f" % sum(x * x for x in col))
 
 
 # ---------------------------------------------------------------- plugin
 def rs_float(x):
-    if x == 0.0:
-        return "0.0"
-    s = "%.9g" % x
-    return s if ("." in s or "e" in s) else s + ".0"
+    s = repr(float(x))
+    return s if ("." in s or "e" in s or "inf" in s) else s + ".0"
 
 
-def rs_floats(values, indent="    ", per_line=8):
-    vals = [rs_float(x) for x in values]
-    return "\n".join(indent + ", ".join(vals[i:i + per_line]) + ","
-                     for i in range(0, len(vals), per_line))
-
-
-def rs_strs(names):
-    return ", ".join('"%s"' % s for s in names)
-
-
-def rust_coeffs(decoders):
-    enc = [g for row in encoder_matrix() for g in row]
-    dec = [g for name in LAYOUTS for row in decoder_matrix(decoders, name) for g in row]
+def positions_rs():
     return "\n".join([
         "// Generated by %s; edit that instead." % GENERATOR,
         "",
-        "pub const NCH: usize = %d;" % NCH,
-        "pub const ENC_INPUTS: [&str; %d] = [%s];" % (len(POSITIONS), rs_strs(n for n, _, _ in POSITIONS)),
-        "pub const DEC_OUTPUTS: [&str; %d] = [%s];" % (len(DEC_OUT), rs_strs(DEC_OUT)),
-        "pub const LAYOUTS: [&str; %d] = [%s];" % (len(LAYOUTS), rs_strs(LAYOUTS)),
+        "/// The PipeWire channel positions the plugin knows, in enum order.",
+        "pub const N_POS: usize = %d;" % NPOS,
+        "pub const NAMES: [&str; N_POS] = [%s];" % ", ".join('"%s"' % n for n in NAMES),
+        "/// Direction of each position in degrees: azimuth positive to the left.",
+        "pub const AZ: [f64; N_POS] = [%s];" % ", ".join(rs_float(a) for _, a, _ in POSITIONS),
+        "pub const EL: [f64; N_POS] = [%s];" % ", ".join(rs_float(e) for _, _, e in POSITIONS),
+        "/// Low-frequency channels: never in the scene or in speaker panning.",
+        "pub const IS_LFE: [bool; N_POS] = [%s];" % ", ".join(
+            "true" if n in LFE_POSITIONS else "false" for n in NAMES),
         "",
-        "/// Encoder gains, row-major [ACN channel][position].",
-        "pub static ENC_GAIN: [f32; %d] = [" % len(enc),
-        rs_floats(enc),
-        "];",
-        "",
-        "/// Decoder gains, row-major [layout][output][ACN channel].",
-        "pub static DEC_GAIN: [f32; %d] = [" % len(dec),
-        rs_floats(dec),
-        "];",
+        "/// Imaginary speakers: one per horizontal gap step wider than MAX_GAP, and at a",
+        "/// pole unless a real speaker is within POLE_REACH of it (degrees).",
+        "pub const MAX_GAP: f64 = %s;" % rs_float(MAX_GAP),
+        "pub const POLE_REACH: f64 = %s;" % rs_float(POLE_REACH),
+        "pub const RING_EL: f64 = %s;" % rs_float(RING_EL),
+        "/// A horizontal imaginary speaker hands on only to real neighbours this close to the horizon.",
+        "pub const FLAT_EL: f64 = %s;" % rs_float(FLAT_EL),
+        "/// Gains this small are stored as exact zeros.",
+        "pub const ZERO: f64 = %s;" % rs_float(ZERO),
         "",
     ])
 
@@ -366,243 +440,39 @@ def write(path, text):
     print("wrote %s (%d bytes)" % (path, len(text)))
 
 
-def build_plugin(intrinsics):
-    """Build the crate and install the .so; returns the installed path."""
+def build_plugin(intrinsics, target_dir=None):
+    """Build the crate (release); returns the built .so path."""
     env = dict(os.environ)
     cmd = ["cargo", "build", "--release", "--manifest-path", os.path.join(CRATE, "Cargo.toml")]
+    if target_dir:
+        cmd += ["--target-dir", target_dir]
     if intrinsics:
         cmd += ["--features", "intrinsics"]
     else:
         env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -C target-cpu=native").strip()
     subprocess.run(cmd, env=env, check=True)
+    return os.path.join(target_dir, "release", "libmaster_ambisonics.so") if target_dir else BUILT_SO
+
+
+def install_plugin(built):
     os.makedirs(os.path.dirname(PLUGIN_SO), exist_ok=True)
     tmp = PLUGIN_SO + ".tmp"
-    shutil.copyfile(BUILT_SO, tmp)
+    shutil.copyfile(built, tmp)
     os.replace(tmp, PLUGIN_SO)      # atomic: a running PipeWire keeps its mapped copy
-    print("installed %s (%s kernel)" % (PLUGIN_SO, "AVX2/FMA intrinsics" if intrinsics else "native auto-vectorized"))
-    return PLUGIN_SO
-
-
-# ---------------------------------------------------------------- config
-def module(description, node, inputs, outputs, capture, playback):
-    return "\n".join([
-        "    { name = libpipewire-module-filter-chain",
-        "      args = {",
-        '        node.description = "%s"' % description,
-        '        media.name = "%s"' % description,
-        "        filter.graph = {",
-        "          nodes = [",
-        "            " + node,
-        "          ]",
-        "          inputs = [ %s ]" % " ".join(inputs),
-        "          outputs = [ %s ]" % " ".join(outputs),
-        "        }",
-        "        capture.props = {",
-        "\n".join("          " + x for x in capture),
-        "        }",
-        "        playback.props = {",
-        "\n".join("          " + x for x in playback),
-        "        }",
-        "      }",
-        "      # If the plugin cannot load, PipeWire starts without the Master.",
-        "      flags = [ nofail ]",
-        "    }",
-    ])
-
-
-def master_module():
-    """The Master: one smart-filter node, positions -> Ambisonics -> speakers."""
-    return module(
-        description="Master (position based, 7th-order Ambisonics)",
-        node='{ type = ladspa plugin = "%s" label = master name = master control = { "Layout" = %d } }'
-             % (PLUGIN_SO, LAYOUT_INDEX["7.1"]),
-        inputs=['"master:In %s"' % n for n, _, _ in POSITIONS],
-        outputs=['"master:Out %s"' % s for s in DEC_OUT],
-        capture=[
-            'node.name = "master_position"',
-            'node.description = "Master (position based)"',
-            "media.class = Audio/Sink",
-            "audio.channels = %d" % len(POSITIONS),
-            "audio.position = [ %s ]" % " ".join(n for n, _, _ in POSITIONS),
-            "filter.smart = true",
-            'filter.smart.name = "master"',
-        ],
-        playback=[
-            'node.name = "master_position.output"',
-            "node.passive = true",
-            "audio.channels = %d" % len(DEC_OUT),
-            "audio.position = [ %s ]" % " ".join(DEC_OUT),
-        ])
-
-
-def ambisonics_module():
-    """Master Ambisonics: an ordinary sink for apps that send Ambisonics; the
-    WirePlumber script sends its output to the device the Master plays into."""
-    return module(
-        description="Master Ambisonics (7th order, ACN/SN3D) decoder",
-        node='{ type = ladspa plugin = "%s" label = master_decoder name = dec control = { "Layout" = %d } }'
-             % (PLUGIN_SO, LAYOUT_INDEX["7.1"]),
-        inputs=['"dec:ACN %d"' % c for c in range(NCH)],
-        outputs=['"dec:Out %s"' % s for s in DEC_OUT],
-        capture=[
-            'node.name = "master_ambisonics"',
-            'node.description = "Master Ambisonics (7th order, ACN/SN3D)"',
-            "media.class = Audio/Sink",
-            "audio.channels = %d" % NCH,
-            "audio.position = [ %s ]" % " ".join("AUX%d" % i for i in range(NCH)),
-        ],
-        playback=[
-            'node.name = "master_ambisonics.output"',
-            "node.passive = true",
-            "audio.channels = %d" % len(DEC_OUT),
-            "audio.position = [ %s ]" % " ".join(DEC_OUT),
-        ])
-
-
-def lua_script():
-    lines = [
-        "-- Generated by %s" % GENERATOR,
-        "-- Follows the device the Master plays into: sets the speaker layout",
-        "-- (7.1, 5.1, 5.1-side or stereo) of the Master and of Master Ambisonics",
-        "-- from that device, and sends Master Ambisonics' output to it.",
-        "",
-        "local log = Log.open_topic (\"s-master-ambisonics\")",
-        "local LAYOUT_INDEX = { %s }" % ", ".join('["%s"] = %d' % kv for kv in LAYOUT_INDEX.items()),
-    ]
-    lines.append(r'''
-local MASTER_OUT = "master_position.output"
-local AMBI_OUT = "master_ambisonics.output"
--- filter sink node -> the Layout control of its plugin
-local LAYOUT_CONTROLS = {
-  ["master_position"] = "master:Layout",
-  ["master_ambisonics"] = "dec:Layout",
-}
-
-local function has (set, pos) return set[pos] == true end
-
-local function pick_layout (node)
-  local pos_str = node.properties ["audio.position"] or ""
-  local set, count = {}, 0
-  for p in pos_str:gmatch ("[%w]+") do set[p] = true; count = count + 1 end
-  if count == 0 then
-    count = tonumber (node.properties ["audio.channels"] or "2") or 2
-  end
-  if count >= 8 or (has (set, "SL") and has (set, "RL")) then return "7.1" end
-  if count >= 6 or has (set, "RL") or has (set, "SL") then
-    if has (set, "SL") and not has (set, "RL") then return "5.1-side" end
-    return "5.1"
-  end
-  return "stereo"
-end
-
-local function layout_pod (control, index)
-  return Pod.Object {
-    "Spa:Pod:Object:Param:Props", "Props",
-    params = Pod.Struct { control, Pod.Float (index) },
-  }
-end
-
-local nodes_om = ObjectManager { Interest { type = "node" } }
-local links_om = ObjectManager { Interest { type = "link" } }
-local meta_om = ObjectManager {
-  Interest { type = "metadata", Constraint { "metadata.name", "=", "default" } },
-}
-
-local applied = {}   -- bound-id of a filter sink -> layout index last set on it
-local routed = nil   -- "<Master Ambisonics output id>:<device serial>" last set
-
-local function node_by_name (name)
-  return nodes_om:lookup { Constraint { "node.name", "=", name } }
-end
-
--- The device the Master's output is linked to.
-local function master_device ()
-  local out = node_by_name (MASTER_OUT)
-  if not out then return nil end
-  local link = links_om:lookup {
-    Constraint { "link.output.node", "=", out ["bound-id"], type = "pw-global" },
-  }
-  if not link then return nil end
-  return nodes_om:lookup {
-    Constraint { "bound-id", "=", tonumber (link.properties ["link.input.node"]), type = "gobject" },
-  }
-end
-
-local function apply ()
-  local dev = master_device ()
-  if not dev then return end
-  local layout = pick_layout (dev)
-  local index = LAYOUT_INDEX [layout]
-  for name, control in pairs (LAYOUT_CONTROLS) do
-    local node = node_by_name (name)
-    if node and applied [node ["bound-id"]] ~= index then
-      node:set_param ("Props", layout_pod (control, index))
-      applied [node ["bound-id"]] = index
-      log:info (string.format ("%s: layout %s for %s", name, layout,
-          tostring (dev.properties ["node.name"])))
-    end
-  end
-  local ambi = node_by_name (AMBI_OUT)
-  local meta = meta_om:lookup ()
-  local serial = dev.properties ["object.serial"]
-  if ambi and meta and serial then
-    local key = tostring (ambi ["bound-id"]) .. ":" .. serial
-    if key ~= routed then
-      meta:set (ambi ["bound-id"], "target.object", "Spa:Id", serial)
-      routed = key
-      log:info (string.format ("%s -> %s", AMBI_OUT, tostring (dev.properties ["node.name"])))
-    end
-  end
-end
-
-nodes_om:connect ("object-added", function () apply () end)
-links_om:connect ("object-added", function () apply () end)
-links_om:connect ("object-removed", function () apply () end)
-meta_om:connect ("object-added", function () apply () end)
-nodes_om:activate ()
-links_om:activate ()
-meta_om:activate ()
-''')
-    return "\n".join(lines)
-
-
-WP_CONF_TEXT = """# Load the Master layout and routing script (generated by
-# %s)
-wireplumber.components = [
-  {
-    name = master-ambisonics.lua, type = script/lua
-    provides = custom.master-ambisonics
-  }
-]
-
-wireplumber.profiles = {
-  main = {
-    custom.master-ambisonics = required
-  }
-}
-""" % GENERATOR
+    print("installed %s" % PLUGIN_SO)
 
 
 def main():
-    decoders = {name: allrad(lay) for name, lay in LAYOUTS.items()}
-    self_test(decoders)
+    self_test()
     if "--check" in sys.argv:
         return
-    # Build first: if it fails, the running configuration is left untouched.
-    write(COEFFS_RS, rust_coeffs(decoders))
-    build_plugin("--intrinsics" in sys.argv)
-    conf = "\n".join([
-        "# Position-based master: 35 named positions -> 7th-order Ambisonics (64 ch)",
-        "# -> decoded to the output device (7.1 / 5.1 / stereo), in one node.",
-        "# Generated by %s; edit that instead." % GENERATOR,
-        "context.modules = [",
-        master_module(),
-        ambisonics_module(),
-        "]",
-        "",
-    ])
-    for path, text in ((PW_CONF, conf), (WP_SCRIPT, lua_script()), (WP_CONF, WP_CONF_TEXT)):
-        write(path, text)
+    write(POSITIONS_RS, positions_rs())
+    built = build_plugin("--intrinsics" in sys.argv)
+    print("built %s" % built)
+    if "--build" in sys.argv:
+        return
+    sys.exit("v2 in progress: installing (plugin, PipeWire config, WirePlumber script) arrives "
+             "with milestone M1b; use --build for now. The installed v1 setup is untouched.")
 
 
 if __name__ == "__main__":
