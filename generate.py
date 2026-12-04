@@ -12,19 +12,23 @@ runtime from the device's channels; this script provides
     the 1:1 + VBAP router for channel beds;
   - matrix-plugin/src/positions.rs (the 35 PipeWire positions and their
     directions), which the plugin compiles in;
-  - building the plugin (installing it, the PipeWire config and the
-    WirePlumber script arrive with milestone M1b).
+  - building and installing the plugin (~/.local/lib/ladspa/master-ambisonics.so,
+    replaced atomically), the PipeWire config (two filter-chain modules,
+    60-spatial-audio.conf), the WirePlumber script (from
+    wireplumber/spatial-audio.lua) and the spatial-audio command
+    (~/.local/bin); v1's script and config are removed.
 
 Directions are PipeWire's own (spa/param/audio/raw.h), azimuth positive to the
 left, except TSL/TSR: raw.h lists elevation 0 for these "top side" speakers;
 they are placed at elevation 30 (ITU-R BS.2051 U+090/U-090).
 
 Run: python3 generate.py [--check] [--build] [--intrinsics]
+  (no option)   build and install everything; restart PipeWire to apply
   --check       self-test the reference maths only; write and build nothing
   --build       write positions.rs and build the plugin (no install)
-  --intrinsics  with --build: the hand-written AVX2/FMA kernel (runtime CPU
-                check, portable fallback) instead of the default portable
-                kernel auto-vectorized for this CPU (-C target-cpu=native)
+  --intrinsics  the hand-written AVX2/FMA kernel (runtime CPU check, portable
+                fallback) instead of the default portable kernel
+                auto-vectorized for this CPU (-C target-cpu=native)
 """
 import math
 import os
@@ -42,6 +46,18 @@ CRATE = os.path.join(PROJECT, "matrix-plugin")
 POSITIONS_RS = os.path.join(CRATE, "src", "positions.rs")
 BUILT_SO = os.path.join(CRATE, "target", "release", "libmaster_ambisonics.so")
 PLUGIN_SO = os.path.join(HOME, ".local/lib/ladspa/master-ambisonics.so")
+PW_CONF = os.path.join(HOME, ".config/pipewire/pipewire.conf.d/60-spatial-audio.conf")
+WP_SCRIPT = os.path.join(HOME, ".local/share/wireplumber/scripts/spatial-audio.lua")
+WP_CONF = os.path.join(HOME, ".config/wireplumber/wireplumber.conf.d/60-spatial-audio.conf")
+LUA_TEMPLATE = os.path.join(PROJECT, "wireplumber", "spatial-audio.lua")
+CLI_SRC = os.path.join(PROJECT, "bin", "spatial-audio")
+CLI_DEST = os.path.join(HOME, ".local/bin/spatial-audio")
+# v1's files, removed on install so only one script and one config are active.
+V1_FILES = [
+    os.path.join(HOME, ".config/pipewire/pipewire.conf.d/60-master-ambisonics.conf"),
+    os.path.join(HOME, ".local/share/wireplumber/scripts/master-ambisonics.lua"),
+    os.path.join(HOME, ".config/wireplumber/wireplumber.conf.d/60-master-ambisonics.conf"),
+]
 
 # Gains this small are rounding noise; in 32-bit float they do not change the
 # output, so they are stored as exact zeros and the plugin skips them.
@@ -462,6 +478,120 @@ def install_plugin(built):
     print("installed %s" % PLUGIN_SO)
 
 
+# ---------------------------------------------------------------- config
+def module(description, node, inputs, outputs, capture, playback):
+    return "\n".join([
+        "    { name = libpipewire-module-filter-chain",
+        "      args = {",
+        '        node.description = "%s"' % description,
+        '        media.name = "%s"' % description,
+        "        filter.graph = {",
+        "          nodes = [",
+        "            " + node,
+        "          ]",
+        "          inputs = [ %s ]" % " ".join(inputs),
+        "          outputs = [ %s ]" % " ".join(outputs),
+        "        }",
+        "        capture.props = {",
+        "\n".join("          " + x for x in capture),
+        "        }",
+        "        playback.props = {",
+        "\n".join("          " + x for x in playback),
+        "        }",
+        "      }",
+        "      # If the plugin cannot load, PipeWire starts without the Master.",
+        "      flags = [ nofail ]",
+        "    }",
+    ])
+
+
+def plugin_node(label, name):
+    return '{ type = ladspa plugin = "%s" label = %s name = %s control = { "Serial" = 0 } }' % (
+        PLUGIN_SO, label, name)
+
+
+# Every plugin has 35 outputs; the playback stream carries all of them and is
+# linked by name to whatever channels the device has.
+OUT_PLAYBACK = ["audio.channels = %d" % NPOS, "audio.position = [ %s ]" % " ".join(NAMES)]
+
+
+def master_module():
+    """The Master: one smart-filter node, channel beds -> the device's speakers."""
+    return module(
+        description="Master (position based)",
+        node=plugin_node("master", "master"),
+        inputs=['"master:In %s"' % n for n in NAMES],
+        outputs=['"master:Out %s"' % n for n in NAMES],
+        capture=[
+            'node.name = "master_position"',
+            'node.description = "Master (position based)"',
+            "media.class = Audio/Sink",
+            "audio.channels = %d" % NPOS,
+            "audio.position = [ %s ]" % " ".join(NAMES),
+            "filter.smart = true",
+            'filter.smart.name = "master"',
+        ],
+        playback=['node.name = "master_position.output"', "node.passive = true"] + OUT_PLAYBACK)
+
+
+def ambisonics_module():
+    """Master Ambisonics: an ordinary sink for apps that send Ambisonics; the
+    WirePlumber script sends its output to the device the Master plays into."""
+    return module(
+        description="Master Ambisonics (7th order, ACN/SN3D)",
+        node=plugin_node("master_decoder", "dec"),
+        inputs=['"dec:ACN %d"' % c for c in range(NCH)],
+        outputs=['"dec:Out %s"' % n for n in NAMES],
+        capture=[
+            'node.name = "master_ambisonics"',
+            'node.description = "Master Ambisonics (7th order, ACN/SN3D)"',
+            "media.class = Audio/Sink",
+            "audio.channels = %d" % NCH,
+            "audio.position = [ %s ]" % " ".join("AUX%d" % i for i in range(NCH)),
+        ],
+        playback=['node.name = "master_ambisonics.output"', "node.passive = true"] + OUT_PLAYBACK)
+
+
+def pipewire_conf():
+    return "\n".join([
+        "# Linux Spatial Audio: the Master (channel beds) and Master Ambisonics, one",
+        "# plugin node each; they render for whatever device the Master plays into.",
+        "# Generated by %s; edit that instead." % GENERATOR,
+        "context.modules = [",
+        master_module(),
+        ambisonics_module(),
+        "]",
+        "",
+    ])
+
+
+WP_CONF_TEXT = """# Load the Linux Spatial Audio script (installed by
+# %s)
+wireplumber.components = [
+  {
+    name = spatial-audio.lua, type = script/lua
+    provides = custom.spatial-audio
+  }
+]
+
+wireplumber.profiles = {
+  main = {
+    custom.spatial-audio = required
+  }
+}
+""" % GENERATOR
+
+
+def install_file(src, dst, mode=None):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".tmp"
+    shutil.copyfile(src, tmp)
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, dst)
+    print("installed %s" % dst)
+
+
 def main():
     self_test()
     if "--check" in sys.argv:
@@ -471,8 +601,17 @@ def main():
     print("built %s" % built)
     if "--build" in sys.argv:
         return
-    sys.exit("v2 in progress: installing (plugin, PipeWire config, WirePlumber script) arrives "
-             "with milestone M1b; use --build for now. The installed v1 setup is untouched.")
+    # Build first: if it fails, the running configuration is left untouched.
+    install_plugin(built)
+    write(PW_CONF, pipewire_conf())
+    install_file(LUA_TEMPLATE, WP_SCRIPT)
+    write(WP_CONF, WP_CONF_TEXT)
+    install_file(CLI_SRC, CLI_DEST, 0o755)
+    for old in V1_FILES:
+        if os.path.exists(old):
+            os.remove(old)
+            print("removed v1 file %s" % old)
+    print("restart to apply: systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service")
 
 
 if __name__ == "__main__":

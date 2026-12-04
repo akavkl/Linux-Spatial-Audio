@@ -1,6 +1,6 @@
 # Linux Spatial Audio
 
-Position-based PipeWire "Master" for this machine: apps play into 35 named positions, which are encoded into 7th-order Ambisonics and decoded (AllRAD) to the speakers of the output device. The docstring of `generate.py` is the source of truth for the signal flow; its constants name every file it writes.
+Position-based PipeWire "Master" for this machine: apps play into 35 named positions and the Master renders them for whatever device it plays into; apps that send 7th-order Ambisonics use "Master Ambisonics". The docstring of `generate.py` is the source of truth for what it builds and installs; its constants name every file it writes.
 
 Keep this file current: update it in the same commit as any change it describes, and delete lines that go stale.
 
@@ -8,9 +8,9 @@ Keep this file current: update it in the same commit as any change it describes,
 
 `docs/plan-v2.md` is the approved plan and the source of truth for v2: DTS-style headphones / speakers with virtual speakers / pass-through per device, any layout, HRTF from SOFA at runtime, objects with distance and Doppler, psychoacoustics across rates and bit depths. Its milestones are M0–M8; commits, tags and live installs happen only after asking the user.
 
-- Done: M0 (facts verified on 1.6.12, notes, crate testable from Rust, zero-allocation test harness); M1a (on branch `v2`, not installed: worker + lock-free swap + 20 ms crossfade, config files + `Serial`/`Applied`/`latency` ports, runtime AllRAD + VBAP for any layout, 35 outputs, 1:1 beds, LFE routing, linked soft limiter).
-- Next: M1b (WirePlumber script v2 writing the active-device file, `spatial-audio` CLI, PipeWire config for the v2 ports, live install after asking).
-- While v2 is unfinished, the installed setup is v1 (`main`, v1.0.1); "How it runs" below describes v1. On `v2`, `generate.py` only does `--check` and `--build`; installing comes back with M1b.
+- Done: M0 (facts verified on 1.6.12, notes, crate testable from Rust, zero-allocation test harness); M1a (worker + lock-free swap + 20 ms crossfade, config files + `Serial`/`Applied`/`latency` ports, runtime AllRAD + VBAP for any layout, 35 outputs, 1:1 beds, LFE routing, linked soft limiter); M1b (WirePlumber script v2, `spatial-audio` command with `status` and `mode`, PipeWire config for the v2 ports). M1b was installed live on 2026-12-05 from branch `v2`.
+- Next: M2 (convolution engine and latency option).
+- Every mode still renders as panning (pass-through) until M4 (headphones) and M5 (virtual speakers). Rollback to v1: `git checkout v1.0.1 && python3 generate.py`, then restart the three services.
 
 Decisions made while building M1a (beyond the plan's wording):
 - Imaginary speakers: one at each pole unless a real speaker is within 20°; horizontal gaps wider than 120° get evenly spaced ones (`ceil(gap/120) - 1`). A horizontal one hands its share only to real hull neighbours within 15° of the horizon (if any; poles to all), and every pan is renormalised to unit power. Without this, panned beds came out up to +2.9 dB loud and a back source leaked into height speakers.
@@ -19,13 +19,15 @@ Decisions made while building M1a (beyond the plan's wording):
 - Known limit: each plugin limits its own outputs; if Master, Master Ambisonics (and later Master Objects) all play loud into one device, their sum can still exceed full scale in PipeWire's mix.
 - Speed (P-core, 1024 samples, 48 kHz): `master` on 7.1: stereo stream 3.2 µs, 7.1 stream 3.4 µs, all 35 positions 13.7 µs; `master_decoder` 7.1 with 64 channels 8.5 µs.
 
-## How it runs
+## How it runs (v2, installed)
 
-- `generate.py` computes the matrices, writes `matrix-plugin/src/coeffs.rs`, builds the Rust LADSPA plugin, installs it to `~/.local/lib/ladspa/master-ambisonics.so`, and writes the PipeWire config and the WirePlumber script. Those live files are build outputs: change `generate.py` and rerun it.
-- Two filter-chain sinks, one plugin node each:
-  - `master_position` ("Master", the user's default sink): plugin `master`, 35 positions → speakers. The 64-channel Ambisonics bus exists only as one L1-resident tile inside the plugin.
-  - `master_ambisonics` ("Master Ambisonics"): plugin `master_decoder`, 64 ACN channels → speakers, for apps that send Ambisonics. An ordinary sink, outside the Master's chain.
-- `master-ambisonics.lua` follows the links of `master_position.output` to the device, sets `Layout` (0 = 7.1, 1 = 5.1, 2 = 5.1-side, 3 = stereo) on both plugins from that device's channels, and points `master_ambisonics.output` at the device through `target.object` in the `default` metadata.
+- `generate.py` writes `matrix-plugin/src/positions.rs`, builds the Rust LADSPA plugin, installs it to `~/.local/lib/ladspa/master-ambisonics.so`, writes `~/.config/pipewire/pipewire.conf.d/60-spatial-audio.conf` and `~/.config/wireplumber/wireplumber.conf.d/60-spatial-audio.conf`, installs `wireplumber/spatial-audio.lua` to `~/.local/share/wireplumber/scripts/` and `bin/spatial-audio` to `~/.local/bin/`, and removes v1's files. The installed files are build outputs: change the project and rerun it.
+- Two filter-chain sinks, one plugin node each, 35 outputs each (`Out <pos>`; only the device's channels carry signal):
+  - `master_position` ("Master", the user's default sink): plugin `master` (node `master`). Channels the device has go 1:1, others are panned (VBAP), LFE-type channels follow the LFE rules.
+  - `master_ambisonics` ("Master Ambisonics"): plugin `master_decoder` (node `dec`), 64 ACN channels, AllRAD over the device's speakers. An ordinary sink, outside the Master's chain.
+- `spatial-audio.lua` follows the links of `master_position.output` to the device. It writes the device's facts (name, channel positions, headphones/speakers) to `~/.local/state/wireplumber/spatial-audio-active` with a new serial, sets `master:Serial` / `dec:Serial`, points `master_ambisonics.output` at the device (`target.object`), and sets `dither.method = shaped5` on a 16-bit device (restored when the Master moves on). A change to the `spatial-audio` metadata (the command's poke) bumps the serial.
+- The plugin reads that file plus `~/.config/spatial-audio/settings.ini` (`mode`, `angles`, `lfe_gain_db`, ...; `[global]` and `[device "<node.name>"]`). Its worker rebuilds when `Serial` changes or either file's mtime changes (checked every second); `run()` crossfades 20 ms. Status: `$XDG_RUNTIME_DIR/spatial-audio/<plugin>.status`, or `spatial-audio status`.
+- Plugin instances exist only while audio flows: a suspended Master has none, and the next one reads the current files.
 
 ## Applying a change
 
@@ -33,7 +35,7 @@ Decisions made while building M1a (beyond the plan's wording):
 2. In `matrix-plugin/`, run `cargo test` and `RUSTFLAGS="-C target-cpu=native" cargo test --release` (includes `tests/no_alloc.rs`: `run()` must make zero allocator calls). Build both kernels into a scratch target dir (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, and `cargo build --release --features intrinsics`) and run `python3 -I tests/check_plugin.py <built .so>` on each. Every check passes before anything is installed.
 3. Ask the user before applying: the restart cuts their audio.
 4. Copy the live files (PipeWire config, Lua script, installed `.so`) somewhere safe, run `python3 generate.py` (`--intrinsics` for the AVX2 kernel), then `systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service`.
-5. Verify live: no errors in `journalctl --user -u pipewire -u wireplumber`; `pw-link -l` shows both `.output` nodes linked to the device; both `Layout` controls match the device (`pw-dump`); cost with `pw-top -b`; `python3 -I tests/check_recording.py` while something plays into the Master.
+5. Verify live: no errors in `journalctl --user -u pipewire -u wireplumber`; `pw-link -l` shows both `.output` nodes linked to the device; `spatial-audio status` shows the device and both plugins at the current serial (plugins only exist while audio flows); cost with `pw-top -b`; `python3 -I tests/check_recording.py` while something plays into the Master.
 
 ## Decisions (the user's; they stand until the user changes them)
 
@@ -60,6 +62,9 @@ Decisions made while building M1a (beyond the plan's wording):
 - Props write control ports directly from the main thread with no lock (`port_set_control_value`), while `run()` may be reading them on the data thread.
 - A LADSPA output control port named `latency` is added to the graph's latency (`plugin_ladspa.c:134`), but only read in `impl_activate`: a change is reported after the next activation.
 - The WirePlumber Lua sandbox (`sandbox.lua` inside `libwireplumber-module-lua-scripting.so`) exposes `table string math package utf8 debug coroutine` and only `os.clock/difftime/time/date/getenv`: no `io`, so scripts can't read or write files. `State(name)` keyfiles in `~/.local/state/wireplumber/` are the way to persist.
+- In WirePlumber Lua, an object kept only in a `local` that no callback references is garbage-collected after the script loads: `ImplMetadata` must be held in a global (as WirePlumber's own `metadata.lua` does), or the metadata object disappears.
+- `State(name):save(table)` writes `~/.local/state/wireplumber/<name>` synchronously as a keyfile (`[name]` then `key=value`); checked with `wpexec`. `wpexec <script.lua>` runs a script as a separate client: useful for dry runs against the live graph.
+- Headphone detection data on this machine: the MOMENTUM 4 (USB, Sonova) reports no `device.form-factor` and its active route's `port.type` is `spdif` (profile "Digital Stereo (IEC958)", S16LE), so auto-detection calls it speakers and it needs `spatial-audio mode headphones`. The Sound Blaster X4's route reports `port.type: speaker`. Device format (`Format` param) exists only while a device runs.
 - When PipeWire converts float to an integer device format it hard-clips (`SPA_CLAMPF` in `audioconvert/fmt-ops.h`). Its dither methods: `none rectangular triangular triangular-hf wannamaker3 shaped5`; all device outputs here had `none` on 2026-12-05.
 
 ## Baseline (v1.0.0: quantum 1024 at 48 kHz, Brave stereo, Sound Blaster X4 7.1)
@@ -67,6 +72,11 @@ Decisions made while building M1a (beyond the plan's wording):
 - Live (`pw-top` busy): `master_position` 28 µs + `master_position.output` 16 µs ≈ 44 µs; Master Ambisonics idle. Earlier versions: built-in mixers ~240 µs, separate encoder and decoder plugins ~93 µs.
 - Kernel on a P-core (`taskset -c 2 python3 -I tests/check_plugin.py --bench`): `master` on the 7.1 layout takes 6.3 µs for a stereo stream, 11.9 µs for a 7.1 stream, 46 µs with all 35 positions; on the stereo layout 4.0 µs for a stereo stream; `master_decoder` 7.1 with 64 channels 16.7 µs.
 - The kernel is ~6 µs of the ~44 µs live; the rest is PipeWire's per-channel stream handling around the 35-channel sink.
+
+## Baseline v2 (M1b live, 2026-12-05: quantum 1024 at 48 kHz, Cider 8-channel stream, MOMENTUM 4 stereo, S16LE)
+
+- Live (`pw-top` busy): `master_position` 33.5 µs + `master_position.output` 18.0 µs ≈ 52 µs; v1 on the same stream: 38.6 + 17.4 ≈ 56 µs. The 35-channel output stream costs about what v1's 8-channel one did.
+- `tests/check_recording.py`: device output identical to the prediction (residual -inf dB: Cider's audio was on FL/FR only, which pass 1:1); the left/right-swap control showed -4 dB.
 
 ## Open items
 

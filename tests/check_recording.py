@@ -1,9 +1,11 @@
 """Live check of the running Master: record its input and its device's output
-at the same time and compare the output with decoder x encoder x input.
+at the same time and compare the output with the bed router x input.
 
 Needs something playing into the Master. It finds the device the Master plays
-into (from the links of master_position.output) and the Layout the Master is
-set to, records both for a few seconds, and prints:
+into (from the links of master_position.output), reads that device's angle and
+LFE settings with the spatial-audio command's parser, predicts the output with
+generate.py's bed_matrix (1:1 for channels the device has, VBAP for the rest),
+records both for a few seconds, and prints:
   - the level of each of the 35 positions at the Master's input,
   - per speaker: measured vs predicted level and the residual. Float rounding
     gives about -120 dB or lower; a wrong gain, layout or channel shows up as a
@@ -14,6 +16,8 @@ set to, records both for a few seconds, and prints:
 usage: python3 -I tests/check_recording.py [seconds]   (default 6)
 """
 import array
+import importlib.machinery
+import types
 import json
 import math
 import os
@@ -38,17 +42,22 @@ out_id = by_name["master_position.output"]
 dev_id = next(o["info"]["input-node-id"] for o in dump
               if o.get("type") == "PipeWire:Interface:Link" and o["info"]["output-node-id"] == out_id)
 dev = props[dev_id]
-dev_pos = [p for p in dev.get("audio.position", "").replace(",", " ").split() if p in g.DEC_OUT]
-layout_index = 0
-for o in dump:
-    if o["id"] == by_name["master_position"]:
-        for pr in (o["info"].get("params") or {}).get("Props", []):
-            vals = pr.get("params") or []
-            for k in range(0, len(vals) - 1, 2):
-                if vals[k] == "master:Layout":
-                    layout_index = int(round(vals[k + 1]))
-layout = {v: k for k, v in g.LAYOUT_INDEX.items()}[layout_index]
-print("Master plays into %s (%s), layout %s" % (dev["node.name"], " ".join(dev_pos), layout))
+dev_pos = [p for p in dev.get("audio.position", "").replace(",", " ").replace("[", " ").replace("]", " ").split()
+           if p in g.IDX]
+
+# The device's settings, read with the spatial-audio command's own parser.
+_loader = importlib.machinery.SourceFileLoader(
+    "spatial_audio_cli", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "spatial-audio"))
+cli = types.ModuleType(_loader.name)
+_loader.exec_module(cli)
+angles = {}
+for item in (cli.setting(dev["node.name"], "angles", "") or "").split(","):
+    parts = [x.strip() for x in item.split(":")]
+    if len(parts) >= 2 and parts[0] in g.POS:
+        angles[parts[0]] = (float(parts[1]), float(parts[2]) if len(parts) > 2 else g.POS[parts[0]][1])
+lfe_db = float(cli.setting(dev["node.name"], "lfe_gain_db", "0") or 0)
+R = g.bed_matrix(set(dev_pos), angles, lfe_db)
+print("Master plays into %s (%s), angles %s, lfe_gain_db %g" % (dev["node.name"], " ".join(dev_pos), angles or "standard", lfe_db))
 
 
 # ---------------------------------------------------------------- record
@@ -128,11 +137,7 @@ print("  other %d positions silent" % (len(NAMES) - len(active)))
 if not active:
     sys.exit("the Master's input is silent: play something into the Master and rerun")
 
-decoders = {layout: g.allrad(g.LAYOUTS[layout])}
-ENC = g.encoder_matrix()                                  # NCH x positions
-DEC = g.decoder_matrix(decoders, layout)                  # DEC_OUT x NCH
-M = [[sum(DEC[g.DEC_OUT.index(s)][c] * ENC[c][i] for c in range(g.NCH)) for i in range(len(NAMES))]
-     for s in dev_pos]
+M = [R[g.IDX[s]] for s in dev_pos]                       # device channels x 35 inputs
 
 MIRROR = {}
 for i, name in enumerate(NAMES):                          # left/right mirror image of each position
@@ -185,5 +190,5 @@ def compare(pr, label):
         print("  %-7s %13.1f %15.1f %14.1f dB" % (spk, db(pm), db(pp), db(res) - db(pm)))
 
 
-compare(pred, "device output vs prediction (decoder %s x encoder x Master input):" % layout)
+compare(pred, "device output vs prediction (bed router x Master input):")
 compare(predict(swap=True), "control: prediction with left and right swapped:")

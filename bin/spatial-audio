@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""spatial-audio: settings of the PipeWire Master (Linux Spatial Audio).
+
+Settings live in ~/.config/spatial-audio/settings.ini (a [global] section and
+[device "<node.name>"] sections, which override [global]); the file can also be
+edited by hand. After a change this command pokes the "spatial-audio"
+metadata, so the WirePlumber script applies it at once; hand edits apply
+within about a second.
+
+usage:
+  spatial-audio status
+  spatial-audio mode [MODE] [--device NAME | --global]
+      MODE: auto | headphones | speakers | passthrough
+      Without MODE: show the mode. Default target: the device the Master
+      plays into now.
+"""
+import os
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+SETTINGS = os.environ.get("SPATIAL_AUDIO_SETTINGS", os.path.join(HOME, ".config/spatial-audio/settings.ini"))
+ACTIVE = os.environ.get("SPATIAL_AUDIO_CONFIG", os.path.join(HOME, ".local/state/wireplumber/spatial-audio-active"))
+STATUS_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "spatial-audio")
+MODES = ("auto", "headphones", "speakers", "passthrough")
+
+
+def read_kv(path):
+    """key=value lines of a keyfile/INI, ignoring sections and comments."""
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith(("#", ";", "[")) and "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip()
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def read_settings(path=SETTINGS):
+    """{section: {key: value}} in file order."""
+    sections, cur = {}, None
+    try:
+        with open(path) as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    cur = s[1:-1].strip()
+                    sections.setdefault(cur, {})
+                elif cur is not None and s and not s.startswith(("#", ";")) and "=" in s:
+                    k, v = s.split("=", 1)
+                    sections[cur][k.strip()] = v.strip()
+    except FileNotFoundError:
+        pass
+    return sections
+
+
+def section_name(device):
+    return "global" if device is None else 'device "%s"' % device
+
+
+def setting(device, key, default=None):
+    """The effective value for a device: its own section, else [global]."""
+    s = read_settings()
+    if device is not None and key in s.get(section_name(device), {}):
+        return s[section_name(device)][key]
+    return s.get("global", {}).get(key, default)
+
+
+def write_setting(device, key, value, path=SETTINGS):
+    """Set key in the device's (or global) section, keeping every other line."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    header = "[%s]" % section_name(device)
+    start = next((i for i, l in enumerate(lines) if l.strip() == header), None)
+    if start is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines += [header, "%s = %s" % (key, value)]
+    else:
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
+        for i in range(start + 1, end):
+            s = lines[i].strip()
+            if "=" in s and not s.startswith(("#", ";")) and s.split("=", 1)[0].strip() == key:
+                lines[i] = "%s = %s" % (key, value)
+                break
+        else:
+            last = max(i for i in range(start, end) if lines[i].strip())
+            lines.insert(last + 1, "%s = %s" % (key, value))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
+def poke():
+    """Ask the WirePlumber script to apply the settings now."""
+    r = subprocess.run(["pw-metadata", "-n", "spatial-audio", "0", "spatial-audio.changed", str(time.time())],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print("note: the WirePlumber script isn't reachable; the change applies within about a second anyway")
+
+
+def active_device():
+    return read_kv(ACTIVE).get("device") or None
+
+
+def cmd_status(_):
+    a = read_kv(ACTIVE)
+    if not a:
+        print("no active device yet (%s missing): is the v2 WirePlumber script running?" % ACTIVE)
+    else:
+        print("device:    %s" % a.get("device", "?"))
+        print("channels:  %s" % a.get("positions", "?"))
+        print("detected:  %s" % a.get("type", "?"))
+        print("mode:      %s (setting)" % setting(a.get("device"), "mode", "auto"))
+        print("serial:    %s" % a.get("serial", "?"))
+    for label in ("master", "master_decoder"):
+        st = read_kv(os.path.join(STATUS_DIR, label + ".status"))
+        if st:
+            print("\n%s: serial %s, mode %s, rendering %s" % (label, st.get("serial"), st.get("mode"), st.get("rendering")))
+            print("  outputs:   %s" % st.get("outputs", ""))
+            if st.get("imaginary"):
+                print("  imaginary: %s" % st["imaginary"])
+            for k in ("warning", "error"):
+                if k in st:
+                    print("  %s: %s" % (k, st[k]))
+
+
+def target_device(args):
+    if "--global" in args:
+        args.remove("--global")
+        return None, args
+    if "--device" in args:
+        i = args.index("--device")
+        dev = args[i + 1]
+        del args[i:i + 2]
+        return dev, args
+    dev = active_device()
+    if dev is None:
+        sys.exit("no active device known; use --device NAME or --global")
+    return dev, args
+
+
+def cmd_mode(args):
+    dev, args = target_device(args)
+    if not args:
+        print("%s: mode %s" % (dev or "global", setting(dev, "mode", "auto")))
+        return
+    mode = args[0]
+    if mode not in MODES:
+        sys.exit("mode must be one of: %s" % ", ".join(MODES))
+    write_setting(dev, "mode", mode)
+    print("%s: mode %s" % (dev or "global", mode))
+    poke()
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    cmds = {"status": cmd_status, "mode": cmd_mode}
+    if args[0] not in cmds:
+        sys.exit("unknown command %r; see spatial-audio --help" % args[0])
+    cmds[args[0]](args[1:])
+
+
+if __name__ == "__main__":
+    main()

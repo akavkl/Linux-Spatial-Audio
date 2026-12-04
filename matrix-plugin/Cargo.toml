@@ -1,6 +1,6 @@
 [package]
 name = "master-ambisonics"
-version = "1.0.1"
+version = "2.0.0"
 edition = "2024"
 description = "LADSPA matrix plugins for the PipeWire Master: 35 positions -> 7th-order Ambisonics -> speakers"
 publish = false
