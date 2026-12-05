@@ -179,13 +179,16 @@ fn prebuild(path: &str, rate: u32, cancel: &dyn Fn() -> bool) -> Result<bool, St
 }
 
 pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::Result<JoinHandle<()>> {
+    // What the status file shows now (written by `instantiate`), read here and
+    // not in the thread: PipeWire may call `activate` before the new thread
+    // first runs, and the worker must still see that as a change.
+    let mut shown_latency = shared.reported_latency.load(Ordering::Acquire);
+    let mut shown_headroom = shared.headroom_centi_db.load(Ordering::Relaxed);
     thread::Builder::new().name(format!("spatial-{}", shared.label)).spawn(move || {
         let mut last_serial = cfg.serial;
         let mut last_stamps = config::stamps();
         let mut pending = design.pending;
         let mut shown = (cfg, design);
-        let mut shown_latency = shared.reported_latency.load(Ordering::Acquire);
-        let mut shown_headroom = shared.headroom_centi_db.load(Ordering::Relaxed);
         let mut pb = Prebuild::plan(&shared, &shown.0, &shown.1);
         let mut pb_waiting = false;
         loop {

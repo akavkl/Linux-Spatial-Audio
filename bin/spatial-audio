@@ -156,7 +156,7 @@ def poke_reactivate():
                    capture_output=True, text=True)
 
 
-PLUGIN_OF_SINK = {"master_position": "master", "master_ambisonics": "master_decoder"}
+PLUGIN_OF_SINK = {"master_position": "master", "master_ambisonics": "master_decoder", "master_objects": "master_objects"}
 
 
 def running_plugins():
@@ -218,7 +218,7 @@ def cmd_status(_):
         print("detected:  %s" % a.get("type", "?"))
         print("mode:      %s (setting)" % setting(a.get("device"), "mode", "auto"))
         print("serial:    %s" % a.get("serial", "?"))
-    for label in ("master", "master_decoder"):
+    for label in ("master", "master_decoder", "master_objects"):
         st = read_kv(os.path.join(STATUS_DIR, label + ".status"))
         if st:
             print("\n%s: serial %s, mode %s, rendering %s" % (label, st.get("serial"), st.get("mode"), st.get("rendering")))

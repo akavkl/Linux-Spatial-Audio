@@ -14,7 +14,7 @@ Keep this file current: update it in the same commit as any change it describes,
 - Done: M4 (headphones mode for `master` and `master_decoder`, cold-start stand-in, latency re-activation through the command and the script). Installed live on 2026-12-05; the MOMENTUM 4 has `mode = headphones` in its settings section (it reports `port.type spdif`, so auto says speakers).
 - Done: M5 (speakers mode: virtual speakers by crosstalk cancellation, `virt.rs`, `ctc.rs`; CLI `angles`, `virtual`, `target`). Installed live on 2026-12-05 and checked on the X4 and the laptop speakers.
 - Done: M6 (Master Objects: `objects.rs`, third plugin `master_objects`, sink "Master Objects", CLI `object`). Installed live on 2026-12-05 and checked on the X4.
-- Done: M7 (HRTF disk cache `cache.rs`, prebuilding for PipeWire's allowed rates; not installed).
+- Done: M7 (HRTF disk cache `cache.rs`, prebuilding for PipeWire's allowed rates). Installed live on 2026-12-05: on the X4 the table was built once, saved, and loaded from disk at the next restart (no stand-in).
 - Next: M8 (optional).
 - Every mode still renders as panning (pass-through) until M4 (headphones) and M5 (virtual speakers). Rollback to v1: `git checkout v1.0.1 && python3 generate.py`, then restart the three services.
 
@@ -88,6 +88,8 @@ Decisions and facts from M7:
 - Any mismatch (key, length, checksum, sizes) is a miss: rebuilt and replaced. Writes go to a temporary name, then rename. Saved only if the SOFA file still has the key it was read with. A write deletes the same SOFA path's files under any other key; other SOFA paths' files stay (user, 2026-12-05).
 - Loaded in `instantiate` on a hit (user, 2026-12-05): set 1.1 ms, 192 kHz filters 0.1 ms, plus reading and hashing the SOFA file; a new process renders HRTF from its first call (check: whole child run 42 ms). The panning stand-in only appears when nothing is cached.
 - Prebuilding (user: PipeWire's allowed rates): the script reads `clock.allowed-rates` from the `settings` metadata (and follows its changes) into the state file as `allowed_rates`; the worker of a headphones scene plugin (`master_decoder`, `master_objects`) builds the SH filters for each allowed rate the disk lacks, one per step, disk only (not memory). A step is cancelled by a new serial or shutdown and redone later (checks at most 20 ms apart; `build_headphone_sh_with`); one plugin prebuilds at a time (`PREBUILD` lock). Status lines: `hrtf_tables=memory|disk|built` (where the design's tables came from when it was built), `sh_cached_rates`, `sh_prebuild_rates`; `spatial-audio status` shows them.
+- Bug found live while installing M7 (present since M4), fixed: the worker read the latency PipeWire had read (`reported_latency`) and the headroom when its thread first ran, so if `activate` came first (it follows `instantiate` at once on PipeWire's main thread) the status never got `reported_latency`, and `spatial-audio mode|latency` skipped the re-activation. `spawn` now reads them before starting the thread. Regression test `tests/startup.rs` (pinned to one CPU, activate right after instantiate: 20 of 20 failed before).
+- The CLI now knows `master_objects` (an M6 omission): `status` lists it, and `mode|latency` wait for it and re-activate on its account (user, 2026-12-05).
 - Known (pre-existing, unchanged): the in-memory caches key a SOFA file by path and mtime, and the design cache by settings, so replacing a SOFA file in place takes effect at the next PipeWire restart.
 
 ## How it runs (v2, installed)
@@ -103,7 +105,7 @@ Decisions and facts from M7:
 ## Applying a change
 
 1. Edit `generate.py` or `matrix-plugin/`.
-2. In `matrix-plugin/`, run `cargo test` and `RUSTFLAGS="-C target-cpu=native" cargo test --release` (includes `tests/no_alloc.rs`: `run()` must make zero allocator calls). Build both kernels into a scratch target dir (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, and `cargo build --release --features intrinsics`) and run `python3 -I tests/check_plugin.py <built .so>` on each. Every check passes before anything is installed.
+2. In `matrix-plugin/`, run `cargo test` and `RUSTFLAGS="-C target-cpu=native" cargo test --release` (includes `tests/no_alloc.rs`: `run()` must make zero allocator calls, and `tests/startup.rs`). Build both kernels into a scratch target dir (`RUSTFLAGS="-C target-cpu=native" cargo build --release`, and `cargo build --release --features intrinsics`) and run `python3 -I tests/check_plugin.py <built .so>` on each. Every check passes before anything is installed.
 3. Ask the user before applying: the restart cuts their audio.
 4. Copy the live files (PipeWire config, Lua script, installed `.so`) somewhere safe, run `python3 generate.py` (`--intrinsics` for the AVX2 kernel), then `systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service`.
 5. Verify live: no errors in `journalctl --user -u pipewire -u wireplumber`; `pw-link -l` shows both `.output` nodes linked to the device; `spatial-audio status` shows the device and both plugins at the current serial (plugins only exist while audio flows); cost with `pw-top -b`; `python3 -I tests/check_recording.py` while something plays into the Master.
