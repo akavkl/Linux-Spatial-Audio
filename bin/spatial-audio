@@ -226,6 +226,11 @@ def cmd_status(_):
             print("  latency:   %s samples (PipeWire last read %s)" % (st.get("latency_samples", "?"), st.get("reported_latency", "-")))
             if st.get("imaginary"):
                 print("  imaginary: %s" % st["imaginary"])
+            if st.get("hrtf_tables"):
+                print("  tables:    %s (where the HRTF tables came from: memory, disk cache, or built)" % st["hrtf_tables"])
+            if "sh_cached_rates" in st:
+                todo = st.get("sh_prebuild_rates", "")
+                print("  prebuilt:  %s Hz%s" % (st["sh_cached_rates"] or "none", (", building " + todo) if todo else ""))
             for k in ("warning", "error"):
                 if k in st:
                     print("  %s: %s" % (k, st[k]))

@@ -33,6 +33,7 @@ use std::time::SystemTime;
 use realfft::num_complex::Complex64 as C64;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
+use crate::cache;
 use crate::geometry::{Mesh, Vec3, group_directions, solid_angle, unit};
 use crate::mysofa;
 use crate::sh::{self, NCH};
@@ -714,7 +715,14 @@ pub struct ShFit {
 ///    diffuse response is sum |c|^2 / (2n + 1), made equal to the targets'),
 ///    then cut once more.
 pub fn build_headphone_sh(set: &HrtfSet, rate: f64) -> Result<HeadphoneSh, String> {
+    build_headphone_sh_with(set, rate, &|| false)
+}
+
+/// `build_headphone_sh` that gives up with `Err(CANCELLED)` soon after
+/// `cancel` returns true (checked per direction, per bin and per pass).
+pub fn build_headphone_sh_with(set: &HrtfSet, rate: f64, cancel: &dyn Fn() -> bool) -> Result<HeadphoneSh, String> {
     use std::f64::consts::{FRAC_PI_2, PI};
+    let stop = || if cancel() { Err(CANCELLED.to_string()) } else { Ok(()) };
     let taps = taps_at(set, rate);
     let nd = (2 * taps).next_power_of_two();
     let bins = nd / 2 + 1;
@@ -733,6 +741,7 @@ pub fn build_headphone_sh(set: &HrtfSet, rate: f64) -> Result<HeadphoneSh, Strin
     let mut t_re = vec![0.0; 2 * bins * np];
     let mut t_im = vec![0.0; 2 * bins * np];
     for p in 0..np {
+        stop()?;
         for ear in 0..2 {
             onset[p * 2 + ear] = set.interpolate(&set.fit_w[p], ear, &mut db);
             syn.filter(&db, onset[p * 2 + ear], &mut h, true);
@@ -879,6 +888,7 @@ pub fn build_headphone_sh(set: &HrtfSet, rate: f64) -> Result<HeadphoneSh, Strin
     // (3) least squares at every bin.
     let (mut tr, mut ti) = (vec![0.0; np], vec![0.0; np]);
     for ear in 0..2 {
+        stop()?;
         for j in 0..bins {
             tr.copy_from_slice(&t_re[at(ear, j)..at(ear, j) + np]);
             ti.copy_from_slice(&t_im[at(ear, j)..at(ear, j) + np]);
@@ -917,6 +927,7 @@ pub fn build_headphone_sh(set: &HrtfSet, rate: f64) -> Result<HeadphoneSh, Strin
     let mut passes = 0;
     let mut last = f64::INFINITY;
     while passes < MAGLS_MAX_PASSES {
+        stop()?;
         time_limit(&mut fd, &mut c_re, &mut c_im);
         let mut err = 0.0;
         let (k_re, k_im) = (c_re.clone(), c_im.clone());
@@ -942,6 +953,7 @@ pub fn build_headphone_sh(set: &HrtfSet, rate: f64) -> Result<HeadphoneSh, Strin
     time_limit(&mut fd, &mut c_re, &mut c_im);
     // (5) diffuse-field correction, then cut again (twice: the cut moves it a little).
     for _ in 0..2 {
+    stop()?;
     for j in 0..bins {
         let want: f64 = (0..2).map(|ear| (0..np).map(|p| area[p] * t_mag[at(ear, j) + p].powi(2)).sum::<f64>()).sum::<f64>() / total;
         let mut got = 0.0;
@@ -991,7 +1003,8 @@ pub fn build_headphone_sh(set: &HrtfSet, rate: f64) -> Result<HeadphoneSh, Strin
     Ok(HeadphoneSh { taps, filters, symmetric: set.symmetric, fit: ShFit { passes, magls_db, ls_db } })
 }
 
-// In-process caches, keyed by path and modification time (and rate).
+// In-process caches, keyed by path and modification time (and rate), in
+// front of the disk cache (`cache.rs`).
 type SetCache = Vec<(String, Option<SystemTime>, Arc<HrtfSet>)>;
 type ShCache = Vec<(String, Option<SystemTime>, u32, Arc<HeadphoneSh>)>;
 static SETS: Mutex<SetCache> = Mutex::new(Vec::new());
@@ -1001,42 +1014,120 @@ fn mtime(path: &str) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// Where a design's HRTF tables came from (for the status file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Memory,
+    Disk,
+    Built,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Memory => "memory",
+            Source::Disk => "disk",
+            Source::Built => "built",
+        }
+    }
+}
+
+/// The error a cancelled build returns.
+pub const CANCELLED: &str = "cancelled";
+
+fn remember_set(c: &mut SetCache, path: &str, m: Option<SystemTime>, s: Arc<HrtfSet>) {
+    c.push((path.to_string(), m, s));
+    if c.len() > 2 {
+        c.remove(0);
+    }
+}
+
+fn remember_sh(c: &mut ShCache, path: &str, m: Option<SystemTime>, rate: u32, h: Arc<HeadphoneSh>) {
+    c.push((path.to_string(), m, rate, h));
+    if c.len() > 4 {
+        c.remove(0);
+    }
+}
+
+/// Saves under `key` only if the SOFA file still has that key (it was not
+/// replaced while the tables were built from it). Errors are ignored: the
+/// tables are built again next time.
+fn save_if_unchanged(path: &str, key: cache::Key, save: impl FnOnce(&std::path::Path) -> std::io::Result<()>) {
+    if let Some(dir) = cache::dir()
+        && cache::Key::of(path) == Some(key)
+    {
+        let _ = save(&dir);
+    }
+}
+
 /// The analysed set for a SOFA file (built once per file version; the lock
 /// is held while building, so a second plugin waits and then reuses it).
 pub fn set(path: &str) -> Result<Arc<HrtfSet>, String> {
+    set_with_source(path).map(|(s, _)| s)
+}
+
+/// `set`, and where it came from: memory, the disk cache, or analysed now
+/// (then saved to the disk cache).
+pub fn set_with_source(path: &str) -> Result<(Arc<HrtfSet>, Source), String> {
     let m = mtime(path);
     let mut c = SETS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pos) = c.iter().position(|(p, t, _)| p == path && *t == m) {
         let e = c.remove(pos);
         let s = e.2.clone();
         c.push(e);
-        return Ok(s);
+        return Ok((s, Source::Memory));
+    }
+    let key = cache::Key::of(path);
+    if let (Some(dir), Some(k)) = (cache::dir(), key)
+        && let Some(s) = cache::load_set(&dir, &k)
+    {
+        let s = Arc::new(s);
+        remember_set(&mut c, path, m, s.clone());
+        return Ok((s, Source::Disk));
     }
     let s = Arc::new(analyse(path)?);
-    c.push((path.to_string(), m, s.clone()));
-    if c.len() > 2 {
-        c.remove(0);
+    if let Some(k) = key {
+        save_if_unchanged(path, k, |dir| cache::save_set(dir, &k, &s));
     }
-    Ok(s)
+    remember_set(&mut c, path, m, s.clone());
+    Ok((s, Source::Built))
 }
 
-/// The analysed set if it is already cached, without waiting: `None` when it
-/// is not built yet or another thread is building it right now.
-pub fn set_if_cached(path: &str) -> Option<Arc<HrtfSet>> {
+/// The analysed set if it is in memory or on disk, without building it or
+/// waiting: `None` when it is not built yet or another thread is building it
+/// right now. Reading the disk cache here is allowed in `instantiate` (user,
+/// 2026-12-05): a few ms, and HRTF rendering from the first sample.
+pub fn set_if_cached(path: &str) -> Option<(Arc<HrtfSet>, Source)> {
     let m = mtime(path);
-    let c = SETS.try_lock().ok()?;
-    c.iter().find(|(p, t, _)| p == path && *t == m).map(|e| e.2.clone())
+    let mut c = SETS.try_lock().ok()?;
+    if let Some(e) = c.iter().find(|(p, t, _)| p == path && *t == m) {
+        return Some((e.2.clone(), Source::Memory));
+    }
+    let s = Arc::new(cache::load_set(&cache::dir()?, &cache::Key::of(path)?)?);
+    remember_set(&mut c, path, m, s.clone());
+    Some((s, Source::Disk))
 }
 
-/// Headphone SH filters if already cached, without waiting.
-pub fn headphone_sh_if_cached(path: &str, rate: u32) -> Option<Arc<HeadphoneSh>> {
+/// Headphone SH filters if in memory or on disk, without building or waiting.
+pub fn headphone_sh_if_cached(path: &str, rate: u32) -> Option<(Arc<HeadphoneSh>, Source)> {
     let m = mtime(path);
-    let c = SHS.try_lock().ok()?;
-    c.iter().find(|(p, t, r, _)| p == path && *t == m && *r == rate).map(|e| e.3.clone())
+    let mut c = SHS.try_lock().ok()?;
+    if let Some(e) = c.iter().find(|(p, t, r, _)| p == path && *t == m && *r == rate) {
+        return Some((e.3.clone(), Source::Memory));
+    }
+    let h = Arc::new(cache::load_sh(&cache::dir()?, &cache::Key::of(path)?, rate)?);
+    remember_sh(&mut c, path, m, rate, h.clone());
+    Some((h, Source::Disk))
 }
 
-/// Headphone SH filters for a SOFA file at a rate (cached).
+/// Headphone SH filters for a SOFA file at a rate (cached in memory and on disk).
+#[cfg(test)]
 pub fn headphone_sh(path: &str, rate: u32) -> Result<Arc<HeadphoneSh>, String> {
+    headphone_sh_with_source(path, rate).map(|(h, _)| h)
+}
+
+/// `headphone_sh`, and where the filters came from.
+pub fn headphone_sh_with_source(path: &str, rate: u32) -> Result<(Arc<HeadphoneSh>, Source), String> {
     let m = mtime(path);
     {
         let mut c = SHS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1044,17 +1135,50 @@ pub fn headphone_sh(path: &str, rate: u32) -> Result<Arc<HeadphoneSh>, String> {
             let e = c.remove(pos);
             let s = e.3.clone();
             c.push(e);
-            return Ok(s);
+            return Ok((s, Source::Memory));
         }
+    }
+    let key = cache::Key::of(path);
+    if let (Some(dir), Some(k)) = (cache::dir(), key)
+        && let Some(h) = cache::load_sh(&dir, &k, rate)
+    {
+        let h = Arc::new(h);
+        remember_sh(&mut SHS.lock().unwrap_or_else(|e| e.into_inner()), path, m, rate, h.clone());
+        return Ok((h, Source::Disk));
     }
     let s = set(path)?;
     let h = Arc::new(build_headphone_sh(&s, rate as f64)?);
-    let mut c = SHS.lock().unwrap_or_else(|e| e.into_inner());
-    c.push((path.to_string(), m, rate, h.clone()));
-    if c.len() > 4 {
-        c.remove(0);
+    if let Some(k) = key {
+        save_if_unchanged(path, k, |dir| cache::save_sh(dir, &k, rate, &h));
     }
-    Ok(h)
+    remember_sh(&mut SHS.lock().unwrap_or_else(|e| e.into_inner()), path, m, rate, h.clone());
+    Ok((h, Source::Built))
+}
+
+/// Background prebuilding (M7): builds the SH filters for `rate` and saves
+/// them to the disk cache only (not memory), unless they are there already.
+/// Returns whether it built them; `Err(CANCELLED)` when `cancel` said so.
+pub fn prebuild_sh(path: &str, rate: u32, cancel: &dyn Fn() -> bool) -> Result<bool, String> {
+    let (Some(dir), Some(key)) = (cache::dir(), cache::Key::of(path)) else {
+        return Err(format!("{path}: no cache directory, or the file can't be read"));
+    };
+    if cache::has_sh(&dir, &key, rate) {
+        return Ok(false);
+    }
+    let s = set(path)?;
+    let h = build_headphone_sh_with(&s, rate as f64, cancel)?;
+    if cache::Key::of(path) == Some(key) {
+        cache::save_sh(&dir, &key, rate, &h).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(true)
+}
+
+/// Per rate: whether the disk cache has SH filters for `path` (header check).
+pub fn sh_rates_on_disk(path: &str, rates: &[u32]) -> Vec<bool> {
+    match (cache::dir(), cache::Key::of(path)) {
+        (Some(d), Some(k)) => rates.iter().map(|&r| cache::has_sh(&d, &k, r)).collect(),
+        _ => vec![false; rates.len()],
+    }
 }
 
 #[cfg(test)]
@@ -1278,6 +1402,47 @@ mod tests {
         assert!(ls_nmse < -10.0, "low band error {ls_nmse} dB");
         assert!(df_worst < 1.0, "diffuse response off by {df_worst} dB");
         assert!(worst_sym < 1e-2, "left/right parity off by {worst_sym}");
+    }
+
+    /// A cancelled build (prebuilding, M7) gives up soon: while synthesising
+    /// the targets and during MagLS. Release only (minutes unoptimised).
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_cancelled_build_stops_early() {
+        let Some(s) = kemar() else { return };
+        let t0 = Instant::now();
+        build_headphone_sh(&s, 48000.0).unwrap();
+        let full = t0.elapsed().as_secs_f64();
+        let np = s.fit_dirs.len();
+        // the longest stretch without a check: how late a cancel can be
+        let last = std::cell::Cell::new(Instant::now());
+        let gap = std::cell::Cell::new((0.0f64, 0usize));
+        let n = std::cell::Cell::new(0usize);
+        build_headphone_sh_with(&s, 48000.0, &|| {
+            let dt = last.get().elapsed().as_secs_f64();
+            n.set(n.get() + 1);
+            if dt > gap.get().0 {
+                gap.set((dt, n.get()));
+            }
+            last.set(Instant::now());
+            false
+        })
+        .unwrap();
+        eprintln!("{} checks, longest gap {:.0} ms (before check {})", n.get(), gap.get().0 * 1e3, gap.get().1);
+        assert!(gap.get().0 < 0.25 * full, "a cancel can wait {:.0} ms", gap.get().0 * 1e3);
+        for after in [np / 3, np + 5] {
+            let calls = std::cell::Cell::new(0usize);
+            let t0 = Instant::now();
+            let r = build_headphone_sh_with(&s, 48000.0, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() > after
+            });
+            let secs = t0.elapsed().as_secs_f64();
+            assert_eq!(r.err().as_deref(), Some(CANCELLED), "cancel after {after} checks");
+            assert_eq!(calls.get(), after + 1, "stopped at the first true");
+            assert!(secs < full, "cancelled after {after} checks: {secs:.2} s, full build {full:.2} s");
+            eprintln!("cancelled after {after} checks in {:.0} ms (full build {:.0} ms)", secs * 1e3, full * 1e3);
+        }
     }
 
     /// Cold-build times (run with `cargo test --release cold_build -- --ignored --nocapture`).

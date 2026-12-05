@@ -77,6 +77,9 @@ pub struct Design {
     /// What is actually rendered, for the status file.
     pub rendering: String,
     pub imaginary: Vec<(f64, f64)>,
+    /// Where the HRTF tables came from when this design was built (memory,
+    /// disk cache, built now); `None` if it uses none.
+    pub tables: Option<hrtf::Source>,
 }
 
 /// The device's real speakers (not LFE) in enum order; FL/FR if it has none
@@ -360,10 +363,12 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
     let mut pairs = Vec::new();
     let mut sum_diff = false;
     let what;
+    let tables;
     match kind {
         Kind::Master => {
-            let set = if allow_slow { Some(hrtf::set(&cfg.hrtf)?) } else { hrtf::set_if_cached(&cfg.hrtf) };
-            let Some(set) = set else { return Ok(stand_in(kind, cfg, rate)) };
+            let set = if allow_slow { Some(hrtf::set_with_source(&cfg.hrtf)?) } else { hrtf::set_if_cached(&cfg.hrtf) };
+            let Some((set, source)) = set else { return Ok(stand_in(kind, cfg, rate)) };
+            tables = source;
             let beds: Vec<usize> = (0..N_POS).filter(|&i| !IS_LFE[i]).collect();
             let dirs: Vec<(f64, f64)> = beds.iter().map(|&i| cfg.angles[i]).collect();
             let (taps, f) = hrtf::filters_at(&set, &dirs, rate as f64);
@@ -385,8 +390,13 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
             );
         }
         Kind::Decoder => {
-            let hp = if allow_slow { Some(hrtf::headphone_sh(&cfg.hrtf, rate)?) } else { hrtf::headphone_sh_if_cached(&cfg.hrtf, rate) };
-            let Some(hp) = hp else { return Ok(stand_in(kind, cfg, rate)) };
+            let hp = if allow_slow {
+                Some(hrtf::headphone_sh_with_source(&cfg.hrtf, rate)?)
+            } else {
+                hrtf::headphone_sh_if_cached(&cfg.hrtf, rate)
+            };
+            let Some((hp, source)) = hp else { return Ok(stand_in(kind, cfg, rate)) };
+            tables = source;
             let taps = hp.taps;
             let filter = |ear: usize, c: usize| hp.filters[(ear * NCH + c) * taps..(ear * NCH + c + 1) * taps].to_vec();
             for c in 0..NCH {
@@ -426,6 +436,7 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
         sum_diff,
         pending: false,
         no_headroom: false,
+        tables: Some(tables),
         feeds: None,
         rendering: format!("headphones: {what} from {} ({:?}, blocks up to {b_max})", cfg.hrtf, timing),
         imaginary: Vec::new(),
@@ -453,6 +464,7 @@ fn stand_in(kind: Kind, cfg: &Config, rate: u32) -> Design {
         sum_diff: false,
         pending: true,
         no_headroom: false,
+        tables: None,
         feeds: None,
         rendering: "headphones: panning while the HRTF tables are built".to_string(),
         imaginary,
@@ -504,6 +516,7 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
         sum_diff: false,
         pending: false,
         no_headroom: false,
+        tables: None,
         feeds: None,
         rendering,
         imaginary,
@@ -538,6 +551,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             sum_diff: false,
             pending: false,
             no_headroom: false,
+            tables: None,
             feeds: None,
             rendering: format!("speakers: panning, no virtual speaker needed{dropped}"),
             imaginary,
@@ -563,14 +577,15 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             sum_diff: false,
             pending: false,
             no_headroom: false,
+            tables: None,
             feeds: None,
             rendering: format!("speakers (test): virtual {} on spare outputs", virt::names(&v.virt)),
             imaginary,
         });
     }
     let tau = ctc::tau_samples(rate as f64);
-    let set = if allow_slow { Some(hrtf::set(&cfg.hrtf)?) } else { hrtf::set_if_cached(&cfg.hrtf) };
-    let Some(set) = set else {
+    let set = if allow_slow { Some(hrtf::set_with_source(&cfg.hrtf)?) } else { hrtf::set_if_cached(&cfg.hrtf) };
+    let Some((set, tables)) = set else {
         // Stand-in: the real speakers only, with the final latency.
         let (g0, imag0) = match kind {
             Kind::Master => bed_matrix(cfg),
@@ -588,6 +603,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             sum_diff: false,
             pending: true,
             no_headroom: false,
+            tables: None,
             feeds: None,
             rendering: "speakers: panning while the HRTF tables are built".to_string(),
             imaginary: imag0,
@@ -619,6 +635,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
         sum_diff: false,
         pending: false,
         no_headroom: false,
+        tables: Some(tables),
         feeds: Some(Feeds { virt: v.virt.clone(), gains: gvf }),
         rendering: format!(
             "speakers: virtual {} by crosstalk cancellation on {} ({taps} taps, {:.1} ms modelling delay, {:?}){dropped}",
@@ -633,7 +650,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
 
 /// The part of a configuration a design depends on (the rate is keyed apart).
 fn design_key(cfg: &Config) -> Config {
-    Config { serial: 0, device: String::new(), warnings: Vec::new(), ..cfg.clone() }
+    Config { serial: 0, device: String::new(), allowed_rates: Vec::new(), warnings: Vec::new(), ..cfg.clone() }
 }
 
 const CACHE_SIZE: usize = 8;

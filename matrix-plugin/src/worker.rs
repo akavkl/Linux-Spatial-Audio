@@ -13,17 +13,24 @@
 //! - The status file also records the latency the plugin last reported at
 //!   activation (`reported_latency`), so the `spatial-audio` command can tell
 //!   when PipeWire needs a re-activation to read a new latency.
+//! - Prebuilding (M7): once a headphones design of the scene (`Kind::Decoder`)
+//!   is in place, the worker builds the SH filters for every rate PipeWire
+//!   allows (`allowed_rates`, from the script) that the disk cache lacks, one
+//!   rate per step, into the disk cache only. A step is cancelled by a new
+//!   serial or shutdown (and redone later); one plugin prebuilds at a time
+//!   (`PREBUILD`), the others then find the files on disk.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, Mode};
 use crate::design::{self, Design, Kind};
 use crate::engine;
+use crate::hrtf;
 use crate::kernel::Plan;
 use crate::positions::{NAMES, N_POS};
 
@@ -120,6 +127,57 @@ pub fn build(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Ar
         .and_then(|r| r)
 }
 
+/// Held while a worker prebuilds, so plugins in one process take turns.
+static PREBUILD: Mutex<()> = Mutex::new(());
+
+/// The headphone SH filters per allowed rate: on disk, still to build, failed.
+#[derive(Default)]
+struct Prebuild {
+    on_disk: Vec<u32>,
+    todo: Vec<u32>,
+    failed: Vec<String>,
+}
+
+impl Prebuild {
+    /// After a design is in place. Only headphones designs of the scene use SH
+    /// filters; the current rate is never prebuilt (it is in memory already).
+    fn plan(shared: &Shared, cfg: &Config, d: &Design) -> Prebuild {
+        let mut p = Prebuild::default();
+        if shared.kind != Kind::Decoder || cfg.mode != Mode::Headphones || d.tables.is_none() {
+            return p;
+        }
+        for (&r, on) in cfg.allowed_rates.iter().zip(hrtf::sh_rates_on_disk(&cfg.hrtf, &cfg.allowed_rates)) {
+            if on {
+                p.on_disk.push(r);
+            } else if r != shared.rate {
+                p.todo.push(r);
+            }
+        }
+        p
+    }
+
+    fn lines(&self) -> String {
+        if self.on_disk.is_empty() && self.todo.is_empty() && self.failed.is_empty() {
+            return String::new();
+        }
+        let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let mut s = format!("sh_cached_rates={}
+sh_prebuild_rates={}
+", list(&self.on_disk), list(&self.todo));
+        for f in &self.failed {
+            s += &format!("warning=prebuilding headphone filters at {f}\n");
+        }
+        s
+    }
+}
+
+/// One prebuild step; a panic becomes an error.
+fn prebuild(path: &str, rate: u32, cancel: &dyn Fn() -> bool) -> Result<bool, String> {
+    catch_unwind(AssertUnwindSafe(|| hrtf::prebuild_sh(path, rate, cancel)))
+        .map_err(|_| "panic while prebuilding".to_string())
+        .and_then(|r| r)
+}
+
 pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name(format!("spatial-{}", shared.label)).spawn(move || {
         let mut last_serial = cfg.serial;
@@ -128,8 +186,10 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::
         let mut shown = (cfg, design);
         let mut shown_latency = shared.reported_latency.load(Ordering::Acquire);
         let mut shown_headroom = shared.headroom_centi_db.load(Ordering::Relaxed);
+        let mut pb = Prebuild::plan(&shared, &shown.0, &shown.1);
+        let mut pb_waiting = false;
         loop {
-            if !pending {
+            if !pending && (pb.todo.is_empty() || pb_waiting) {
                 thread::park_timeout(Duration::from_secs(1));
             }
             if shared.shutdown.load(Ordering::Acquire) {
@@ -141,32 +201,62 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::
             if reported != shown_latency || headroom != shown_headroom {
                 shown_latency = reported;
                 shown_headroom = headroom;
-                write_status(&shared, &shown.0, Some(&shown.1), None);
+                write_status(&shared, &shown.0, Some(&shown.1), None, &pb.lines());
             }
             let serial = shared.requested.load(Ordering::Acquire);
             let stamps = config::stamps();
-            if serial == last_serial && stamps == last_stamps && !pending {
+            if serial != last_serial || stamps != last_stamps || pending {
+                pending = false;
+                last_serial = serial;
+                last_stamps = stamps;
+                let cfg = Config::load();
+                match build(shared.kind, &cfg, shared.rate, true) {
+                    Ok(d) => {
+                        pb = Prebuild::plan(&shared, &cfg, &d);
+                        write_status(&shared, &cfg, Some(&d), None, &pb.lines());
+                        let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
+                        unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
+                        shown = (cfg, d);
+                    }
+                    Err(e) => {
+                        pb = Prebuild::default();
+                        write_status(&shared, &cfg, None, Some(&e), "");
+                    }
+                }
                 continue;
             }
-            pending = false;
-            last_serial = serial;
-            last_stamps = stamps;
-            let cfg = Config::load();
-            match build(shared.kind, &cfg, shared.rate, true) {
-                Ok(d) => {
-                    write_status(&shared, &cfg, Some(&d), None);
-                    let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
-                    unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
-                    shown = (cfg, d);
+            // One prebuild step, unless another plugin's worker is prebuilding.
+            let Some(&rate) = pb.todo.first() else { continue };
+            let _guard = match PREBUILD.try_lock() {
+                Ok(g) => g,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    pb_waiting = true;
+                    continue;
                 }
-                Err(e) => write_status(&shared, &cfg, None, Some(&e)),
+            };
+            pb_waiting = false;
+            let cancel = || shared.shutdown.load(Ordering::Acquire) || shared.requested.load(Ordering::Acquire) != last_serial;
+            match prebuild(&shown.0.hrtf, rate, &cancel) {
+                Err(e) if e == hrtf::CANCELLED => continue,
+                Ok(_) => {
+                    pb.todo.remove(0);
+                    pb.on_disk.push(rate);
+                    pb.on_disk.sort_unstable();
+                }
+                Err(e) => {
+                    pb.todo.remove(0);
+                    pb.failed.push(format!("{rate} Hz: {e}"));
+                }
             }
+            write_status(&shared, &shown.0, Some(&shown.1), None, &pb.lines());
         }
     })
 }
 
 /// `$XDG_RUNTIME_DIR/spatial-audio/<label>.status`, replaced atomically.
-pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Option<&str>) {
+/// `extra`: more `key=value` lines (the prebuild state).
+pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Option<&str>, extra: &str) {
     let label = shared.label;
     let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else { return };
     let dir = std::path::Path::new(&dir).join("spatial-audio");
@@ -190,7 +280,11 @@ pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Op
         }
         let imag: Vec<String> = d.imaginary.iter().map(|(a, e)| format!("{a}:{e}")).collect();
         s += &format!("imaginary={}\n", imag.join(","));
+        if let Some(t) = d.tables {
+            s += &format!("hrtf_tables={}\n", t.name());
+        }
     }
+    s += extra;
     for w in &cfg.warnings {
         s += &format!("warning={w}\n");
     }

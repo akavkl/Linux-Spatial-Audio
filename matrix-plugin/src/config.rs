@@ -4,7 +4,9 @@
 //!   `State("spatial-audio-active")`: `~/.local/state/wireplumber/spatial-audio-active`
 //!   (a GLib keyfile: `[spatial-audio-active]` then `key=value`), keys `serial`,
 //!   `device`, `positions` (comma list of PipeWire channel names), `type`
-//!   (`headphones` or `speakers`);
+//!   (`headphones` or `speakers`), `allowed_rates` (PipeWire's
+//!   `clock.allowed-rates`, comma list: the rates headphone filters are
+//!   prebuilt for);
 //! - the user's settings, `~/.config/spatial-audio/settings.ini`: a `[global]`
 //!   section and `[device "<node.name>"]` sections with keys `mode`
 //!   (`auto|headphones|speakers|passthrough`), `angles` (`FL:25:0, FR:-25`, i.e.
@@ -63,6 +65,9 @@ pub struct Config {
     /// to the next plugin instance) and where the distance level starts to fall.
     pub object_max_distance: f64,
     pub object_min_distance: f64,
+    /// PipeWire's allowed rates (from the script): the headphone SH filters are
+    /// prebuilt into the disk cache for these. Not part of any design.
+    pub allowed_rates: Vec<u32>,
     /// Problems found while reading (unknown keys or values), for the status file.
     pub warnings: Vec<String>,
 }
@@ -141,6 +146,7 @@ impl Config {
             test_no_headroom: false,
             object_max_distance: 100.0,
             object_min_distance: 1.0,
+            allowed_rates: Vec::new(),
             warnings: Vec::new(),
         };
         let mut device_type = "speakers".to_string();
@@ -149,6 +155,11 @@ impl Config {
                 "serial" => c.serial = v.parse().unwrap_or(0),
                 "device" => c.device = v,
                 "type" => device_type = v,
+                "allowed_rates" => {
+                    c.allowed_rates = v.split(',').filter_map(|r| r.trim().parse().ok()).filter(|&r: &u32| r > 0).collect();
+                    c.allowed_rates.sort_unstable();
+                    c.allowed_rates.dedup();
+                }
                 "positions" => {
                     for name in v.split(',').filter(|s| !s.trim().is_empty()) {
                         if let Some(i) = position_index(name) {
@@ -232,6 +243,9 @@ mod tests {
         assert_eq!(c.device, "alsa_output.x");
         assert_eq!(c.position_names(), "FL,FR,FC,LFE,SL,SR,RL,RR");
         assert_eq!(c.mode, Mode::Speakers);
+        assert!(c.allowed_rates.is_empty());
+        let c = Config::from_text(&format!("{ACTIVE}allowed_rates=96000, 44100,48000,x,0,48000\n"), "");
+        assert_eq!(c.allowed_rates, [44100, 48000, 96000]);
     }
 
     #[test]

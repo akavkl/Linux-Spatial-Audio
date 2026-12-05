@@ -4,7 +4,8 @@
 -- Follows the device the Master plays into (the node master_position.output
 -- links to) and tells the plugins about it:
 --   * writes the device's facts (node name, channel positions, headphones or
---     speakers) to State ("spatial-audio-active"), i.e.
+--     speakers) and PipeWire's clock.allowed-rates (the rates the plugins
+--     prebuild headphone filters for) to State ("spatial-audio-active"), i.e.
 --     ~/.local/state/wireplumber/spatial-audio-active, with a new serial, then
 --     sets each plugin's Serial control so it rebuilds; the plugin reads that
 --     file and the user's ~/.config/spatial-audio/settings.ini;
@@ -40,9 +41,14 @@ local meta_om = ObjectManager {
   Interest { type = "metadata", Constraint { "metadata.name", "=", "default" } },
 }
 
+-- PipeWire's own settings (clock.allowed-rates).
+local settings_om = ObjectManager {
+  Interest { type = "metadata", Constraint { "metadata.name", "=", "settings" } },
+}
+
 local state = State ("spatial-audio-active")
 local serial = tonumber ((state:load () or {}).serial or "0") or 0
-local published = nil   -- "<device>|<positions>|<type>" last written
+local published = nil   -- "<device>|<positions>|<type>|<rates>" last written
 local applied = {}      -- plugin sink bound-id -> serial last set on it
 local routed = {}       -- routed output name -> "<output id>:<device serial>"
 local dithered = nil    -- { id = device bound-id, previous = method }
@@ -161,6 +167,16 @@ local function update_dither (dev)
   end
 end
 
+-- "44100,48000,..." from clock.allowed-rates ("[ 44100, 48000, ... ]"), or "".
+local function allowed_rates ()
+  local m = settings_om:lookup ()
+  local v = m and m:find (0, "clock.allowed-rates")
+  if not v then return "" end
+  local rates = {}
+  for r in string.gmatch (v, "%d+") do table.insert (rates, r) end
+  return table.concat (rates, ",")
+end
+
 -- force: settings changed (spatial-audio command), so bump the serial even
 -- if the device didn't change.
 local function apply (force)
@@ -169,11 +185,13 @@ local function apply (force)
   local name = dev.properties ["node.name"] or ""
   local positions = positions_of (dev)
   local dtype = device_type (dev)
-  local key = name .. "|" .. positions .. "|" .. dtype
+  local rates = allowed_rates ()
+  local key = name .. "|" .. positions .. "|" .. dtype .. "|" .. rates
   if force or key ~= published then
     serial = serial + 1
     state:save {
       serial = tostring (serial), device = name, positions = positions, type = dtype,
+      allowed_rates = rates,
     }
     published = key
     log:info (string.format ("serial %d: %s (%s) %s", serial, name, positions, dtype))
@@ -235,6 +253,13 @@ nodes_om:activate ()
 links_om:activate ()
 devices_om:activate ()
 meta_om:activate ()
+settings_om:connect ("object-added", function (om, m)
+  m:connect ("changed", function (_, subject, key)
+    if key == "clock.allowed-rates" then apply (false) end
+  end)
+  apply (false)
+end)
+settings_om:activate ()
 
 -- A device's format (16-bit?) or route (headphones plugged in?) changed.
 SimpleEventHook {

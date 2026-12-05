@@ -71,6 +71,7 @@ fn config_dir() -> std::path::PathBuf {
             std::env::set_var("SPATIAL_AUDIO_CONFIG", dir.join("active"));
             std::env::set_var("SPATIAL_AUDIO_SETTINGS", dir.join("settings.ini"));
             std::env::set_var("XDG_RUNTIME_DIR", &dir);
+            std::env::set_var("SPATIAL_AUDIO_CACHE", dir.join("cache"));
         }
         std::fs::write(dir.join("settings.ini"), "[global]\nmode = auto\n").unwrap();
         write_active(&dir, 1, "FL,FR,FC,LFE,RL,RR,SL,SR");

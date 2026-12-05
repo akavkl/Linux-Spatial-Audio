@@ -7,17 +7,22 @@ is fed on its own and the plugin's effective gain matrix is measured and
 compared with generate.py's bed_matrix (master) or scene_matrix
 (master_decoder). Also checked: matched channels bit-exact, the limiter
 (never above its threshold, one gain for all outputs), the crossfade shape
-when the configuration changes, and the Applied/latency ports. --bench adds
+when the configuration changes, and the Applied/latency ports. The HRTF disk
+cache (M7) is checked across separate processes (`--cache-child` runs one
+plugin instance for the parent and reports back); every run uses a private
+cache directory (SPATIAL_AUDIO_CACHE). --bench adds
 the time per 1024-sample run() call; pin it to a P-core with taskset
 (P-cores are CPUs 0-7 on this machine).
 
 usage: python3 -I tests/check_plugin.py <plugin .so> [--bench]
 """
 import ctypes as C
+import json
 import math
 import os
 import random
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -36,6 +41,9 @@ ACTIVE, SETTINGS = os.path.join(TMP, "active"), os.path.join(TMP, "settings.ini"
 os.environ["SPATIAL_AUDIO_CONFIG"] = ACTIVE
 os.environ["SPATIAL_AUDIO_SETTINGS"] = SETTINGS
 os.environ["XDG_RUNTIME_DIR"] = TMP
+CACHE_CHILD = "--cache-child" in sys.argv
+if not CACHE_CHILD:
+    os.environ["SPATIAL_AUDIO_CACHE"] = os.path.join(TMP, "cache")
 RATE = 48000
 THR = 10 ** (-0.5 / 20)
 
@@ -97,12 +105,14 @@ def f32(x):
 SERIAL = [0]
 
 
-def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra=(), headroom=False):
+def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra=(), headroom=False, rates=None):
     """Write both config files with a fresh serial; returns the serial."""
     SERIAL[0] += 1
     with open(ACTIVE + ".tmp", "w") as f:
         f.write("[spatial-audio-active]\nserial=%d\ndevice=check\npositions=%s\ntype=speakers\n"
                 % (SERIAL[0], ",".join(positions)))
+        if rates:
+            f.write("allowed_rates=%s\n" % ",".join(map(str, rates)))
     os.replace(ACTIVE + ".tmp", ACTIVE)
     lines = ["[global]", "mode = %s" % mode, "lfe_gain_db = %r" % lfe_gain_db]
     if angles:
@@ -160,6 +170,60 @@ class Inst:
     def free(self):
         self.d.contents.cleanup(self.h)
 
+
+# --cache-child RATE RATES OUT [--prebuild]: one headphones master_decoder
+# instance at RATE (allowed rates RATES), in the cache directory the parent
+# gave (SPATIAL_AUDIO_CACHE). Writes to OUT: the status right after
+# instantiate, the response to impulses on ACN 0, 1 and 3 from the very first
+# call, and (after the HRTF design is in place, and with --prebuild after the
+# prebuilding is done, through two serial changes) the status and the response
+# again.
+if CACHE_CHILD:
+    a = sys.argv[sys.argv.index("--cache-child") + 1:]
+    c_rate, c_rates, c_out = int(a[0]), [int(r) for r in a[1].split(",")], a[2]
+    status_path = os.path.join(TMP, "spatial-audio", "master_decoder.status")
+
+    def first_response(inst):
+        out = []
+        for ch in (0, 1, 3):
+            inst.silence(1024)
+            inst.ins[ch][0] = 1.0
+            r = []
+            for _ in range(2):
+                inst.run(512)
+                r += [inst.outs[e][i] for e in (0, 1) for i in range(512)]
+                inst.silence(512)
+            out.append(r)
+        return out
+
+    def hp_config():
+        return configure(g.STANDARD_LAYOUTS["stereo"], mode="headphones", rates=c_rates)
+
+    serial = hp_config()
+    inst = Inst("master_decoder", c_rate)
+    inst.ctrl[0].value = float(serial)      # as PipeWire would: no extra rebuild on the first call
+    res = {"status0": open(status_path).read()}
+    res["ir0"] = first_response(inst)
+    start = time.time()
+    while "while the HRTF tables are built" in open(status_path).read():
+        assert time.time() - start < 120, "HRTF design never built"
+        inst.run(1024); time.sleep(0.01)
+    if "--prebuild" in sys.argv:
+        for _ in range(2):          # serial changes cancel a prebuild step; it must resume
+            time.sleep(0.3)
+            inst.apply(hp_config())
+        want = "sh_cached_rates=%s\n" % ",".join(map(str, sorted(c_rates)))
+        while want not in open(status_path).read() or "sh_prebuild_rates=\n" not in open(status_path).read():
+            assert time.time() - start < 300, "prebuilding never finished:\n" + open(status_path).read()
+            inst.run(1024); time.sleep(0.05)
+    for _ in range(4):
+        inst.silence(1024); inst.run(1024)
+    res["status1"] = open(status_path).read()
+    res["ir1"] = first_response(inst)
+    inst.free()
+    with open(c_out, "w") as f:
+        json.dump(res, f)
+    sys.exit(0)
 
 rng = random.Random(1)
 N = 256
@@ -433,6 +497,72 @@ else:
 # the inputs carrying signal), keeps the limiter from pumping. After the
 # 0.5 s glide the output must be exactly that gain x the folded input; with
 # only stereo content again (after the 2 s hold and the glide) bit-exact.
+def cache_check():
+    """The HRTF disk cache across processes: built and saved on a miss, prebuilt
+    for the allowed rates, loaded at instantiate on a hit (HRTF from the first
+    sample, identical output), a corrupt file rebuilt and replaced, and older
+    builds' files of the same SOFA path deleted."""
+    cdir = os.path.join(TMP, "cache-check")
+    os.makedirs(cdir)
+    env = dict(os.environ, SPATIAL_AUDIO_CACHE=cdir)
+
+    def child(rate, rates, prebuild=False):
+        out = os.path.join(TMP, "child.json")
+        cmd = [sys.executable, "-I", os.path.abspath(__file__), SO, "--cache-child", str(rate), ",".join(map(str, rates)), out]
+        t0 = time.time()
+        subprocess.run(cmd + (["--prebuild"] if prebuild else []), env=env, check=True, stdout=subprocess.DEVNULL)
+        res = json.load(open(out))
+        res["seconds"] = time.time() - t0
+        return res
+
+    def field(st, key):
+        return next((l.split("=", 1)[1] for l in st.splitlines() if l.startswith(key + "=")), None)
+
+    def files():
+        return sorted(os.listdir(cdir))
+
+    rates = [44100, 48000]
+    a = child(48000, rates, prebuild=True)
+    assert "while the HRTF tables are built" in a["status0"], "cold start should be the stand-in"
+    assert field(a["status1"], "hrtf_tables") == "built", a["status1"]
+    names = files()
+    assert len(names) == 3 and sum(n.endswith(".set") for n in names) == 1, names
+    assert {n.rsplit("-", 1)[1] for n in names if n.endswith(".sh")} == {"44100.sh", "48000.sh"}, names
+    stem = next(n for n in names if n.endswith(".set"))[:-4]
+    ref = a["ir1"]
+    assert max(abs(x) for x in ref[0]) > 1e-3
+
+    for rate in (48000, 44100):
+        b = child(rate, rates)
+        assert field(b["status0"], "hrtf_tables") == "disk", b["status0"]
+        assert "while the HRTF" not in b["status0"]
+        if rate == 48000:
+            assert b["ir0"] == ref, "48 kHz from disk differs from the built design"
+        assert b["ir0"] == b["ir1"], "%d Hz: the first call is not the HRTF design" % rate
+
+    # corrupt the 48 kHz filters; plant an older build's file and another SOFA path's
+    sh48 = os.path.join(cdir, stem + "-48000.sh")
+    raw = bytearray(open(sh48, "rb").read())
+    raw[len(raw) // 2] ^= 0x40
+    open(sh48, "wb").write(raw)
+    old = os.path.join(cdir, stem[:17] + stem[17:34] + "0" * 16 + ".set")
+    other = os.path.join(cdir, "0123456789abcdef" + stem[16:] + ".set")
+    for f in (old, other):
+        open(f, "wb").write(b"older")
+    c = child(48000, rates)
+    assert "while the HRTF tables are built" in c["status0"], "a corrupt file must be a miss"
+    assert field(c["status1"], "hrtf_tables") == "built", c["status1"]
+    assert c["ir1"] == ref, "rebuilt filters differ"
+    assert open(sh48, "rb").read() != bytes(raw), "the corrupt file was not replaced"
+    assert not os.path.exists(old) and os.path.exists(other), files()
+    d = child(48000, rates)
+    assert field(d["status0"], "hrtf_tables") == "disk" and d["ir0"] == ref
+    print("disk cache: cold build %.1f s incl. prebuilding %s Hz (resumed after 2 serial changes); "
+          "a new process at either rate renders HRTF from its first call (whole run %.0f ms), identical; "
+          "corrupt file rebuilt; older build's file deleted, other SOFA path's kept"
+          % (a["seconds"], "/".join(map(str, rates)), d["seconds"] * 1e3))
+
+
 def headroom_check():
     rr = random.Random(11)
     stereo, seven = g.STANDARD_LAYOUTS["stereo"], g.STANDARD_LAYOUTS["7.1"]
@@ -474,6 +604,8 @@ def headroom_check():
           % (20 * math.log10(gh7), P))
 
 
+if os.path.exists(KEMAR):
+    cache_check()
 headroom_check()
 
 # Master Objects: a still object (Distance off) is the scene's decoder x its

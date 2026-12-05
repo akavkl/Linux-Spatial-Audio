@@ -14,6 +14,7 @@
 //! Ports: inputs, then 35 outputs, then `Serial` (in), `Applied` (out: the
 //! serial being rendered) and `latency` (out: added latency in samples).
 
+mod cache;
 mod config;
 mod ctc;
 mod design;
@@ -21,6 +22,7 @@ mod engine;
 #[doc(hidden)]
 pub mod ffi; // public only so the Rust tests can call the plugin through its C ABI
 mod geometry;
+mod hash;
 #[cfg(test)]
 mod headphone_tests;
 mod hrtf;
@@ -300,7 +302,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
     let design = match worker::build(kind, &cfg, rate_hz, false) {
         Ok(d) => d,
         Err(e) => {
-            worker::write_status(&shared, &cfg, None, Some(&e));
+            worker::write_status(&shared, &cfg, None, Some(&e), "");
             // Fall back to plain stereo so the Master still plays.
             match worker::build(kind, &Config::from_text("", ""), rate_hz, false) {
                 Ok(d) => d,
@@ -308,7 +310,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
             }
         }
     };
-    worker::write_status(&shared, &cfg, Some(&design), None);
+    worker::write_status(&shared, &cfg, Some(&design), None, "");
     let worker = worker::spawn(shared.clone(), cfg.clone(), design.clone()).ok();
     let worker_thread = worker.as_ref().map(|h| h.thread().clone());
     let rate = rate_hz as f32;
