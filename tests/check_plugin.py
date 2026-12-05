@@ -184,16 +184,22 @@ if CACHE_CHILD:
     status_path = os.path.join(TMP, "spatial-audio", "master_decoder.status")
 
     def first_response(inst):
+        # In calls of the engine's small block (PipeWire's smallest quantum:
+        # 32 samples at 44.1 and 48 kHz), so every run takes the same block
+        # sizes: the response is exact at any block size, but its rounding
+        # depends on the block sizes the engine went through.
+        small = 32
         out = []
         for ch in (0, 1, 3):
             inst.silence(1024)
             inst.ins[ch][0] = 1.0
-            r = []
-            for _ in range(2):
-                inst.run(512)
-                r += [inst.outs[e][i] for e in (0, 1) for i in range(512)]
-                inst.silence(512)
-            out.append(r)
+            got = ([], [])
+            for _ in range(1024 // small):
+                inst.run(small)
+                for e in (0, 1):
+                    got[e].extend(inst.outs[e][i] for i in range(small))
+                inst.silence(small)
+            out.append([got[e][h * 512 + i] for h in range(2) for e in (0, 1) for i in range(512)])
         return out
 
     def hp_config():
@@ -365,10 +371,11 @@ for label in ("master", "master_decoder"):
         engine_check(label, lat)
 
 
-# The input history is kept only while a design has filters. Filters, then
-# pass-through (history paused, signal still playing), then filters again: the
-# new filters start from silence at the swapping call (no stale samples), and
-# the switch is the usual 20 ms crossfade.
+# The input history is kept only while a design has filters (rendering or
+# being prepared). Filters, then pass-through (history paused, signal still
+# playing), then filters again: the new filters start from silence where
+# their preparation began (a call boundary at or a few calls before the swap;
+# no stale samples), and the switch is the usual 20 ms crossfade.
 def history_restart_check():
     rr = random.Random(8)
     h = [f32(rr.uniform(-0.05, 0.05)) for _ in range(300)]
@@ -404,13 +411,18 @@ def history_restart_check():
         y.extend(inst.outs[0][k] for k in range(blk))
         time.sleep(0.0005)
     fade = int(0.020 * RATE)
-    worst = 0.0
-    for t_ in range(swapped_at, len(y)):
-        w = min((t_ - swapped_at) / fade, 1.0)
-        conv = sum(h[k] * x[t_ - k] for k in range(min(len(h), t_ - swapped_at + 1)))
-        worst = max(worst, abs(y[t_] - (x[t_] + w * conv)))
-    assert worst < 2e-6, "filters after pass-through off by %g" % worst
-    print("history: filters after pass-through start from silence at the swap, max error %.1e" % worst)
+
+    def error(s0):
+        worst = 0.0
+        for t_ in range(swapped_at, len(y)):
+            w = min((t_ - swapped_at) / fade, 1.0)
+            conv = sum(h[k] * x[t_ - k] for k in range(min(len(h), t_ - s0 + 1)))
+            worst = max(worst, abs(y[t_] - (x[t_] + w * conv)))
+        return worst
+    worst, s0 = min((error(s0), s0) for s0 in range(swapped_at, max(swapped_at - 16 * blk, 0) - 1, -blk))
+    assert worst < 2e-6, "filters after pass-through off by %g (best start %d samples before the swap)" % (worst, swapped_at - s0)
+    print("history: filters after pass-through start from silence where their preparation began, %d samples "
+          "before the swap; max error %.1e" % (swapped_at - s0, worst))
     inst.free()
 
 
@@ -492,11 +504,6 @@ if os.path.exists(KEMAR):
 else:
     print("headphones: skipped (%s missing)" % KEMAR)
 
-# Headroom (beds): 7.1 content folded onto a stereo device adds up; one gain
-# for all outputs, 1 / sqrt(max over outputs of the summed path energies of
-# the inputs carrying signal), keeps the limiter from pumping. After the
-# 0.5 s glide the output must be exactly that gain x the folded input; with
-# only stereo content again (after the 2 s hold and the glide) bit-exact.
 def cache_check():
     """The HRTF disk cache across processes: built and saved on a miss, prebuilt
     for the allowed rates, loaded at instantiate on a hit (HRTF from the first
@@ -563,6 +570,13 @@ def cache_check():
           % (a["seconds"], "/".join(map(str, rates)), d["seconds"] * 1e3))
 
 
+# Headroom (beds): 7.1 content folded onto a stereo device adds up; one gain
+# for all outputs, 1 / sqrt(max over outputs of the summed path energies of
+# the inputs carrying signal), keeps the limiter from pumping. From a fresh
+# instance the output is exactly that gain x the folded input from the first
+# sample; with only stereo content again (after the 2 s hold and the 0.5 s
+# glide up) bit-exact; 7.1 starting while stereo plays reaches its gain
+# within 5 ms.
 def headroom_check():
     rr = random.Random(11)
     stereo, seven = g.STANDARD_LAYOUTS["stereo"], g.STANDARD_LAYOUTS["7.1"]
@@ -593,15 +607,21 @@ def headroom_check():
     chans = [g.IDX[n] for n in seven]
     P = max(sum(G[o][i] ** 2 for i in chans) for o in outs)
     gh = 1.0 / math.sqrt(P)
-    worst, _ = play(chans, 2.0, 0.6)
-    assert worst < 1e-5, "7.1 on stereo: output differs from %.3f x the fold-down by %g (limiter pumping?)" % (gh, worst)
+    # A fresh instance (nothing played before) starts at its gain: never louder at the start.
+    worst, _ = play(chans, 2.0, 0.0)
+    assert worst < 1e-5, "7.1 on stereo from the start: output differs from %.3f x the fold-down by %g" % (gh, worst)
     gh7 = gh
     gh = 1.0
     worst, exact = play([g.IDX["FL"], g.IDX["FR"]], 3.0, 2.6)
     assert worst < 1e-6, "stereo content after 7.1: off by %g" % worst
+    # 7.1 starting while stereo plays: down to its gain within DROP_S (5 ms), so
+    # from the second 1024-sample block on.
+    gh = gh7
+    worst, _ = play(chans, 1.0, B / RATE)
+    assert worst < 1e-5, "7.1 after stereo: not at %.3f x the fold-down after 5 ms (off by %g)" % (gh, worst)
     inst.free()
-    print("headroom: 7.1 on stereo plays at %.2f dB (power sum %.2f), no limiting; stereo content back to unity"
-          % (20 * math.log10(gh7), P))
+    print("headroom: 7.1 on stereo plays at %.2f dB (power sum %.2f) from its first sample, within 5 ms of starting "
+          "mid-stream, no limiting; stereo content back to unity" % (20 * math.log10(gh7), P))
 
 
 if os.path.exists(KEMAR):

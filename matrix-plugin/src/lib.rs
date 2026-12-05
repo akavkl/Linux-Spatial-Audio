@@ -8,8 +8,9 @@
 //! Both have 35 outputs (`Out <pos>`); only the device's positions carry
 //! signal. What to render comes from two files (see `config.rs`); the
 //! WirePlumber script bumps the `Serial` control when they change. A worker
-//! thread builds the new design and `run()` crossfades to it. `run()` never
-//! allocates, frees, locks or does I/O.
+//! thread builds the new design; `run()` prepares its filter state a bounded
+//! slice per call while the current design plays (`engine::State::prepare`),
+//! then crossfades to it. `run()` never allocates, frees, locks or does I/O.
 //!
 //! Ports: inputs, then 35 outputs, then `Serial` (in), `Applied` (out: the
 //! serial being rendered) and `latency` (out: added latency in samples).
@@ -54,9 +55,12 @@ const _: () = assert!(N_POS <= 64 && sh::NCH <= 64, "channels must fit the u64 m
 /// Crossfade between designs.
 const FADE_S: f32 = 0.020;
 /// Headroom (beds): an input counts as carrying signal for this long after
-/// its last non-zero sample, and the gain glides over GLIDE_S to a new target.
+/// its last non-zero sample. The gain goes down to a lower target over DROP_S
+/// and up to a higher one over GLIDE_S; after silence (nothing carried signal
+/// for HOLD_S, as at an instance's start) it starts at its target.
 const HOLD_S: f32 = 2.0;
 const GLIDE_S: f32 = 0.5;
+const DROP_S: f32 = 0.005;
 
 /// Blocks are rendered in chunks of at most this many samples (crossfades,
 /// delayed gain-path inputs).
@@ -246,6 +250,11 @@ struct Instance {
     current: *mut RenderSet,
     /// The previous set while a crossfade runs, else null.
     fading: *mut RenderSet,
+    /// A new set whose filter state is being prepared (`engine::State::prepare`)
+    /// before its crossfade, else null.
+    preparing: *mut RenderSet,
+    /// Time of the next sample (`engine::CLOCK_START` + samples rendered).
+    clock: u64,
     fade_pos: usize,
     fade_len: usize,
     /// The old set's outputs during a fade: N_POS x CHUNK.
@@ -277,6 +286,7 @@ struct Instance {
     hr_target: f32,
     hr_step: f32,
     hr_key: (usize, u64),
+    drop: f32,
 }
 
 impl Instance {
@@ -325,6 +335,8 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         worker_thread,
         current: RenderSet::boxed(design, cfg.serial, n_in),
         fading: ptr::null_mut(),
+        preparing: ptr::null_mut(),
+        clock: engine::CLOCK_START,
         fade_pos: 0,
         fade_len: ((FADE_S * rate) as usize).max(1),
         scratch: vec![0.0; N_POS * CHUNK],
@@ -344,7 +356,13 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         hr_target: 1.0,
         hr_step: 0.0,
         hr_key: (0, 0),
+        drop: (DROP_S * rate).max(1.0),
     };
+    let mut inst = inst;
+    // Touch the large buffers here (PipeWire's main thread), not in the first run().
+    engine::prefault(&mut inst.scratch);
+    engine::prefault(&mut inst.delayed);
+    engine::prefault(&mut inst.scene);
     Box::into_raw(Box::new(inst)) as ffi::Handle
 }
 
@@ -421,11 +439,13 @@ fn rebuild_plan(set: &mut RenderSet, n_in: usize, active: u64) {
     }
 }
 
-/// One set's contribution for `len` samples: gains (from inputs read
-/// `gain_delay` samples late when the design has one) into `outs`, then the
-/// filters added on top. `after`: samples in the history after this chunk.
-/// `active`: inputs with signal in the enclosing sub-block (a superset of this
-/// chunk's, which is still exact: a silent input in the plan adds zeros).
+/// One set's contribution for `len` samples starting at time `now`: gains
+/// (from inputs read `gain_delay` samples late when the design has one) into
+/// `outs`, then the filters added on top. `after`: samples in the history
+/// after this chunk. `active`: inputs with signal in the enclosing sub-block
+/// (a superset of this chunk's, which is still exact: a silent input in the
+/// plan adds zeros). `want_n`: the caller's block size; `donor`: the set
+/// this one was prepared beside, rendered for the same samples just before.
 ///
 /// # Safety
 /// `ins` / `outs` valid for `len` samples; `delayed` holds n_in x CHUNK.
@@ -441,6 +461,9 @@ unsafe fn render_one(
     active: u64,
     hist: &History,
     delayed: &mut [f32],
+    now: u64,
+    want_n: usize,
+    donor: Option<&engine::State>,
 ) {
     let active_in = active; // inputs with signal (not delayed): the feeds use these
     let d = set.design.gain_delay;
@@ -481,9 +504,9 @@ unsafe fn render_one(
                 render(tile, feed_plan, ins, &fo[..nv], len);
             }
             let mixed = Mixed { hist, gains: &fd.gains, n_in, scratch: mix_scratch };
-            unsafe { st.process(fir, &fi[..nv], outs, len, &mixed, after) };
+            unsafe { st.render(fir, &fi[..nv], outs, len, &mixed, after, now, want_n, None) };
         }
-        (Some(fir), Some(st), None) => unsafe { st.process(fir, ins, outs, len, hist, after) },
+        (Some(fir), Some(st), None) => unsafe { st.render(fir, ins, outs, len, hist, after, now, want_n, donor) },
         _ => {}
     }
     if set.design.sum_diff {
@@ -495,6 +518,31 @@ unsafe fn render_one(
             *b = x - y;
         }
     }
+}
+
+/// Prepares `set` (not rendering yet) for the `len` samples starting at
+/// `now`, beside `donor` (the set rendering now); returns whether it is ready
+/// to take over. Sets without filters are ready at once.
+fn prepare_one(set: &mut RenderSet, n_in: usize, len: usize, after: usize, hist: &History, now: u64, donor: Option<&engine::State>) -> bool {
+    let ready = {
+        let RenderSet { design, fir: state, mix_scratch, .. } = &mut *set;
+        match (design.fir.as_ref(), state.as_mut(), design.feeds.as_ref()) {
+            (Some(fir), Some(st), Some(fd)) => {
+                let mixed = Mixed { hist, gains: &fd.gains, n_in, scratch: mix_scratch };
+                st.prepare(fir, &mixed, len, after, now, None)
+            }
+            (Some(fir), Some(st), None) => st.prepare(fir, hist, len, after, now, donor),
+            _ => true,
+        }
+    };
+    set.ready = ready;
+    ready
+}
+
+/// The filter state a set can lend its spectra from: only a set filtering
+/// the inputs themselves (virtual speaker feeds differ per design).
+fn lender(set: &RenderSet) -> Option<&engine::State> {
+    if set.design.feeds.is_some() { None } else { set.fir.as_ref() }
 }
 
 /// Real-time safe: no allocation, no frees, no locks, no I/O.
@@ -520,14 +568,22 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
             t.unpark();
         }
     }
-    // A new design: start a crossfade to it.
+    // A new design: prepare it while the current one plays (a newer one
+    // replaces a set still being prepared), then crossfade to it.
     if s.fading.is_null() && s.shared.retired.load(Ordering::Acquire).is_null() {
         let p = s.shared.pending.swap(ptr::null_mut(), Ordering::AcqRel);
         if !p.is_null() {
-            s.fading = s.current;
-            s.current = p;
-            s.fade_pos = 0;
+            if !s.preparing.is_null() {
+                s.shared.retired.store(s.preparing, Ordering::Release);
+            }
+            s.preparing = p;
         }
+    }
+    if !s.preparing.is_null() && s.fading.is_null() && unsafe { (*s.preparing).ready } {
+        s.fading = s.current;
+        s.current = s.preparing;
+        s.preparing = ptr::null_mut();
+        s.fade_pos = 0;
     }
 
     if let Some(o) = s.objects.as_mut() {
@@ -542,6 +598,12 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         live_mask |= old.design.live;
         need_hist |= old.design.fir.is_some() || old.design.gain_delay > 0;
     }
+    if !s.preparing.is_null() {
+        let new = unsafe { &*s.preparing };
+        need_hist |= new.design.fir.is_some() || new.design.gain_delay > 0;
+    }
+    // The engine's block size follows the caller's (chunks are at most CHUNK).
+    let want_n = n.min(CHUNK);
     if need_hist && !s.hist_on {
         s.hist.restart();
     }
@@ -586,14 +648,27 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
             for o in 0..N_POS {
                 outs_at[o] = unsafe { s.outs[o].add(at) };
             }
-            unsafe { render_one(s.tile, n_in, cur, &ins_at[..n_in], &outs_at, len, after, active, &s.hist, &mut s.delayed) };
+            let now = s.clock + at as u64;
+            // The old set first: the new one reuses its spectra of shared inputs.
+            let mut old_at = [ptr::null_mut::<f32>(); N_POS];
             if !s.fading.is_null() {
                 let old = unsafe { &mut *s.fading };
-                let mut old_at = [ptr::null_mut::<f32>(); N_POS];
                 for (o, p) in old_at.iter_mut().enumerate() {
                     *p = unsafe { s.scratch.as_mut_ptr().add(o * CHUNK) };
                 }
-                unsafe { render_one(s.tile, n_in, old, &ins_at[..n_in], &old_at, len, after, active, &s.hist, &mut s.delayed) };
+                unsafe {
+                    render_one(s.tile, n_in, old, &ins_at[..n_in], &old_at, len, after, active, &s.hist, &mut s.delayed, now, want_n, None)
+                };
+            }
+            let donor = if s.fading.is_null() { None } else { lender(unsafe { &*s.fading }) };
+            unsafe { render_one(s.tile, n_in, cur, &ins_at[..n_in], &outs_at, len, after, active, &s.hist, &mut s.delayed, now, want_n, donor) };
+            if !s.preparing.is_null() {
+                let new = unsafe { &mut *s.preparing };
+                if !new.ready || new.fir.is_some() {
+                    prepare_one(new, n_in, len, after, &s.hist, now, lender(cur));
+                }
+            }
+            if !s.fading.is_null() {
                 for o in (0..N_POS).filter(|o| live_mask >> o & 1 != 0) {
                     let new = unsafe { std::slice::from_raw_parts_mut(outs_at[o], len) };
                     let prev = unsafe { std::slice::from_raw_parts(old_at[o], len) };
@@ -613,6 +688,7 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         s.shared.retired.store(s.fading, Ordering::Release);
         s.fading = ptr::null_mut();
     }
+    s.clock += n as u64;
 
     let mut live = [0u8; N_POS];
     let mut n_live = 0;
@@ -635,8 +711,11 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
 
 /// Beds folded onto fewer speakers add up: one gain for all outputs,
 /// 1 / sqrt(max over outputs of the energy summed over the inputs that carried
-/// signal in the last HOLD_S), never above 1, gliding over GLIDE_S. Exactly
-/// 1.0 (outputs untouched) when nothing folds.
+/// signal in the last HOLD_S), never above 1: down to a lower target over
+/// DROP_S, up to a higher one over GLIDE_S, and straight at the target when
+/// nothing carried signal before (silence, the instance's start), so playback
+/// never starts louder than it settles. Exactly 1.0 (outputs untouched) when
+/// nothing folds.
 ///
 /// # Safety
 /// `s.outs[o]` valid for `n` samples for every `o` in `live`.
@@ -649,7 +728,6 @@ unsafe fn apply_headroom(s: &mut Instance, n_in: usize, live: &[u8], n: usize) {
     }
     let key = (s.current as usize, mask);
     if key != s.hr_key {
-        s.hr_key = key;
         let d = &unsafe { &*s.current }.design;
         let mut worst = 0.0f32;
         for &o in live {
@@ -658,8 +736,18 @@ unsafe fn apply_headroom(s: &mut Instance, n_in: usize, live: &[u8], n: usize) {
             worst = worst.max(p);
         }
         let target = if worst > 1.0 && !d.no_headroom { 1.0 / worst.sqrt() } else { 1.0 };
+        // Nothing carried signal before (silence, or the instance's start):
+        // start at the target. Otherwise down over DROP_S, up over GLIDE_S.
+        let was_silent = s.hr_key.1 == 0;
+        s.hr_key = key;
         s.hr_target = target;
-        s.hr_step = (target - s.hr_gain) / s.glide;
+        if was_silent {
+            s.hr_gain = target;
+            s.hr_step = 0.0;
+        } else {
+            let over = if target < s.hr_gain { s.drop } else { s.glide };
+            s.hr_step = (target - s.hr_gain) / over;
+        }
         s.shared.headroom_centi_db.store((2000.0 * target.log10()).round() as i32, Ordering::Relaxed);
         if let Some(t) = &s.worker_thread {
             t.unpark();
@@ -696,6 +784,7 @@ unsafe extern "C" fn cleanup(h: ffi::Handle) {
     unsafe {
         worker::free(s.current);
         worker::free(s.fading);
+        worker::free(s.preparing);
         worker::free(s.shared.pending.swap(ptr::null_mut(), Ordering::AcqRel));
         worker::free(s.shared.retired.swap(ptr::null_mut(), Ordering::AcqRel));
     }

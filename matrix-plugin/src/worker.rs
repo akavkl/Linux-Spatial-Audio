@@ -4,8 +4,10 @@
 //! - The worker publishes a new set with `pending.swap(new)`. A non-null old
 //!   value was never seen by the audio thread, so the worker frees it.
 //! - `run()` takes `pending` only when no crossfade is running and `retired` is
-//!   empty, crossfades from its current set, then stores the old set in
-//!   `retired`. Only the worker frees it: the audio thread never frees memory.
+//!   empty, prepares its filter state a bounded slice per call (a set still
+//!   being prepared goes to `retired`), crossfades from its current set once
+//!   it is ready, then stores the old set in `retired`. Only the worker frees
+//!   it: the audio thread never frees memory.
 //! - The worker wakes when `run()` sees the `Serial` control change (unpark),
 //!   and every second to notice hand edits of the settings files (mtime).
 //! - A pending design (headphones before the HRTF tables exist) is replaced
@@ -42,9 +44,11 @@ pub struct RenderSet {
     pub plan: Plan,
     /// The active-input mask `plan` was built for.
     pub plan_key: Option<u64>,
-    /// The convolution engine's state for the design's filters (primed from
-    /// the instance's input history when the set starts rendering).
+    /// The convolution engine's state for the design's filters (prepared
+    /// from the instance's input history before the set starts rendering).
     pub fir: Option<engine::State>,
+    /// Ready to take over: its filter state is prepared (always, without filters).
+    pub ready: bool,
     /// Virtual speaker feeds (speakers mode): V x CHUNK samples, their gain
     /// plan and its active-input key, and the scratch for priming from mixed
     /// history.
@@ -59,16 +63,21 @@ impl RenderSet {
         let fir = design.fir.as_ref().map(engine::State::new);
         let nv = design.feeds.as_ref().map_or(0, |f| f.virt.len());
         let scratch = if nv > 0 { 2 * engine::MAX_B } else { 0 };
+        let mut feeds = vec![0.0; nv * crate::CHUNK];
+        let mut mix = vec![0.0; scratch];
+        engine::prefault(&mut feeds);
+        engine::prefault(&mut mix);
         Box::into_raw(Box::new(RenderSet {
             design,
             serial,
             plan: Plan::with_capacity(n_in, N_POS),
             plan_key: None,
+            ready: fir.is_none(),
             fir,
-            feeds: vec![0.0; nv * crate::CHUNK],
+            feeds,
             feed_plan: Plan::with_capacity(n_in, nv.max(1)),
             feed_key: None,
-            mix_scratch: std::cell::RefCell::new(vec![0.0; scratch]),
+            mix_scratch: std::cell::RefCell::new(mix),
         }))
     }
 }

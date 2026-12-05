@@ -1,26 +1,46 @@
 //! Convolution engine: uniformly partitioned overlap-save (UPOLS) from many
 //! inputs to many outputs, for the HRTF and crosstalk-cancellation filters.
 //!
-//! Block n's output is the last B samples of IFFT(sum over partitions j of
-//! X(n-j) * H(j)), where X(n-j) is the spectrum of the 2B-sample input window
-//! ending j-1 blocks before block n's end, and H(j) the spectrum of taps
-//! [jB, (j+1)B) zero-padded to 2B. The state is only spectra of past input, so
-//! it can always be rebuilt from the input history (`History`): when the block
-//! size changes, and when a new design is swapped in.
+//! Times are absolute sample positions of the instance (from `CLOCK_START`).
+//! For blocks of B, W(T) is the spectrum of the 2B-sample input window ending
+//! at T, and H(j) the spectrum of taps [jB, (j+1)B) zero-padded to 2B. The
+//! output of the block [T, T+B) is the last B samples of
+//! IFFT(W(T+B) H(0) + sum over j >= 1 of W(T-(j-1)B) H(j)).
 //!
-//! - Zero added latency (default): the current window is transformed on every
-//!   call, zero-padded where not yet filled, so an output sample depends only
-//!   on input up to that sample. B follows PipeWire's block size (largest
-//!   power of two <= n, MIN_B..=b_max); spectra exist for every B, and a new B
-//!   is taken after two calls of the same new size (at a block boundary).
-//! - Fixed latency: one B, whole blocks only, each block's output emitted
-//!   during the next block (delay B; the design adds leading zeros for more).
+//! - A lane holds, per input, the spectra W of the last P-1 block boundaries
+//!   of one block size, in a ring indexed by (T / B) mod (P-1) and tagged with
+//!   T. Slots can be filled in any order: at block ends from the live input,
+//!   from the input history (`Windows`), or copied from another design's lane
+//!   of the same block size and phase.
+//! - Zero added latency (default): the current window W(T+B) is transformed
+//!   on every call, zero-padded where not yet filled, so an output sample
+//!   depends only on input up to that sample. The block size follows the
+//!   caller's (the largest B <= the call, up to b_max) with three lanes:
+//!   `small`, at PipeWire's smallest quantum for the rate, complete at all
+//!   times (while a larger lane plays it follows the live input with its own
+//!   windows, one transform per input per small block), so a smaller block
+//!   size is switched to at once; `big`, the larger
+//!   block size in use; `rise`, a larger block size being filled a bounded
+//!   slice per call (after two calls of that size) and switched to once
+//!   complete.
+//! - A new design (`prepare`) fills its small lane a bounded slice per call
+//!   while the current design plays, copying slots from the current design
+//!   for the input channels both filter; it renders once complete. While both
+//!   render (the crossfade), it copies the old design's spectra of those
+//!   channels instead of transforming them again.
+//! - Fixed latency (`Timing::Fixed(B)`): whole blocks. The work of the block
+//!   ending at T (transforms, multiply-adds, inverse transforms) is spread
+//!   evenly over the calls of the block after it, and its output played during
+//!   the next one: delay 2B (the design adds leading zeros for more).
+//! - Bounded work per call: preparation and rising spend at most `PREP_RATE`
+//!   window transforms per input per block of the call's length; nothing
+//!   rebuilds a lane in one call.
 //!
 //! Data layout (SoA): filter spectra [pair][partition][bin] in separate re/im
-//! planes; the delay line [input][slot][bin]; nonzero flags per input window
-//! and per slot, so silent inputs skip transforms and multiplies. Filter
-//! spectra are pre-scaled by 1/(2B), the factor the inverse FFT leaves out.
-//! `Fir::new` and `State::new` allocate (worker thread); `process` never does.
+//! planes; lanes [input][slot][bin]; nonzero flags per window and slot, so
+//! silent inputs skip transforms and multiplies. Filter spectra are pre-scaled
+//! by 1/(2B), the factor the inverse FFT leaves out. `Fir::new` and
+//! `State::new` allocate (worker thread); `render` and `prepare` never do.
 
 use std::sync::Arc;
 
@@ -29,14 +49,28 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
 pub const MIN_B: usize = 32;
 pub const MAX_B: usize = 2048;
-/// Longest call `process` / `History::push` take (PipeWire's quantum-limit);
+/// Longest call `render` / `History::push` take (PipeWire's quantum-limit);
 /// callers split longer blocks.
 pub const MAX_N: usize = 8192;
-/// Input history per channel (power of two): enough to re-prime the longest
-/// filter at a block boundary up to MAX_N samples back.
+/// Input history per channel (power of two): enough for the longest filter's
+/// windows up to MAX_N samples back.
 pub const RING: usize = 32768;
-/// Longest filter that can be re-primed: taps + 3B + MAX_N <= RING.
+/// Longest filter supported: taps + 3B + MAX_N <= RING.
 pub const MAX_TAPS: usize = RING - MAX_N - 3 * MAX_B;
+/// Where an instance's sample clock starts, so block boundaries before its
+/// first sample never underflow.
+pub const CLOCK_START: u64 = 1 << 40;
+/// Preparation (a new design, a larger block size): at most this much work
+/// per call, in window transforms per input per block of the call's length.
+/// A transform of a 2B window costs 1, a slot copied from another design
+/// COST_COPY, a silent window COST_SILENT.
+pub const PREP_RATE: f32 = 1.25;
+const COST_COPY: f32 = 0.125;
+const COST_SILENT: f32 = 1.0 / 32.0;
+
+const NONE: usize = usize::MAX;
+const NO_TAG: u64 = u64::MAX;
+const NO_DONOR: u16 = u16::MAX;
 
 pub struct Pair {
     pub input: usize,
@@ -47,7 +81,8 @@ pub struct Pair {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Timing {
     ZeroLatency,
-    /// Whole blocks of this size; output delayed by it.
+    /// Whole blocks of this size, each block's work spread over the next
+    /// block's calls; output delayed by twice the block size.
     Fixed(usize),
 }
 
@@ -66,18 +101,23 @@ pub struct Fir {
     pub inputs: Vec<usize>,
     pub outputs: Vec<usize>,
     pair_in: Vec<usize>,
+    pair_out: Vec<usize>,
     /// Per dense output: its pairs' range (pairs are sorted by output).
     out_pairs: Vec<(usize, usize)>,
     pub timing: Timing,
     levels: Vec<Level>,
+    /// Zero latency: the level of the small lane (kept complete at all times).
+    small: usize,
     scratch_len: usize,
     max_parts: usize,
     fdl_stride: usize,
 }
 
 impl Fir {
-    /// `b_max`: the largest block size (zero-latency) worth using.
-    pub fn new(mut pairs: Vec<Pair>, timing: Timing, b_max: usize) -> Result<Fir, String> {
+    /// `b_max`: the largest block size (zero-latency) worth using; `small_b`:
+    /// PipeWire's smallest quantum at this rate (the small lane's block is the
+    /// largest power of two <= it).
+    pub fn new(mut pairs: Vec<Pair>, timing: Timing, b_max: usize, small_b: usize) -> Result<Fir, String> {
         pairs.sort_by_key(|p| (p.output, p.input));
         let mut inputs: Vec<usize> = pairs.iter().map(|p| p.input).collect();
         inputs.sort_unstable();
@@ -85,7 +125,11 @@ impl Fir {
         let mut outputs: Vec<usize> = pairs.iter().map(|p| p.output).collect();
         outputs.sort_unstable();
         outputs.dedup();
+        if inputs.len() >= NO_DONOR as usize {
+            return Err(format!("{} filter inputs is more than supported", inputs.len()));
+        }
         let pair_in: Vec<usize> = pairs.iter().map(|p| inputs.binary_search(&p.input).unwrap()).collect();
+        let pair_out: Vec<usize> = pairs.iter().map(|p| outputs.binary_search(&p.output).unwrap()).collect();
         let out_pairs: Vec<(usize, usize)> = outputs
             .iter()
             .map(|o| {
@@ -142,13 +186,19 @@ impl Fir {
             fdl_stride = fdl_stride.max(parts * bins);
             levels.push(Level { b, parts, hre, him, fwd, inv });
         }
+        let small = match timing {
+            Timing::ZeroLatency => levels.iter().rposition(|l| l.b <= small_b).unwrap_or(0),
+            Timing::Fixed(_) => 0,
+        };
         Ok(Fir {
             inputs,
             outputs,
             pair_in,
+            pair_out,
             out_pairs,
             timing,
             levels,
+            small,
             scratch_len,
             max_parts,
             fdl_stride,
@@ -159,28 +209,34 @@ impl Fir {
         self.levels.last().map_or(MIN_B, |l| l.b)
     }
 
-    /// The level for blocks of n samples: the largest B <= n.
+    /// The level for calls of n samples: the largest B <= n, never below the
+    /// small lane's.
     fn level_for(&self, n: usize) -> usize {
         match self.timing {
             Timing::Fixed(_) => 0,
-            Timing::ZeroLatency => self.levels.iter().rposition(|l| l.b <= n).unwrap_or(0),
+            Timing::ZeroLatency => self.levels.iter().rposition(|l| l.b <= n).unwrap_or(0).max(self.small),
         }
     }
+
 }
 
-/// Input history of an instance: the last RING samples of every input. Silent
-/// channels stop being written once their history is all zeros.
-/// Where the engine reads past input from when it primes: the instance's
-/// input history, or signals mixed from it (virtual speaker feeds).
+/// Where the engine reads past input from when it fills lane slots: the
+/// instance's input history, or signals mixed from it (virtual speaker feeds).
 pub trait Windows {
     /// Copies the `dst.len()` samples of channel `c` that end `back` samples
     /// before now into `dst`.
     fn copy_window(&self, c: usize, back: usize, dst: &mut [f32]);
+    /// True when channel `c` is known to be silent over the `len` samples that
+    /// end `back` samples before now (no need to copy it).
+    fn is_zero(&self, c: usize, back: usize, len: usize) -> bool;
 }
 
 impl Windows for History {
     fn copy_window(&self, c: usize, back: usize, dst: &mut [f32]) {
         History::copy_window(self, c, back, dst)
+    }
+    fn is_zero(&self, c: usize, back: usize, len: usize) -> bool {
+        History::is_zero(self, c, back, len)
     }
 }
 
@@ -201,7 +257,7 @@ impl Windows for Mixed<'_> {
         let mut s = self.scratch.borrow_mut();
         let tmp = &mut s[..dst.len()];
         for (i, &g) in self.gains[k * self.n_in..(k + 1) * self.n_in].iter().enumerate() {
-            if g == 0.0 || self.hist.is_silent(i, back, dst.len()) {
+            if g == 0.0 || self.hist.is_zero(i, back, dst.len()) {
                 continue;
             }
             self.hist.copy_window(i, back, tmp);
@@ -210,8 +266,16 @@ impl Windows for Mixed<'_> {
             }
         }
     }
+    fn is_zero(&self, k: usize, back: usize, len: usize) -> bool {
+        self.gains[k * self.n_in..(k + 1) * self.n_in]
+            .iter()
+            .enumerate()
+            .all(|(i, &g)| g == 0.0 || self.hist.is_zero(i, back, len))
+    }
 }
 
+/// Input history of an instance: the last RING samples of every input. Silent
+/// channels stop being written once their history is all zeros.
 pub struct History {
     data: Vec<f32>,
     zero_run: Vec<usize>,
@@ -223,13 +287,20 @@ pub struct History {
 
 impl History {
     pub fn new(n_ch: usize) -> History {
-        History { data: vec![0.0; n_ch * RING], zero_run: vec![RING; n_ch], pos: 0, filled: RING }
+        let mut data = vec![0.0; n_ch * RING];
+        prefault(&mut data);
+        History { data, zero_run: vec![RING; n_ch], pos: 0, filled: RING }
     }
 
     /// True when channel `c` is silent over the `len` samples ending `back`
     /// samples before now (its trailing run of pushed zeros covers them).
     pub fn is_silent(&self, c: usize, back: usize, len: usize) -> bool {
         self.zero_run[c] >= back + len
+    }
+
+    /// `is_silent`, or the window lies wholly before the valid samples.
+    pub fn is_zero(&self, c: usize, back: usize, len: usize) -> bool {
+        self.is_silent(c, back, len) || back >= self.filled
     }
 
     /// Starts over after pushes were paused: everything before the next push
@@ -287,41 +358,128 @@ impl History {
     }
 }
 
-/// The per-instance state of one filter set (sized for its largest level).
-pub struct State {
+/// Touches every page of `v` (writing each back), so its first use in `run()`
+/// takes no page faults: fresh allocations are mapped lazily, and with
+/// transparent huge pages a first touch zeroes 2 MB at once. For buffers the
+/// audio thread uses, right after they are allocated (never in `run()`).
+pub(crate) fn prefault<T: Copy>(v: &mut [T]) {
+    let step = (4096 / std::mem::size_of::<T>().max(1)).max(1);
+    let mut k = 0;
+    while k < v.len() {
+        unsafe { std::ptr::write_volatile(&mut v[k], std::ptr::read_volatile(&v[k])) };
+        k += step;
+    }
+}
+
+/// The last block boundary at or before `t` for blocks of `b` with this phase.
+fn boundary(phase: u64, b: usize, t: u64) -> u64 {
+    let b = b as u64;
+    t - (t + b - phase % b) % b
+}
+
+/// Ring position of the window ending at `tag` (blocks of `b`, ring of `r`).
+fn slot(b: usize, r: usize, tag: u64) -> usize {
+    ((tag / b as u64) % r as u64) as usize
+}
+
+/// Cost-model work of one transform of a 2B window (as `design::best_block`).
+fn work_fft(b: usize) -> f32 {
+    5.0 * b as f32 * ((2 * b) as f32).log2()
+}
+
+/// Cost-model work of one partition's complex multiply-add.
+fn work_mac(b: usize) -> f32 {
+    8.0 * (b + 1) as f32
+}
+
+/// One block size's spectra of past input windows, per input.
+#[derive(Default)]
+struct Lane {
     level: usize,
-    primed: bool,
-    pending: (usize, u8),
-    fill: usize,
-    /// Ring position of delay-line slot 1 (the latest complete window).
-    head: usize,
-    bm: usize,
-    win: Vec<f32>,
-    win_nz: Vec<u8>,
-    fdl_re: Vec<f32>,
-    fdl_im: Vec<f32>,
-    fdl_nz: Vec<bool>,
-    cur_re: Vec<f32>,
-    cur_im: Vec<f32>,
-    cur_nz: Vec<bool>,
-    pre_re: Vec<f32>,
-    pre_im: Vec<f32>,
-    pre_nz: Vec<bool>,
-    acc_re: Vec<f32>,
-    acc_im: Vec<f32>,
+    b: usize,
+    /// Ring length: partitions - 1 (0: one partition, no ring).
+    r: usize,
+    /// Block boundaries are the times congruent to this modulo b.
+    phase: u64,
+    stride: usize,
+    mp: usize,
+    re: Vec<f32>,
+    im: Vec<f32>,
+    nz: Vec<bool>,
+    tag: Vec<u64>,
+}
+
+impl Lane {
+    fn new(ni: usize, stride: usize, mp: usize) -> Lane {
+        let mut l = Lane {
+            level: NONE,
+            b: 0,
+            r: 0,
+            phase: 0,
+            stride,
+            mp,
+            re: vec![0.0; ni * stride],
+            im: vec![0.0; ni * stride],
+            nz: vec![false; ni * mp],
+            tag: vec![NO_TAG; ni * mp],
+        };
+        prefault(&mut l.re);
+        prefault(&mut l.im);
+        prefault(&mut l.nz);
+        l
+    }
+
+    fn reset(&mut self, fir: &Fir, level: usize, phase: u64) {
+        let lv = &fir.levels[level];
+        self.level = level;
+        self.b = lv.b;
+        self.r = lv.parts - 1;
+        self.phase = phase % lv.b as u64;
+        self.tag.iter_mut().for_each(|t| *t = NO_TAG);
+    }
+
+    /// Holds the `count` windows ending at `top`, `top - b`, ... for every input.
+    fn has(&self, top: u64, count: usize) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let ni = self.tag.len() / self.mp.max(1);
+        (0..count).all(|j| {
+            let tag = top - (j * self.b) as u64;
+            let p = slot(self.b, self.r, tag);
+            (0..ni).all(|i| self.tag[i * self.mp + p] == tag)
+        })
+    }
+}
+
+/// Transform buffers.
+struct Fft {
     time: Vec<f32>,
     spec: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
-    fifo: Vec<f32>,
 }
 
-/// Where `block_output` puts each output's block.
-#[derive(Clone, Copy)]
-enum Emit<'a> {
-    /// Add samples [fill, fill+len) of the block to `outs[c]` from sample `at`.
-    Add { outs: &'a [*mut f32], at: usize, fill: usize, len: usize },
-    /// Store the whole block in the output FIFO (fixed latency).
-    Fifo,
+impl Fft {
+    /// Forward transform of `time[..2b]` into `re`, `im` (b + 1 bins).
+    fn forward(&mut self, lv: &Level, re: &mut [f32], im: &mut [f32]) {
+        let bins = lv.b + 1;
+        let _ = lv.fwd.process_with_scratch(&mut self.time[..2 * lv.b], &mut self.spec[..bins], &mut self.scratch);
+        for (k, c) in self.spec[..bins].iter().enumerate() {
+            re[k] = c.re;
+            im[k] = c.im;
+        }
+    }
+
+    /// Inverse transform of `re`, `im` into `time[..2b]`.
+    fn inverse(&mut self, lv: &Level, re: &[f32], im: &[f32]) {
+        let (b, bins) = (lv.b, lv.b + 1);
+        for (k, c) in self.spec[..bins].iter_mut().enumerate() {
+            *c = Complex::new(re[k], im[k]);
+        }
+        self.spec[0].im = 0.0;
+        self.spec[b].im = 0.0;
+        let _ = lv.inv.process_with_scratch(&mut self.spec[..bins], &mut self.time[..2 * b], &mut self.scratch);
+    }
 }
 
 #[inline(always)]
@@ -332,22 +490,165 @@ fn cmac(ar: &mut [f32], ai: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: 
     }
 }
 
+/// Fills `lane`'s slots for the `count` windows ending at `top`, `top - b`,
+/// ... that it lacks, newest first, while `budget` lasts: copied from
+/// `donor` (a lane of the same block size and phase, with this lane's input ->
+/// donor input map) where it holds them, else transformed from `hist`
+/// (`hist_end`: the time just after the newest sample in it). True when all
+/// are there.
+#[allow(clippy::too_many_arguments)]
+fn backfill<W: Windows + ?Sized>(
+    lane: &mut Lane,
+    fft: &mut Fft,
+    fir: &Fir,
+    hist: &W,
+    top: u64,
+    count: usize,
+    hist_end: u64,
+    budget: &mut f32,
+    donor: Option<(&Lane, &[u16])>,
+    work: &mut f32,
+) -> bool {
+    if count == 0 || lane.r == 0 {
+        return true;
+    }
+    let lv = &fir.levels[lane.level];
+    let (b, bins, r) = (lane.b, lane.b + 1, lane.r);
+    for j in 0..count {
+        let tag = top - (j * b) as u64;
+        let p = slot(b, r, tag);
+        for (i, &ch) in fir.inputs.iter().enumerate() {
+            let k = i * lane.mp + p;
+            if lane.tag[k] == tag {
+                continue;
+            }
+            if *budget <= 0.0 {
+                return false;
+            }
+            if let Some((dl, map)) = donor {
+                let dj = map[i];
+                if dj != NO_DONOR && dl.r > 0 {
+                    let dj = dj as usize;
+                    let dp = slot(b, dl.r, tag);
+                    let dk = dj * dl.mp + dp;
+                    if dl.tag[dk] == tag {
+                        let (src, dst) = (dj * dl.stride + dp * bins, i * lane.stride + p * bins);
+                        lane.re[dst..dst + bins].copy_from_slice(&dl.re[src..src + bins]);
+                        lane.im[dst..dst + bins].copy_from_slice(&dl.im[src..src + bins]);
+                        lane.nz[k] = dl.nz[dk];
+                        lane.tag[k] = tag;
+                        *budget -= COST_COPY;
+                        *work += 2.0 * bins as f32;
+                        continue;
+                    }
+                }
+            }
+            let back = (hist_end - tag) as usize;
+            lane.tag[k] = tag;
+            lane.nz[k] = false;
+            if hist.is_zero(ch, back, 2 * b) {
+                *budget -= COST_SILENT;
+                continue;
+            }
+            hist.copy_window(ch, back, &mut fft.time[..2 * b]);
+            *work += 2.0 * b as f32;
+            if !fft.time[..2 * b].iter().any(|&x| x != 0.0) {
+                *budget -= COST_SILENT;
+                continue;
+            }
+            let off = i * lane.stride + p * bins;
+            fft.forward(lv, &mut lane.re[off..off + bins], &mut lane.im[off..off + bins]);
+            lane.nz[k] = true;
+            *budget -= 1.0;
+            *work += work_fft(b);
+        }
+    }
+    true
+}
+
+/// The per-instance state of one filter set (sized for its largest level).
+pub struct State {
+    small: Lane,
+    big: Lane,
+    rise: Lane,
+    /// Which lane plays (zero latency): `big`, else `small`.
+    on_big: bool,
+    /// Lanes set up (block phase chosen).
+    started: bool,
+    /// Complete enough to render: the small lane (zero latency) or the
+    /// output being played (fixed latency).
+    ready: bool,
+    /// The playing lane's windows are set up (zero latency).
+    live: bool,
+    rise_want: (usize, u8),
+    rise_ready: bool,
+    zero_latency: bool,
+    /// The small lane's windows while a larger lane plays (as `win`).
+    swin: Vec<f32>,
+    swin_nz: Vec<u8>,
+    sfill: usize,
+    /// Ring positions of partitions 1..P for the block in progress (zero
+    /// latency) or the running job (fixed latency).
+    pre_slot: Vec<usize>,
+    job_slot: Vec<usize>,
+    fill: usize,
+    bm: usize,
+    inputs: Vec<usize>,
+    win: Vec<f32>,
+    win_nz: Vec<u8>,
+    cur_re: Vec<f32>,
+    cur_im: Vec<f32>,
+    cur_nz: Vec<bool>,
+    pre_re: Vec<f32>,
+    pre_im: Vec<f32>,
+    pre_nz: Vec<bool>,
+    acc_re: Vec<f32>,
+    acc_im: Vec<f32>,
+    fft: Fft,
+    /// Fixed latency: the outputs of two blocks (the one playing, `emit`, and
+    /// the one being computed), the running job (the block ending at `job_t`)
+    /// and whether the output playing and the one computed are valid.
+    fifo: Vec<f32>,
+    emit: usize,
+    emit_valid: bool,
+    job_t: u64,
+    job_done: usize,
+    job_valid: bool,
+    /// The design this one was prepared beside: its input index for each of
+    /// ours (NO_DONOR: not filtered there).
+    donor_map: Vec<u16>,
+    has_donor: bool,
+    /// Work done by the last call (cost-model units), for tests.
+    pub work: f32,
+}
+
 impl State {
     pub fn new(fir: &Fir) -> State {
         let bm = fir.b_top();
         let (ni, no) = (fir.inputs.len(), fir.outputs.len());
+        let zl = fir.timing == Timing::ZeroLatency;
+        let lane = || Lane::new(ni, fir.fdl_stride, fir.max_parts);
         State {
-            level: 0,
-            primed: false,
-            pending: (0, 0),
+            small: lane(),
+            big: if zl { lane() } else { Lane::default() },
+            rise: if zl { lane() } else { Lane::default() },
+            on_big: false,
+            started: false,
+            ready: false,
+            live: false,
+            rise_want: (NONE, 0),
+            rise_ready: false,
+            zero_latency: zl,
+            swin: vec![0.0; if zl { ni * 2 * fir.levels[fir.small].b } else { 0 }],
+            swin_nz: vec![0; ni],
+            sfill: 0,
+            pre_slot: vec![0; fir.max_parts.max(1)],
+            job_slot: vec![0; fir.max_parts.max(1)],
             fill: 0,
-            head: 0,
             bm,
-            win: vec![0.0; ni * 2 * bm],
+            inputs: fir.inputs.clone(),
+            win: vec![0.0; if zl { ni * 2 * bm } else { 0 }],
             win_nz: vec![0; ni],
-            fdl_re: vec![0.0; ni * fir.fdl_stride],
-            fdl_im: vec![0.0; ni * fir.fdl_stride],
-            fdl_nz: vec![false; ni * fir.max_parts],
             cur_re: vec![0.0; ni * (bm + 1)],
             cur_im: vec![0.0; ni * (bm + 1)],
             cur_nz: vec![false; ni],
@@ -356,108 +657,445 @@ impl State {
             pre_nz: vec![false; no],
             acc_re: vec![0.0; bm + 1],
             acc_im: vec![0.0; bm + 1],
-            time: vec![0.0; 2 * bm],
-            spec: vec![Complex::new(0.0, 0.0); bm + 1],
-            scratch: vec![Complex::new(0.0, 0.0); fir.scratch_len.max(1)],
-            fifo: vec![0.0; no * bm],
+            fft: Fft {
+                time: vec![0.0; 2 * bm],
+                spec: vec![Complex::new(0.0, 0.0); bm + 1],
+                scratch: vec![Complex::new(0.0, 0.0); fir.scratch_len.max(1)],
+            },
+            fifo: vec![0.0; if zl { 0 } else { 2 * no * bm }],
+            emit: 0,
+            emit_valid: false,
+            job_t: 0,
+            job_done: 0,
+            job_valid: false,
+            donor_map: vec![NO_DONOR; ni],
+            has_donor: false,
+            work: 0.0,
+        }
+        .prefaulted()
+    }
+
+    fn prefaulted(mut self) -> State {
+        for v in [&mut self.win, &mut self.swin, &mut self.cur_re, &mut self.cur_im, &mut self.pre_re, &mut self.pre_im, &mut self.fifo] {
+            prefault(v);
+        }
+        self
+    }
+
+    /// Prepared: `render` can take over (see `prepare`).
+    #[cfg(test)]
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    fn playing(&self) -> &Lane {
+        if self.on_big { &self.big } else { &self.small }
+    }
+
+    /// Adds the filter outputs for the `n` samples starting at time `now` to
+    /// `outs`. `hist` already holds these samples plus `after` later ones (the
+    /// caller's later chunks); `want_n`: the caller's block size (picks the
+    /// block size used). `donor`: the design this one was prepared beside,
+    /// rendered for the same samples just before (its spectra are reused).
+    /// A state that was never prepared starts at once, as for an instance's
+    /// first design: its history before `now` must be silent.
+    ///
+    /// # Safety
+    /// Every `ins[c]` / `outs[c]` for the filter's channels must be valid for `n` samples.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render<W: Windows + ?Sized>(
+        &mut self,
+        fir: &Fir,
+        ins: &[*const f32],
+        outs: &[*mut f32],
+        n: usize,
+        hist: &W,
+        after: usize,
+        now: u64,
+        want_n: usize,
+        donor: Option<&State>,
+    ) {
+        self.work = 0.0;
+        match fir.timing {
+            Timing::ZeroLatency => unsafe { self.render_zl(fir, ins, outs, n, hist, after, now, want_n, donor) },
+            Timing::Fixed(_) => unsafe { self.run_fixed(fir, Some(outs), n, hist, after, now) },
         }
     }
 
-    /// Forward FFT of `time[..2b]` into `cur[i]`; false if the window is silent.
-    fn transform(&mut self, lv: &Level, i: usize) {
-        let b = lv.b;
-        let bins = b + 1;
-        let _ = lv.fwd.process_with_scratch(&mut self.time[..2 * b], &mut self.spec[..bins], &mut self.scratch);
-        let off = i * (self.bm + 1);
-        for (k, c) in self.spec[..bins].iter().enumerate() {
-            self.cur_re[off + k] = c.re;
-            self.cur_im[off + k] = c.im;
+    /// Prepares this state to take over from the design rendering now
+    /// (`donor`, if any), for the `n` samples starting at `now` (already in
+    /// `hist`, plus `after` later ones): fills the small lane (zero latency) or
+    /// runs the block pipeline without output (fixed latency), at most
+    /// PREP_RATE window transforms per input per block of `n`. True once it
+    /// can render from `now + n` on.
+    pub fn prepare<W: Windows + ?Sized>(&mut self, fir: &Fir, hist: &W, n: usize, after: usize, now: u64, donor: Option<&State>) -> bool {
+        self.work = 0.0;
+        if let Timing::Fixed(_) = fir.timing {
+            unsafe { self.run_fixed(fir, None, n, hist, after, now) };
+            self.ready = self.emit_valid;
+            return self.ready;
         }
-    }
-
-    /// Spectrum of input i's 2B window ending `back` samples before now, from
-    /// the history, stored as delay-line slot `slot` (or `cur` if None).
-    fn prime_window<W: Windows + ?Sized>(&mut self, fir: &Fir, hist: &W, i: usize, back: usize, slot: Option<usize>) {
-        let lv = &fir.levels[self.level];
-        let b = lv.b;
-        hist.copy_window(fir.inputs[i], back, &mut self.time[..2 * b]);
-        let nz = self.time[..2 * b].iter().any(|&x| x != 0.0);
-        if nz {
-            self.transform(lv, i);
-        }
-        let bins = b + 1;
-        match slot {
-            None => self.cur_nz[i] = nz,
-            Some(s) => {
-                let off = i * fir.fdl_stride + s * bins;
-                let ci = i * (self.bm + 1);
-                if nz {
-                    self.fdl_re[off..off + bins].copy_from_slice(&self.cur_re[ci..ci + bins]);
-                    self.fdl_im[off..off + bins].copy_from_slice(&self.cur_im[ci..ci + bins]);
+        let bs = fir.levels[fir.small].b;
+        if !self.started {
+            let mut phase = now;
+            self.donor_map.iter_mut().for_each(|d| *d = NO_DONOR);
+            self.has_donor = false;
+            if let Some(d) = donor.filter(|d| d.zero_latency && d.started && d.small.b == bs) {
+                phase = d.small.phase;
+                for (i, c) in fir.inputs.iter().enumerate() {
+                    if let Ok(j) = d.inputs.binary_search(c) {
+                        self.donor_map[i] = j as u16;
+                        self.has_donor = true;
+                    }
                 }
-                self.fdl_nz[i * fir.max_parts + s] = nz;
+            }
+            self.small.reset(fir, fir.small, phase);
+            self.started = true;
+        }
+        let t_end = now + n as u64;
+        let hist_end = t_end + after as u64;
+        let mut budget = (PREP_RATE * fir.inputs.len() as f32 * n as f32 / bs as f32).max(1.0);
+        let top = boundary(self.small.phase, bs, t_end);
+        let count = self.small.r;
+        let map = std::mem::take(&mut self.donor_map);
+        let dl = donor.filter(|_| self.has_donor).map(|d| (&d.small, &map[..]));
+        self.ready = backfill(&mut self.small, &mut self.fft, fir, hist, top, count, hist_end, &mut budget, dl, &mut self.work);
+        self.donor_map = map;
+        self.ready
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn render_zl<W: Windows + ?Sized>(
+        &mut self,
+        fir: &Fir,
+        ins: &[*const f32],
+        outs: &[*mut f32],
+        n: usize,
+        hist: &W,
+        after: usize,
+        now: u64,
+        want_n: usize,
+        donor: Option<&State>,
+    ) {
+        let hist_end = now + (n + after) as u64;
+        let ni = fir.inputs.len();
+        if !self.started {
+            self.small.reset(fir, fir.small, now);
+            self.started = true;
+        }
+        if !self.ready {
+            // Never prepared (an instance's first design): fill from the
+            // history, silent before `now`, so this costs no transforms.
+            let top = boundary(self.small.phase, self.small.b, now);
+            let count = self.small.r;
+            let mut inf = f32::INFINITY;
+            self.ready = backfill(&mut self.small, &mut self.fft, fir, hist, top, count, hist_end, &mut inf, None, &mut self.work);
+        }
+        if !self.live {
+            self.activate(fir, false, now, hist, hist_end);
+        }
+
+        // Block size: down to the small lane at once; up once a lane is filled.
+        let want = fir.level_for(want_n);
+        if self.on_big && want < self.big.level {
+            self.big.level = NONE;
+            self.activate_small_from_swin(fir, now);
+        }
+        let playing = if self.on_big { self.big.level } else { fir.small };
+        if want > playing {
+            if self.rise.level == want {
+                if self.rise_ready {
+                    if !self.on_big {
+                        // The small lane stops playing: it follows on its own windows.
+                        self.save_small_windows(fir);
+                    }
+                    std::mem::swap(&mut self.big, &mut self.rise);
+                    self.rise.level = NONE;
+                    self.rise_ready = false;
+                    self.rise_want = (NONE, 0);
+                    self.activate(fir, true, now, hist, hist_end);
+                }
+            } else {
+                self.rise_want = if self.rise_want.0 == want { (want, self.rise_want.1.saturating_add(1)) } else { (want, 1) };
+                if self.rise_want.1 >= 2 {
+                    self.rise.reset(fir, want, now);
+                    self.rise_ready = false;
+                }
+            }
+        } else {
+            self.rise.level = NONE;
+            self.rise_ready = false;
+            self.rise_want = (NONE, 0);
+        }
+
+        // The donor's spectra are reused when it plays the same block size and phase.
+        let share = donor.filter(|d| {
+            let (a, b) = (d.playing(), self.playing());
+            self.has_donor && d.live && d.zero_latency && a.b == b.b && a.phase == b.phase
+        });
+        let mut lane = std::mem::take(if self.on_big { &mut self.big } else { &mut self.small });
+        let lv = &fir.levels[lane.level];
+        let (b, bins, parts) = (lv.b, lv.b + 1, lv.parts);
+        let mut t = 0;
+        while t < n {
+            if self.fill == 0 {
+                if parts > 1 {
+                    self.compute_pre(fir, &lane, now + t as u64);
+                } else {
+                    self.pre_nz.iter_mut().for_each(|x| *x = false);
+                }
+            }
+            let len = (n - t).min(b - self.fill);
+            // The new samples go into the second half of each window.
+            for (i, &c) in fir.inputs.iter().enumerate() {
+                let src = unsafe { std::slice::from_raw_parts(ins[c].add(t), len) };
+                let w0 = i * 2 * self.bm + b + self.fill;
+                self.win[w0..w0 + len].copy_from_slice(src);
+                if src.iter().any(|&x| x != 0.0) {
+                    self.win_nz[i] |= 2;
+                }
+            }
+            let seg_end = now + (t + len) as u64;
+            let block_end = self.fill + len == b;
+            let last = t + len == n;
+            for i in 0..ni {
+                if self.win_nz[i] == 0 {
+                    self.cur_nz[i] = false;
+                    continue;
+                }
+                if let Some(d) = share {
+                    if self.share_cur(d, i, bins, seg_end, block_end, last) {
+                        continue;
+                    }
+                }
+                let w0 = i * 2 * self.bm;
+                self.fft.time[..2 * b].copy_from_slice(&self.win[w0..w0 + 2 * b]);
+                let ci = i * (self.bm + 1);
+                self.fft.forward(lv, &mut self.cur_re[ci..ci + bins], &mut self.cur_im[ci..ci + bins]);
+                self.cur_nz[i] = true;
+                self.work += work_fft(b);
+            }
+            let fill = self.fill;
+            unsafe { self.block_output(fir, lv, outs, t, fill, len) };
+            self.fill += len;
+            t += len;
+            if self.fill == b {
+                if parts > 1 {
+                    self.push_cur(fir, &mut lane, seg_end);
+                }
+                for i in 0..ni {
+                    let w0 = i * 2 * self.bm;
+                    self.win.copy_within(w0 + b..w0 + 2 * b, w0);
+                    self.win[w0 + b..w0 + 2 * b].iter_mut().for_each(|x| *x = 0.0);
+                    self.win_nz[i] >>= 1;
+                }
+                self.fill = 0;
+            }
+        }
+        if self.on_big {
+            self.big = lane;
+        } else {
+            self.small = lane;
+        }
+
+        let t_end = now + n as u64;
+        if self.on_big {
+            // Keep the small lane complete: a smaller block size can come any time.
+            unsafe { self.follow_small(fir, ins, n, now) };
+            debug_assert!(self.small.has(boundary(self.small.phase, self.small.b, t_end), self.small.r));
+        }
+        if self.rise.level != NONE && !self.rise_ready {
+            let mut budget = (PREP_RATE * ni as f32 * n as f32 / self.rise.b as f32).max(1.0);
+            let top = boundary(self.rise.phase, self.rise.b, t_end);
+            let count = self.rise.r;
+            self.rise_ready = backfill(&mut self.rise, &mut self.fft, fir, hist, top, count, hist_end, &mut budget, None, &mut self.work);
+        }
+    }
+
+    /// The small lane's windows, as it stops playing: it follows from them.
+    fn save_small_windows(&mut self, fir: &Fir) {
+        let bs = self.small.b;
+        for i in 0..fir.inputs.len() {
+            let (w0, s0) = (i * 2 * self.bm, i * 2 * bs);
+            self.swin[s0..s0 + 2 * bs].copy_from_slice(&self.win[w0..w0 + 2 * bs]);
+        }
+        self.swin_nz.copy_from_slice(&self.win_nz);
+        self.sfill = self.fill;
+    }
+
+    /// Back to the small lane at time `now`: its windows from those it followed on.
+    fn activate_small_from_swin(&mut self, fir: &Fir, now: u64) {
+        self.on_big = false;
+        let bs = self.small.b;
+        for i in 0..fir.inputs.len() {
+            let (w0, s0) = (i * 2 * self.bm, i * 2 * bs);
+            self.win[w0..w0 + 2 * bs].copy_from_slice(&self.swin[s0..s0 + 2 * bs]);
+        }
+        self.win_nz.copy_from_slice(&self.swin_nz);
+        self.fill = self.sfill;
+        if self.fill > 0 {
+            let lane = std::mem::take(&mut self.small);
+            if lane.r > 0 {
+                self.compute_pre(fir, &lane, now - self.fill as u64);
+            } else {
+                self.pre_nz.iter_mut().for_each(|x| *x = false);
+            }
+            self.small = lane;
+        }
+        self.live = true;
+    }
+
+    /// While a larger lane plays: the small lane takes the `n` new samples
+    /// into its own windows and, at each of its block ends, every input's
+    /// window spectrum into its ring.
+    unsafe fn follow_small(&mut self, fir: &Fir, ins: &[*const f32], n: usize, now: u64) {
+        let lv = &fir.levels[self.small.level];
+        let (b, bins) = (lv.b, lv.b + 1);
+        let mut t = 0;
+        while t < n {
+            let len = (n - t).min(b - self.sfill);
+            for (i, &c) in fir.inputs.iter().enumerate() {
+                let src = unsafe { std::slice::from_raw_parts(ins[c].add(t), len) };
+                let w0 = i * 2 * b + b + self.sfill;
+                self.swin[w0..w0 + len].copy_from_slice(src);
+                if src.iter().any(|&x| x != 0.0) {
+                    self.swin_nz[i] |= 2;
+                }
+            }
+            self.sfill += len;
+            t += len;
+            if self.sfill == b {
+                let tag = now + t as u64;
+                let lane = &mut self.small;
+                let p = if lane.r > 0 { slot(b, lane.r, tag) } else { 0 };
+                for i in 0..fir.inputs.len() {
+                    let w0 = i * 2 * b;
+                    if lane.r > 0 {
+                        let k = i * lane.mp + p;
+                        lane.tag[k] = tag;
+                        lane.nz[k] = self.swin_nz[i] != 0;
+                        if self.swin_nz[i] != 0 {
+                            self.fft.time[..2 * b].copy_from_slice(&self.swin[w0..w0 + 2 * b]);
+                            let off = i * lane.stride + p * bins;
+                            self.fft.forward(lv, &mut lane.re[off..off + bins], &mut lane.im[off..off + bins]);
+                            self.work += work_fft(b);
+                        }
+                    }
+                    self.swin.copy_within(w0 + b..w0 + 2 * b, w0);
+                    self.swin[w0 + b..w0 + 2 * b].iter_mut().for_each(|x| *x = 0.0);
+                    self.swin_nz[i] >>= 1;
+                }
+                self.sfill = 0;
             }
         }
     }
 
-    /// Rebuilds the state for `level` at a block boundary that lies `back`
-    /// samples before the end of the history.
-    fn prime<W: Windows + ?Sized>(&mut self, fir: &Fir, hist: &W, level: usize, back: usize) {
-        self.level = level;
-        let lv = &fir.levels[level];
-        let (b, parts) = (lv.b, lv.parts);
-        self.fill = 0;
-        self.head = 0;
-        // Fixed latency also needs the block that just ended, emitted during the
-        // coming one: its delay line is one block older (slot j = window ending
-        // jB before the boundary) and its current window ends at the boundary.
-        let fixed = matches!(fir.timing, Timing::Fixed(_));
-        let shift = if fixed { b } else { 0 };
-        for i in 0..fir.inputs.len() {
-            for j in 1..parts {
-                self.prime_window(fir, hist, i, back + shift + (j - 1) * b, Some(j - 1));
+    /// Input i's current spectrum from the donor, which rendered the same
+    /// samples with the same block size and phase just before: its lane slot
+    /// for a window ending at a block end, its own current spectrum for the
+    /// call's last segment.
+    fn share_cur(&mut self, d: &State, i: usize, bins: usize, seg_end: u64, block_end: bool, last: bool) -> bool {
+        let dj = self.donor_map[i];
+        if dj == NO_DONOR {
+            return false;
+        }
+        let dj = dj as usize;
+        let ci = i * (self.bm + 1);
+        let dl = d.playing();
+        if block_end && dl.r > 0 {
+            let dp = slot(dl.b, dl.r, seg_end);
+            let dk = dj * dl.mp + dp;
+            if dl.tag[dk] == seg_end {
+                let src = dj * dl.stride + dp * bins;
+                self.cur_re[ci..ci + bins].copy_from_slice(&dl.re[src..src + bins]);
+                self.cur_im[ci..ci + bins].copy_from_slice(&dl.im[src..src + bins]);
+                self.cur_nz[i] = dl.nz[dk];
+                self.work += 2.0 * bins as f32;
+                return true;
             }
+        }
+        if last {
+            let src = dj * (d.bm + 1);
+            self.cur_re[ci..ci + bins].copy_from_slice(&d.cur_re[src..src + bins]);
+            self.cur_im[ci..ci + bins].copy_from_slice(&d.cur_im[src..src + bins]);
+            self.cur_nz[i] = d.cur_nz[dj];
+            self.work += 2.0 * bins as f32;
+            return true;
+        }
+        false
+    }
+
+    /// Makes the small or big lane the playing one at time `t` (possibly
+    /// mid-block): its windows from the history, and the older partitions'
+    /// sum for the block in progress.
+    fn activate<W: Windows + ?Sized>(&mut self, fir: &Fir, big: bool, t: u64, hist: &W, hist_end: u64) {
+        self.on_big = big;
+        let lane = std::mem::take(if big { &mut self.big } else { &mut self.small });
+        let lv = &fir.levels[lane.level];
+        let b = lv.b;
+        let tl = boundary(lane.phase, b, t);
+        let fill = (t - tl) as usize;
+        let back = (hist_end - t) as usize;
+        for (i, &c) in fir.inputs.iter().enumerate() {
             let w0 = i * 2 * self.bm;
-            hist.copy_window(fir.inputs[i], back, &mut self.win[w0..w0 + b]);
-            self.win[w0 + b..w0 + 2 * b].iter_mut().for_each(|x| *x = 0.0);
-            self.win_nz[i] = u8::from(self.win[w0..w0 + b].iter().any(|&x| x != 0.0));
-        }
-        if fixed {
-            for i in 0..fir.inputs.len() {
-                self.prime_window(fir, hist, i, back, None);
+            let w = &mut self.win[w0..w0 + 2 * b];
+            if hist.is_zero(c, back, b + fill) {
+                w.iter_mut().for_each(|x| *x = 0.0);
+                self.win_nz[i] = 0;
+                continue;
             }
-            self.block_output(fir, true, Emit::Fifo);
-            // Push that window: the delay line is now the coming block's.
-            self.push_cur(fir);
+            hist.copy_window(c, back, &mut w[..b + fill]);
+            w[b + fill..].iter_mut().for_each(|x| *x = 0.0);
+            let first = w[..b].iter().any(|&x| x != 0.0);
+            let second = w[b..b + fill].iter().any(|&x| x != 0.0);
+            self.win_nz[i] = u8::from(first) | u8::from(second) << 1;
         }
-        self.primed = true;
+        self.fill = fill;
+        if fill > 0 {
+            if lv.parts > 1 {
+                self.compute_pre(fir, &lane, tl);
+            } else {
+                self.pre_nz.iter_mut().for_each(|x| *x = false);
+            }
+        }
+        if big {
+            self.big = lane;
+        } else {
+            self.small = lane;
+        }
+        self.live = true;
     }
 
-    /// Moves every input's current spectrum into the delay line as slot 1.
-    fn push_cur(&mut self, fir: &Fir) {
-        let lv = &fir.levels[self.level];
-        let (bins, parts) = (lv.b + 1, lv.parts);
-        if parts < 2 {
-            return;
-        }
-        let r = parts - 1;
-        self.head = (self.head + r - 1) % r;
+    /// Moves every input's current spectrum (the window ending at `tag`) into
+    /// the lane.
+    fn push_cur(&mut self, fir: &Fir, lane: &mut Lane, tag: u64) {
+        let (b, bins, r) = (lane.b, lane.b + 1, lane.r);
+        let p = slot(b, r, tag);
         for i in 0..fir.inputs.len() {
-            let off = i * fir.fdl_stride + self.head * bins;
-            let ci = i * (self.bm + 1);
+            let k = i * lane.mp + p;
             let nz = self.cur_nz[i];
             if nz {
-                self.fdl_re[off..off + bins].copy_from_slice(&self.cur_re[ci..ci + bins]);
-                self.fdl_im[off..off + bins].copy_from_slice(&self.cur_im[ci..ci + bins]);
+                let off = i * lane.stride + p * bins;
+                let ci = i * (self.bm + 1);
+                lane.re[off..off + bins].copy_from_slice(&self.cur_re[ci..ci + bins]);
+                lane.im[off..off + bins].copy_from_slice(&self.cur_im[ci..ci + bins]);
             }
-            self.fdl_nz[i * fir.max_parts + self.head] = nz;
+            lane.nz[k] = nz;
+            lane.tag[k] = tag;
         }
     }
 
-    /// Sum over pairs of the older partitions (j >= 1) per output, at a block start.
-    fn compute_pre(&mut self, fir: &Fir) {
-        let lv = &fir.levels[self.level];
-        let (bins, parts) = (lv.b + 1, lv.parts);
+    /// Sum over pairs of the older partitions (j >= 1) per output, for the
+    /// block starting at `tl`.
+    fn compute_pre(&mut self, fir: &Fir, lane: &Lane, tl: u64) {
+        let lv = &fir.levels[lane.level];
+        let (b, bins, parts) = (lv.b, lv.b + 1, lv.parts);
+        for j in 1..parts {
+            let tag = tl - ((j - 1) * b) as u64;
+            self.pre_slot[j] = slot(b, parts - 1, tag);
+            debug_assert!((0..fir.inputs.len()).all(|i| lane.tag[i * lane.mp + self.pre_slot[j]] == tag), "lane slot missing at block start");
+        }
+        let mut macs = 0usize;
         for (o, &(s, e)) in fir.out_pairs.iter().enumerate() {
             let po = o * (self.bm + 1);
             let (pr, pi) = (&mut self.pre_re[po..po + bins], &mut self.pre_im[po..po + bins]);
@@ -467,53 +1105,35 @@ impl State {
             for p in s..e {
                 let i = fir.pair_in[p];
                 for j in 1..parts {
-                    let sl = (self.head + j - 1) % (parts - 1);
-                    if !self.fdl_nz[i * fir.max_parts + sl] {
+                    let sl = self.pre_slot[j];
+                    let k = i * lane.mp + sl;
+                    if !lane.nz[k] {
                         continue;
                     }
-                    let xo = i * fir.fdl_stride + sl * bins;
+                    let xo = i * lane.stride + sl * bins;
                     let ho = (p * parts + j) * bins;
-                    cmac(pr, pi, &self.fdl_re[xo..xo + bins], &self.fdl_im[xo..xo + bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]);
+                    cmac(pr, pi, &lane.re[xo..xo + bins], &lane.im[xo..xo + bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]);
+                    macs += 1;
                     any = true;
                 }
             }
             self.pre_nz[o] = any;
         }
+        self.work += macs as f32 * work_mac(b);
     }
 
-    /// Per output: IFFT of (`full`: the older partitions summed here, else
-    /// `pre`) + current windows x partition 0, delivered as `emit` says.
-    /// Outputs without any contribution are skipped (nothing added; the FIFO
-    /// gets zeros).
-    fn block_output(&mut self, fir: &Fir, full: bool, emit: Emit) {
-        let lv = &fir.levels[self.level];
+    /// Per output: IFFT of the older partitions' sum plus the current windows
+    /// x partition 0; samples [fill, fill + len) of the block added to the
+    /// output from sample `at`. Outputs without any contribution are skipped.
+    unsafe fn block_output(&mut self, fir: &Fir, lv: &Level, outs: &[*mut f32], at: usize, fill: usize, len: usize) {
         let (b, bins, parts) = (lv.b, lv.b + 1, lv.parts);
         for (o, &(s, e)) in fir.out_pairs.iter().enumerate() {
             let po = o * (self.bm + 1);
-            let mut any = false;
-            if full {
-                self.acc_re[..bins].iter_mut().for_each(|x| *x = 0.0);
-                self.acc_im[..bins].iter_mut().for_each(|x| *x = 0.0);
-                for p in s..e {
-                    let i = fir.pair_in[p];
-                    for j in 1..parts {
-                        let sl = (self.head + j - 1) % (parts - 1);
-                        if !self.fdl_nz[i * fir.max_parts + sl] {
-                            continue;
-                        }
-                        let xo = i * fir.fdl_stride + sl * bins;
-                        let ho = (p * parts + j) * bins;
-                        let (ar, ai) = (&mut self.acc_re[..bins], &mut self.acc_im[..bins]);
-                        cmac(ar, ai, &self.fdl_re[xo..xo + bins], &self.fdl_im[xo..xo + bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]);
-                        any = true;
-                    }
-                }
-            } else if self.pre_nz[o] {
+            let mut any = self.pre_nz[o];
+            if any {
                 self.acc_re[..bins].copy_from_slice(&self.pre_re[po..po + bins]);
                 self.acc_im[..bins].copy_from_slice(&self.pre_im[po..po + bins]);
-                any = true;
             } else {
-                // `pre` may hold stale values from another block size.
                 self.acc_re[..bins].iter_mut().for_each(|x| *x = 0.0);
                 self.acc_im[..bins].iter_mut().for_each(|x| *x = 0.0);
             }
@@ -526,141 +1146,174 @@ impl State {
                 let ho = p * parts * bins;
                 let (ar, ai) = (&mut self.acc_re[..bins], &mut self.acc_im[..bins]);
                 cmac(ar, ai, &self.cur_re[xo..xo + bins], &self.cur_im[xo..xo + bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]);
+                self.work += work_mac(b);
                 any = true;
             }
             if !any {
-                if let Emit::Fifo = emit {
-                    self.fifo[o * self.bm..o * self.bm + b].iter_mut().for_each(|x| *x = 0.0);
-                }
                 continue;
             }
-            for (k, c) in self.spec[..bins].iter_mut().enumerate() {
-                *c = Complex::new(self.acc_re[k], self.acc_im[k]);
-            }
-            self.spec[0].im = 0.0;
-            self.spec[b].im = 0.0;
-            let _ = lv.inv.process_with_scratch(&mut self.spec[..bins], &mut self.time[..2 * b], &mut self.scratch);
-            match emit {
-                Emit::Add { outs, at, fill, len } => {
-                    let dst = unsafe { std::slice::from_raw_parts_mut(outs[fir.outputs[o]].add(at), len) };
-                    for (d, &s) in dst.iter_mut().zip(&self.time[b + fill..b + fill + len]) {
-                        *d += s;
-                    }
-                }
-                Emit::Fifo => {
-                    let off = o * self.bm;
-                    self.fifo[off..off + b].copy_from_slice(&self.time[b..2 * b]);
-                }
+            self.fft.inverse(lv, &self.acc_re[..bins], &self.acc_im[..bins]);
+            self.work += work_fft(b);
+            let dst = unsafe { std::slice::from_raw_parts_mut(outs[fir.outputs[o]].add(at), len) };
+            for (d, &s) in dst.iter_mut().zip(&self.fft.time[b + fill..b + fill + len]) {
+                *d += s;
             }
         }
     }
 
-    /// Adds the filter outputs for `n` samples to `outs`. `hist` already holds
-    /// these samples plus `after` later ones (the caller's later chunks).
-    ///
-    /// # Safety
-    /// Every `ins[c]` / `outs[c]` for the filter's channels must be valid for `n` samples.
-    pub unsafe fn process<W: Windows + ?Sized>(&mut self, fir: &Fir, ins: &[*const f32], outs: &[*mut f32], n: usize, hist: &W, after: usize) {
-        // Block size follows the caller's block size (zero-latency only).
-        if fir.timing == Timing::ZeroLatency {
-            let want = fir.level_for(n);
-            if !self.primed {
-                self.prime(fir, hist, want, n + after);
-            } else if want != self.level {
-                if self.pending.0 == want {
-                    self.pending.1 = self.pending.1.saturating_add(1);
-                } else {
-                    self.pending = (want, 1);
-                }
+    /// Fixed latency: plays the output of the block ending at `job_t - b`
+    /// (into `outs`; None while preparing) and spreads the job of the block
+    /// ending at `job_t` over the block after it.
+    unsafe fn run_fixed<W: Windows + ?Sized>(&mut self, fir: &Fir, outs: Option<&[*mut f32]>, n: usize, hist: &W, after: usize, now: u64) {
+        let lv = &fir.levels[0];
+        let (b, parts) = (lv.b, lv.parts);
+        let (ni, np, no) = (fir.inputs.len(), fir.pair_in.len(), fir.outputs.len());
+        let hist_end = now + (n + after) as u64;
+        if !self.started {
+            self.small.reset(fir, 0, now);
+            self.started = true;
+            self.emit = 0;
+            self.fifo.iter_mut().for_each(|x| *x = 0.0);
+            self.job_t = now;
+            self.job_done = 0;
+            self.set_job_slots(fir);
+            if outs.is_some() {
+                // Never prepared (an instance's first design): silent before
+                // `now`, so the output playing now is silence.
+                let mut inf = f32::INFINITY;
+                self.job_valid =
+                    backfill(&mut self.small, &mut self.fft, fir, hist, now - b as u64, parts - 1, hist_end, &mut inf, None, &mut self.work);
+                self.emit_valid = true;
+                self.ready = true;
             } else {
-                self.pending = (want, 0);
+                self.job_valid = false;
+                self.emit_valid = false;
             }
-        } else if !self.primed {
-            self.prime(fir, hist, 0, n + after);
         }
+        let units = ni + np + no;
         let mut t = 0;
         while t < n {
-            if self.fill == 0 {
-                if self.pending.1 >= 2 && self.pending.0 != self.level {
-                    self.prime(fir, hist, self.pending.0, n - t + after);
-                    self.pending.1 = 0;
-                }
-                if fir.timing == Timing::ZeroLatency && fir.levels[self.level].parts > 1 {
-                    self.compute_pre(fir);
-                } else {
-                    self.pre_nz.iter_mut().for_each(|x| *x = false);
-                }
-            }
-            let b = fir.levels[self.level].b;
-            let len = (n - t).min(b - self.fill);
-            // The new samples go into the second half of each window.
-            for (i, &c) in fir.inputs.iter().enumerate() {
-                let src = unsafe { std::slice::from_raw_parts(ins[c].add(t), len) };
-                let w0 = i * 2 * self.bm + b + self.fill;
-                self.win[w0..w0 + len].copy_from_slice(src);
-                if src.iter().any(|&x| x != 0.0) {
-                    self.win_nz[i] |= 2;
-                }
-            }
-            match fir.timing {
-                Timing::ZeroLatency => {
-                    for i in 0..fir.inputs.len() {
-                        if self.win_nz[i] == 0 {
-                            self.cur_nz[i] = false;
-                            continue;
-                        }
-                        let w0 = i * 2 * self.bm;
-                        self.time[..2 * b].copy_from_slice(&self.win[w0..w0 + 2 * b]);
-                        let lv = &fir.levels[self.level];
-                        self.transform(lv, i);
-                        self.cur_nz[i] = true;
-                    }
-                    let fill = self.fill;
-                    self.block_output(fir, false, Emit::Add { outs, at: t, fill, len });
-                }
-                Timing::Fixed(_) => {
-                    for (o, &c) in fir.outputs.iter().enumerate() {
-                        let dst = unsafe { std::slice::from_raw_parts_mut(outs[c].add(t), len) };
-                        let src = &self.fifo[o * self.bm + self.fill..o * self.bm + self.fill + len];
+            let tn = now + t as u64;
+            let tl = self.job_t;
+            debug_assert!(tn >= tl && tn < tl + b as u64);
+            let te = (tl + b as u64).min(now + n as u64);
+            let len = (te - tn) as usize;
+            if let Some(outs) = outs {
+                if self.emit_valid {
+                    let off = (tn - tl) as usize;
+                    for o in 0..no {
+                        let src = &self.fifo[(self.emit * no + o) * self.bm + off..][..len];
+                        let dst = unsafe { std::slice::from_raw_parts_mut(outs[fir.outputs[o]].add(t), len) };
                         for (d, &s) in dst.iter_mut().zip(src) {
                             *d += s;
                         }
                     }
                 }
             }
-            self.fill += len;
-            t += len;
-            if self.fill == b {
-                self.finish_block(fir);
+            let target = (units * (te - tl) as usize).div_ceil(b);
+            while self.job_done < target {
+                self.job_unit(fir, lv, hist, hist_end);
+                self.job_done += 1;
             }
+            if te == tl + b as u64 {
+                // The job is done: its window joins the ring, its output plays next.
+                if parts > 1 {
+                    let mut lane = std::mem::take(&mut self.small);
+                    self.push_cur(fir, &mut lane, tl);
+                    self.small = lane;
+                }
+                self.emit ^= 1;
+                self.emit_valid = self.job_valid;
+                self.job_t = tl + b as u64;
+                self.job_done = 0;
+                self.set_job_slots(fir);
+                self.job_valid = self.small.has(self.job_t - b as u64, parts - 1);
+            }
+            t += len;
+        }
+        if outs.is_none() && parts > 2 {
+            // Preparing: the windows the next job needs (the running one adds
+            // its own when done).
+            let mut budget = (PREP_RATE * ni as f32 * n as f32 / b as f32).max(1.0);
+            let top = self.job_t - b as u64;
+            backfill(&mut self.small, &mut self.fft, fir, hist, top, parts - 2, hist_end, &mut budget, None, &mut self.work);
         }
     }
 
-    /// The current block is complete: move its window into the delay line.
-    fn finish_block(&mut self, fir: &Fir) {
-        let lv = &fir.levels[self.level];
-        let b = lv.b;
-        if let Timing::Fixed(_) = fir.timing {
-            for i in 0..fir.inputs.len() {
-                if self.win_nz[i] == 0 {
-                    self.cur_nz[i] = false;
+    /// Ring positions of the running job's partitions 1..P.
+    fn set_job_slots(&mut self, fir: &Fir) {
+        let lv = &fir.levels[0];
+        for j in 1..lv.parts {
+            self.job_slot[j] = slot(lv.b, lv.parts - 1, self.job_t - (j * lv.b) as u64);
+        }
+    }
+
+    /// One unit of the running job: an input's transform, a pair's
+    /// multiply-adds over all partitions, or an output's inverse transform.
+    fn job_unit<W: Windows + ?Sized>(&mut self, fir: &Fir, lv: &Level, hist: &W, hist_end: u64) {
+        let (b, bins, parts) = (lv.b, lv.b + 1, lv.parts);
+        let (ni, np, no) = (fir.inputs.len(), fir.pair_in.len(), fir.outputs.len());
+        let u = self.job_done;
+        let jt = self.job_t;
+        if u < ni {
+            let i = u;
+            let back = (hist_end - jt) as usize;
+            let ci = i * (self.bm + 1);
+            self.cur_nz[i] = false;
+            if !hist.is_zero(fir.inputs[i], back, 2 * b) {
+                hist.copy_window(fir.inputs[i], back, &mut self.fft.time[..2 * b]);
+                if self.fft.time[..2 * b].iter().any(|&x| x != 0.0) {
+                    self.fft.forward(lv, &mut self.cur_re[ci..ci + bins], &mut self.cur_im[ci..ci + bins]);
+                    self.cur_nz[i] = true;
+                    self.work += work_fft(b);
+                }
+            }
+        } else if u < ni + np {
+            let p = u - ni;
+            let (o, i) = (fir.pair_out[p], fir.pair_in[p]);
+            let po = o * (self.bm + 1);
+            let (pr, pi) = (&mut self.pre_re[po..po + bins], &mut self.pre_im[po..po + bins]);
+            if p == fir.out_pairs[o].0 {
+                pr.iter_mut().for_each(|x| *x = 0.0);
+                pi.iter_mut().for_each(|x| *x = 0.0);
+                self.pre_nz[o] = false;
+            }
+            let mut macs = 0usize;
+            if self.cur_nz[i] {
+                let xo = i * (self.bm + 1);
+                let ho = p * parts * bins;
+                cmac(pr, pi, &self.cur_re[xo..xo + bins], &self.cur_im[xo..xo + bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]);
+                macs += 1;
+            }
+            let lane = &self.small;
+            for j in 1..parts {
+                let sl = self.job_slot[j];
+                let k = i * lane.mp + sl;
+                if lane.tag[k] != jt - (j * b) as u64 || !lane.nz[k] {
                     continue;
                 }
-                let w0 = i * 2 * self.bm;
-                self.time[..2 * b].copy_from_slice(&self.win[w0..w0 + 2 * b]);
-                self.transform(lv, i);
-                self.cur_nz[i] = true;
+                let xo = i * lane.stride + sl * bins;
+                let ho = (p * parts + j) * bins;
+                cmac(pr, pi, &lane.re[xo..xo + bins], &lane.im[xo..xo + bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]);
+                macs += 1;
             }
-            self.block_output(fir, true, Emit::Fifo);
+            if macs > 0 {
+                self.pre_nz[o] = true;
+            }
+            self.work += macs as f32 * work_mac(b);
+        } else {
+            let o = u - ni - np;
+            debug_assert!(o < no);
+            let off = ((self.emit ^ 1) * no + o) * self.bm;
+            if self.pre_nz[o] {
+                let po = o * (self.bm + 1);
+                self.fft.inverse(lv, &self.pre_re[po..po + bins], &self.pre_im[po..po + bins]);
+                self.fifo[off..off + b].copy_from_slice(&self.fft.time[b..2 * b]);
+                self.work += work_fft(b);
+            } else {
+                self.fifo[off..off + b].iter_mut().for_each(|x| *x = 0.0);
+            }
         }
-        self.push_cur(fir);
-        for i in 0..fir.inputs.len() {
-            let w0 = i * 2 * self.bm;
-            self.win.copy_within(w0 + b..w0 + 2 * b, w0);
-            self.win[w0 + b..w0 + 2 * b].iter_mut().for_each(|x| *x = 0.0);
-            self.win_nz[i] >>= 1;
-        }
-        self.fill = 0;
     }
 }
 
@@ -681,38 +1334,73 @@ mod tests {
         }
     }
 
-    /// Feeds `total` samples in calls of the given lengths; returns outputs.
-    fn run(pairs: &[(usize, usize, Vec<f32>)], timing: Timing, b_max: usize, calls: &[usize], x: &[Vec<f32>], n_out: usize, start: usize) -> Vec<Vec<f32>> {
-        let fir = Fir::new(pairs.iter().map(|(i, o, t)| Pair { input: *i, output: *o, taps: t.clone() }).collect(), timing, b_max).unwrap();
-        let mut st = State::new(&fir);
-        let mut hist = History::new(x.len());
+    type Pairs = Vec<(usize, usize, Vec<f32>)>;
+
+    fn fir_of(pairs: &Pairs, timing: Timing, b_max: usize, small_b: usize) -> Fir {
+        Fir::new(pairs.iter().map(|(i, o, t)| Pair { input: *i, output: *o, taps: t.clone() }).collect(), timing, b_max, small_b).unwrap()
+    }
+
+    /// One design run beside the input: prepared from call `start` (beside
+    /// `donor` if given) until ready, then rendered. Records its outputs and
+    /// the work of every call.
+    struct Run {
+        fir: Fir,
+        st: State,
+        start: usize,
+        rendering: bool,
+        from: Option<usize>,
+        y: Vec<Vec<f32>>,
+        work: Vec<(usize, f32)>,
+    }
+
+    impl Run {
+        fn new(pairs: &Pairs, timing: Timing, b_max: usize, small_b: usize, n_out: usize, total: usize, start: usize) -> Run {
+            let fir = fir_of(pairs, timing, b_max, small_b);
+            let st = State::new(&fir);
+            Run { fir, st, start, rendering: false, from: None, y: vec![vec![0.0f32; total]; n_out], work: Vec::new() }
+        }
+
+        /// One call at `pos` (absolute `now`); `prep_first`: prepare from the start (no unprepared start).
+        fn call(&mut self, ins: &[*const f32], hist: &History, pos: usize, n: usize, now: u64, donor: Option<&State>, prepare: bool) {
+            if pos < self.start {
+                return;
+            }
+            if !self.rendering && (!prepare || self.st.is_ready()) {
+                self.rendering = true;
+                self.from = Some(pos);
+            }
+            if self.rendering {
+                let outs: Vec<*mut f32> = self.y.iter_mut().map(|c| c[pos..].as_mut_ptr()).collect();
+                unsafe { self.st.render(&self.fir, ins, &outs, n, hist, 0, now, n, donor) };
+            } else {
+                self.st.prepare(&self.fir, hist, n, 0, now, donor);
+            }
+            self.work.push((n, self.st.work));
+        }
+    }
+
+    /// Feeds the calls to one design (from `start`, prepared if `prepare`).
+    #[allow(clippy::too_many_arguments)]
+    fn run(pairs: &Pairs, timing: Timing, b_max: usize, small_b: usize, calls: &[usize], x: &[Vec<f32>], n_out: usize, start: usize, prepare: bool) -> Run {
         let total: usize = calls.iter().sum();
-        let mut y = vec![vec![0.0f32; total]; n_out];
-        // History before `start` (as if the set was swapped in later).
+        let mut r = Run::new(pairs, timing, b_max, small_b, n_out, total, start);
+        let mut hist = History::new(x.len());
         let mut pos = 0;
-        let mut started = false;
         for &n in calls {
             let ins: Vec<*const f32> = x.iter().map(|c| c[pos..].as_ptr()).collect();
             let active = x.iter().enumerate().fold(0u64, |m, (c, v)| if v[pos..pos + n].iter().any(|&s| s != 0.0) { m | 1 << c } else { m });
             unsafe { hist.push(&ins, active, n) };
-            if pos >= start {
-                started = true;
-                let outs: Vec<*mut f32> = y.iter_mut().map(|c| c[pos..].as_mut_ptr()).collect();
-                unsafe { st.process(&fir, &ins, &outs, n, &hist, 0) };
-            }
+            r.call(&ins, &hist, pos, n, CLOCK_START + pos as u64, None, prepare);
             pos += n;
         }
-        assert!(started);
-        y
+        assert!(r.rendering, "never rendered");
+        r
     }
 
-    fn direct(pairs: &[(usize, usize, Vec<f32>)], x: &[Vec<f32>], n_out: usize, total: usize, delay: usize) -> Vec<Vec<f64>> {
+    fn direct(pairs: &Pairs, x: &[Vec<f32>], n_out: usize, total: usize, delay: usize) -> Vec<Vec<f64>> {
         let mut y = vec![vec![0.0f64; total]; n_out];
         for (i, o, h) in pairs {
-            for t in 0..total {
-                if t < delay {
-                    continue;
-                }
+            for t in delay..total {
                 let tt = t - delay;
                 let mut s = 0.0f64;
                 for (k, &hk) in h.iter().enumerate() {
@@ -737,7 +1425,7 @@ mod tests {
         assert!(worst < 2e-4, "{what}: max error {worst}");
     }
 
-    fn setup(seed: u64, n_in: usize, n_out: usize, max_taps: usize, total: usize) -> (Vec<(usize, usize, Vec<f32>)>, Vec<Vec<f32>>) {
+    fn setup(seed: u64, n_in: usize, n_out: usize, max_taps: usize, total: usize) -> (Pairs, Vec<Vec<f32>>) {
         let mut r = Rng(seed);
         let mut pairs = Vec::new();
         for o in 0..n_out {
@@ -768,12 +1456,152 @@ mod tests {
             .into_iter()
             .collect();
         let total: usize = calls.iter().sum();
-        for seed in 1..4 {
-            let (pairs, x) = setup(seed, 4, 3, 700, total);
-            let got = run(&pairs, Timing::ZeroLatency, 1024, &calls, &x, 3, 0);
-            let want = direct(&pairs, &x, 3, total, 0);
-            check(&got, &want, 0, &format!("zero latency, seed {seed}"));
+        for small_b in [32, 128] {
+            for seed in 1..4 {
+                let (pairs, x) = setup(seed, 4, 3, 700, total);
+                let got = run(&pairs, Timing::ZeroLatency, 1024, small_b, &calls, &x, 3, 0, false);
+                let want = direct(&pairs, &x, 3, total, 0);
+                check(&got.y, &want, 0, &format!("zero latency, small lane {small_b}, seed {seed}"));
+            }
         }
+    }
+
+    /// Every change of block size, up or down, is exact and costs no call
+    /// more than a bounded multiple of what a steady call of its length costs:
+    /// a drop switches to the small lane at once, a rise fills a lane a slice
+    /// per call. (The old engine rebuilt a whole lane in one call.)
+    #[test]
+    fn block_size_changes_have_bounded_work() {
+        let mut calls = Vec::new();
+        for (n, k) in [(128usize, 40usize), (1024, 30), (128, 40), (256, 30), (1024, 20), (128, 30), (512, 20), (128, 20)] {
+            calls.extend(std::iter::repeat_n(n, k));
+        }
+        let total: usize = calls.iter().sum();
+        let (pairs, x) = setup(11, 6, 2, 2003, total);
+        let got = run(&pairs, Timing::ZeroLatency, 1024, 128, &calls, &x, 2, 0, false);
+        check(&got.y, &direct(&pairs, &x, 2, total, 0), 0, "192 kHz-like filters through block-size changes");
+        // Steady cost per call length: the median of its calls.
+        let mut worst = 0.0f32;
+        for n in [128usize, 256, 512, 1024] {
+            let mut w: Vec<f32> = got.work.iter().filter(|(m, _)| *m == n).map(|(_, w)| *w).collect();
+            w.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let median = w[w.len() / 2];
+            let ratio = w[w.len() - 1] / median;
+            worst = worst.max(ratio);
+            assert!(ratio < 3.0, "calls of {n}: max work {:.0} = {ratio:.2} x the median", w[w.len() - 1]);
+        }
+        // Per sample, no call costs more than a steady call of the smallest
+        // quantum, the most expensive steady case (the one measured against the
+        // real-time budget), plus the preparation allowance.
+        let mut w128: Vec<f32> = got.work.iter().filter(|(m, _)| *m == 128).map(|(_, w)| *w / 128.0).collect();
+        w128.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let steady = w128[w128.len() / 2];
+        let per_sample = got.work.iter().map(|(n, w)| *w / *n as f32).fold(0.0f32, f32::max) / steady;
+        assert!(per_sample < 1.5, "a call costs {per_sample:.2} x a steady 128-sample call per sample");
+        eprintln!("block-size changes: worst call {worst:.2} x a steady call of its length, {per_sample:.2} x a steady 128-sample call per sample");
+    }
+
+    #[test]
+    fn growing_block_size_after_a_multi_partition_one() {
+        // 512 -> 1024 with 700-tap filters: 2 partitions, then 1.
+        let calls = vec![512usize, 512, 512, 1024, 1024, 1024, 1024];
+        let total: usize = calls.iter().sum();
+        let (pairs, x) = setup(1, 4, 3, 700, total);
+        let got = run(&pairs, Timing::ZeroLatency, 1024, 32, &calls, &x, 3, 0, false);
+        check(&got.y, &direct(&pairs, &x, 3, total, 0), 0, "512 -> 1024");
+    }
+
+    #[test]
+    fn long_filters_with_small_blocks() {
+        let calls = vec![32usize; 400];
+        let total: usize = calls.iter().sum();
+        let (pairs, x) = setup(9, 2, 2, 1500, total);
+        let got = run(&pairs, Timing::ZeroLatency, 2048, 32, &calls, &x, 2, 0, false);
+        check(&got.y, &direct(&pairs, &x, 2, total, 0), 0, "B=32, 47 partitions");
+    }
+
+    #[test]
+    fn prepared_from_history_then_exact() {
+        for calls in [vec![1024usize; 14], vec![128usize; 120], [vec![1024usize; 6], vec![128; 60]].concat()] {
+            let total: usize = calls.iter().sum();
+            let (pairs, x) = setup(5, 3, 2, 900, total);
+            let start = calls.iter().take(4).sum();
+            let got = run(&pairs, Timing::ZeroLatency, 1024, 128, &calls, &x, 2, start, true);
+            let from = got.from.unwrap();
+            assert!(from > start, "rendered without preparing");
+            check(&got.y, &direct(&pairs, &x, 2, total, 0), from, "prepared from history");
+        }
+    }
+
+    /// A design prepared beside another that filters the same inputs copies
+    /// its spectra: exact, and its preparation costs far less than alone.
+    #[test]
+    fn prepared_beside_a_donor_copies_its_spectra() {
+        let calls = vec![128usize; 200];
+        let total: usize = calls.iter().sum();
+        let (pa, x) = setup(21, 6, 2, 2003, total);
+        let (pb, _) = setup(22, 6, 2, 2003, total);
+        let start = 40 * 128;
+        let mut a = Run::new(&pa, Timing::ZeroLatency, 1024, 128, 2, total, 0);
+        let mut b = Run::new(&pb, Timing::ZeroLatency, 1024, 128, 2, total, start);
+        let mut alone = Run::new(&pb, Timing::ZeroLatency, 1024, 128, 2, total, start);
+        let mut hist = History::new(x.len());
+        let mut pos = 0;
+        for &n in &calls {
+            let ins: Vec<*const f32> = x.iter().map(|c| c[pos..].as_ptr()).collect();
+            let active = x.iter().enumerate().fold(0u64, |m, (c, v)| if v[pos..pos + n].iter().any(|&s| s != 0.0) { m | 1 << c } else { m });
+            unsafe { hist.push(&ins, active, n) };
+            let now = CLOCK_START + pos as u64;
+            a.call(&ins, &hist, pos, n, now, None, false);
+            b.call(&ins, &hist, pos, n, now, Some(&a.st), true);
+            alone.call(&ins, &hist, pos, n, now, None, true);
+            pos += n;
+        }
+        check(&a.y, &direct(&pa, &x, 2, total, 0), 0, "donor");
+        let want = direct(&pb, &x, 2, total, 0);
+        check(&b.y, &want, b.from.unwrap(), "prepared beside the donor");
+        check(&alone.y, &want, alone.from.unwrap(), "prepared alone");
+        assert!(b.st.has_donor);
+        let prep_work = |r: &Run| -> f32 { r.work.iter().take(r.from.unwrap() / 128 - 40).map(|(_, w)| *w).sum() };
+        let (with, without) = (prep_work(&b), prep_work(&alone));
+        assert!(with < 0.3 * without, "preparation beside the donor {with:.0} vs alone {without:.0}");
+        // Rendering beside the donor reuses its spectra too.
+        let render_work = |r: &Run| -> f32 { r.work.iter().skip(r.from.unwrap() / 128 - 40).map(|(_, w)| *w).sum::<f32>() };
+        assert!(render_work(&b) < render_work(&alone), "no spectra reused while rendering");
+        eprintln!("preparation: {with:.0} beside the donor, {without:.0} alone (from call {} vs {})", b.from.unwrap() / 128, alone.from.unwrap() / 128);
+    }
+
+    #[test]
+    fn fixed_latency_delays_by_two_blocks() {
+        let calls = vec![1024usize, 1000, 48, 512, 1536, 1024, 2048, 1024, 37, 1, 300];
+        let total: usize = calls.iter().sum();
+        let (pairs, x) = setup(7, 2, 2, 600, total);
+        let got = run(&pairs, Timing::Fixed(256), 1024, 32, &calls, &x, 2, 0, false);
+        check(&got.y, &direct(&pairs, &x, 2, total, 512), 0, "fixed B=256");
+    }
+
+    /// A block's work is spread over the next block's calls: no call does
+    /// much more than its share.
+    #[test]
+    fn fixed_latency_spreads_each_block_over_the_next() {
+        let calls = vec![64usize; 400];
+        let total: usize = calls.iter().sum();
+        let (pairs, x) = setup(8, 8, 2, 2003, total);
+        let got = run(&pairs, Timing::Fixed(512), 1024, 32, &calls, &x, 2, 0, false);
+        check(&got.y, &direct(&pairs, &x, 2, total, 1024), 0, "fixed B=512, calls of 64");
+        let w: Vec<f32> = got.work.iter().skip(20).map(|(_, w)| *w).collect();
+        let mean = w.iter().sum::<f32>() / w.len() as f32;
+        let max = w.iter().cloned().fold(0.0, f32::max);
+        assert!(max < 2.0 * mean, "fixed latency: max call {max:.0} vs mean {mean:.0}");
+    }
+
+    #[test]
+    fn fixed_latency_prepared_from_history() {
+        let calls = vec![128usize; 160];
+        let total: usize = calls.iter().sum();
+        let (pairs, x) = setup(12, 3, 2, 1500, total);
+        let got = run(&pairs, Timing::Fixed(256), 1024, 32, &calls, &x, 2, 30 * 128, true);
+        check(&got.y, &direct(&pairs, &x, 2, total, 512), got.from.unwrap(), "fixed, prepared");
     }
 
     /// Real-time cost at 192 kHz of HRTF-sized filter sets (run with
@@ -793,9 +1621,9 @@ mod tests {
                     }
                 }
                 let b_max = crate::design::best_block(n_in, 2, pairs.len(), taps);
-                let fir = Fir::new(pairs, Timing::ZeroLatency, b_max).unwrap();
+                let fir = Fir::new(pairs, Timing::ZeroLatency, b_max, 128).unwrap();
                 let mut line = format!("{label}, {ms} ms = {taps} taps (blocks up to {b_max}):");
-                for n in [4096usize, 1024, 256, 64, 32] {
+                for n in [4096usize, 1024, 256, 128] {
                     let mut st = State::new(&fir);
                     let mut hist = History::new(n_in);
                     let x: Vec<Vec<f32>> = (0..n_in).map(|_| (0..n).map(|_| r.next() * 0.1).collect()).collect();
@@ -803,6 +1631,7 @@ mod tests {
                     let mut y = vec![vec![0f32; n]; 2];
                     let calls = (2_000_000 / n).clamp(20, 4000);
                     let mut t_total = 0.0;
+                    let mut now = CLOCK_START;
                     for k in 0..calls + 20 {
                         for v in &mut y {
                             v.iter_mut().for_each(|s| *s = 0.0);
@@ -811,8 +1640,9 @@ mod tests {
                         let t0 = std::time::Instant::now();
                         unsafe {
                             hist.push(&ins, u64::MAX, n);
-                            st.process(&fir, &ins, &outs, n, &hist, 0);
+                            st.render(&fir, &ins, &outs, n, &hist, 0, now, n.min(1024), None);
                         }
+                        now += n as u64;
                         if k >= 20 {
                             t_total += t0.elapsed().as_secs_f64();
                         }
@@ -841,44 +1671,6 @@ mod tests {
         let mut w = vec![1.0f32; 50];
         h.copy_window(0, 20, &mut w);
         assert_eq!(&w[..], &new[30..80]);
-    }
-
-    #[test]
-    fn growing_block_size_after_a_multi_partition_one() {
-        // 512 -> 1024 with 700-tap filters: 2 partitions, then 1 (stale `pre` bug).
-        let calls = vec![512usize, 512, 512, 1024, 1024, 1024, 1024];
-        let total: usize = calls.iter().sum();
-        let (pairs, x) = setup(1, 4, 3, 700, total);
-        let got = run(&pairs, Timing::ZeroLatency, 1024, &calls, &x, 3, 0);
-        check(&got, &direct(&pairs, &x, 3, total, 0), 0, "512 -> 1024");
-    }
-
-    #[test]
-    fn long_filters_with_small_blocks() {
-        let calls = vec![32usize; 400];
-        let total: usize = calls.iter().sum();
-        let (pairs, x) = setup(9, 2, 2, 1500, total);
-        let got = run(&pairs, Timing::ZeroLatency, 2048, &calls, &x, 2, 0);
-        check(&got, &direct(&pairs, &x, 2, total, 0), 0, "B=32, 47 partitions");
-    }
-
-    #[test]
-    fn swapped_in_late_primes_from_history() {
-        let calls = vec![1024usize; 12];
-        let total: usize = calls.iter().sum();
-        let (pairs, x) = setup(5, 3, 2, 900, total);
-        let start = 5 * 1024;
-        let got = run(&pairs, Timing::ZeroLatency, 1024, &calls, &x, 2, start);
-        check(&got, &direct(&pairs, &x, 2, total, 0), start, "primed from history");
-    }
-
-    #[test]
-    fn fixed_latency_delays_by_one_block() {
-        let calls = vec![1024usize, 1000, 48, 512, 1536, 1024, 2048, 1024];
-        let total: usize = calls.iter().sum();
-        let (pairs, x) = setup(7, 2, 2, 600, total);
-        let got = run(&pairs, Timing::Fixed(256), 1024, &calls, &x, 2, 0);
-        check(&got, &direct(&pairs, &x, 2, total, 256), 0, "fixed B=256");
+        assert!(h.is_zero(0, 100, 50) && !h.is_zero(0, 50, 100));
     }
 }
-

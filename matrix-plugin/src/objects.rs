@@ -360,7 +360,7 @@ impl Objects {
         let ring_len = (max_delay.ceil() as usize + interp.taps + crate::engine::MAX_N + TILE).next_power_of_two();
         let taps = interp.taps;
         let still = Target { pos: [0.0, 0.0, 0.0], gain: 1.0 };
-        Objects {
+        let mut o = Objects {
             rate,
             interp,
             sh: ShFast::new(),
@@ -390,7 +390,11 @@ impl Objects {
             active: [0; MAX_OBJECTS],
             ramp: [0.0; TILE],
             k: vec![0.0; taps],
-        }
+        };
+        // The delay lines are megabytes: touched here, not in the first run().
+        crate::engine::prefault(&mut o.ring);
+        crate::engine::prefault(&mut o.rows);
+        o
     }
 
     /// The constant latency the objects sink adds (samples).

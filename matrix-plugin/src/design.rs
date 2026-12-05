@@ -318,8 +318,9 @@ fn load_test_fir(path: &str, n_in: usize) -> Result<Vec<Pair>, String> {
 }
 
 /// Filters with the configured latency applied: D = latency_ms at this rate.
-/// D >= MIN_B: whole blocks of the largest power of two <= D (delay B) plus
-/// D - B leading zeros; 0 < D < MIN_B: zero-latency blocks and D leading
+/// D >= 2 MIN_B: pipelined blocks of the largest power of two B <= D / 2
+/// (each block's work spread over the next block's calls, delay 2B) plus
+/// D - 2B leading zeros; 0 < D < 2 MIN_B: zero-latency blocks and D leading
 /// zeros. Returns the filters, their timing and D.
 fn latency_samples(latency_ms: f64, rate: u32) -> usize {
     (latency_ms * rate as f64 / 1000.0).round() as usize
@@ -334,9 +335,9 @@ fn with_latency(mut pairs: Vec<Pair>, latency_ms: f64, rate: u32) -> Result<(Vec
     if d > max_d {
         return Err(format!("latency_ms {latency_ms} is more than the {max_d} samples supported"));
     }
-    let (timing, pad) = if d >= engine::MIN_B {
-        let b = 1usize << (usize::BITS - 1 - d.min(engine::MAX_B).leading_zeros());
-        (Timing::Fixed(b), d - b)
+    let (timing, pad) = if d >= 2 * engine::MIN_B {
+        let b = 1usize << (usize::BITS - 1 - (d / 2).min(engine::MAX_B).leading_zeros());
+        (Timing::Fixed(b), d - 2 * b)
     } else {
         (Timing::ZeroLatency, d)
     };
@@ -425,7 +426,7 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
     let taps = pairs.iter().map(|p| p.taps.len()).max().unwrap_or(1);
     let n_in = pairs.iter().map(|p| p.input).collect::<std::collections::BTreeSet<_>>().len();
     let b_max = best_block(n_in, 2, pairs.len(), taps);
-    let fir = Fir::new(pairs, timing, b_max)?;
+    let fir = Fir::new(pairs, timing, b_max, cfg.smallest_quantum(rate))?;
     Ok(Design {
         energy,
         gains,
@@ -501,7 +502,7 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
         for p in &pairs {
             live |= 1 << p.output;
         }
-        let f = Fir::new(pairs, timing, b_max)?;
+        let f = Fir::new(pairs, timing, b_max, cfg.smallest_quantum(rate))?;
         rendering = format!("{rendering} + test filters ({:?}, up to {b_max}-sample blocks)", f.timing);
         fir = Some(f);
         gain_delay = d;
@@ -623,7 +624,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
     let (pairs, timing, d) = with_latency(pairs, cfg.latency_ms, rate)?;
     let n_pairs = pairs.len();
     let b_max = best_block(v.virt.len(), 2, n_pairs, taps + d);
-    let fir = Fir::new(pairs, timing, b_max)?;
+    let fir = Fir::new(pairs, timing, b_max, cfg.smallest_quantum(rate))?;
     let pair_names: Vec<String> = v.pairs.iter().map(|&(a, b)| format!("{}/{}", NAMES[a], NAMES[b])).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     Ok(Design {
         energy,

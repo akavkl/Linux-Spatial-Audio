@@ -4,8 +4,10 @@
 -- Follows the device the Master plays into (the node master_position.output
 -- links to) and tells the plugins about it:
 --   * writes the device's facts (node name, channel positions, headphones or
---     speakers) and PipeWire's clock.allowed-rates (the rates the plugins
---     prebuild headphone filters for) to State ("spatial-audio-active"), i.e.
+--     speakers), PipeWire's clock.allowed-rates (the rates the plugins
+--     prebuild headphone filters for) and clock.min-quantum / clock.rate (its
+--     smallest quantum, which the plugins keep filter blocks ready for) to
+--     State ("spatial-audio-active"), i.e.
 --     ~/.local/state/wireplumber/spatial-audio-active, with a new serial, then
 --     sets each plugin's Serial control so it rebuilds; the plugin reads that
 --     file and the user's ~/.config/spatial-audio/settings.ini;
@@ -41,7 +43,7 @@ local meta_om = ObjectManager {
   Interest { type = "metadata", Constraint { "metadata.name", "=", "default" } },
 }
 
--- PipeWire's own settings (clock.allowed-rates).
+-- PipeWire's own settings (clock.allowed-rates, clock.min-quantum, clock.rate).
 local settings_om = ObjectManager {
   Interest { type = "metadata", Constraint { "metadata.name", "=", "settings" } },
 }
@@ -177,6 +179,13 @@ local function allowed_rates ()
   return table.concat (rates, ",")
 end
 
+-- A number from PipeWire's settings metadata ("" when absent).
+local function clock_number (key)
+  local m = settings_om:lookup ()
+  local v = m and m:find (0, key)
+  return v and string.match (v, "%d+") or ""
+end
+
 -- force: settings changed (spatial-audio command), so bump the serial even
 -- if the device didn't change.
 local function apply (force)
@@ -186,12 +195,14 @@ local function apply (force)
   local positions = positions_of (dev)
   local dtype = device_type (dev)
   local rates = allowed_rates ()
-  local key = name .. "|" .. positions .. "|" .. dtype .. "|" .. rates
+  local min_quantum = clock_number ("clock.min-quantum")
+  local clock_rate = clock_number ("clock.rate")
+  local key = name .. "|" .. positions .. "|" .. dtype .. "|" .. rates .. "|" .. min_quantum .. "|" .. clock_rate
   if force or key ~= published then
     serial = serial + 1
     state:save {
       serial = tostring (serial), device = name, positions = positions, type = dtype,
-      allowed_rates = rates,
+      allowed_rates = rates, min_quantum = min_quantum, clock_rate = clock_rate,
     }
     published = key
     log:info (string.format ("serial %d: %s (%s) %s", serial, name, positions, dtype))
@@ -255,7 +266,9 @@ devices_om:activate ()
 meta_om:activate ()
 settings_om:connect ("object-added", function (om, m)
   m:connect ("changed", function (_, subject, key)
-    if key == "clock.allowed-rates" then apply (false) end
+    if key == "clock.allowed-rates" or key == "clock.min-quantum" or key == "clock.rate" then
+      apply (false)
+    end
   end)
   apply (false)
 end)

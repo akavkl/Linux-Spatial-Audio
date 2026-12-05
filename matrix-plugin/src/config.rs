@@ -6,7 +6,9 @@
 //!   `device`, `positions` (comma list of PipeWire channel names), `type`
 //!   (`headphones` or `speakers`), `allowed_rates` (PipeWire's
 //!   `clock.allowed-rates`, comma list: the rates headphone filters are
-//!   prebuilt for);
+//!   prebuilt for), `min_quantum` and `clock_rate` (PipeWire's
+//!   `clock.min-quantum` and `clock.rate`: its smallest quantum, which it
+//!   scales with the graph's rate);
 //! - the user's settings, `~/.config/spatial-audio/settings.ini`: a `[global]`
 //!   section and `[device "<node.name>"]` sections with keys `mode`
 //!   (`auto|headphones|speakers|passthrough`), `angles` (`FL:25:0, FR:-25`, i.e.
@@ -68,8 +70,22 @@ pub struct Config {
     /// PipeWire's allowed rates (from the script): the headphone SH filters are
     /// prebuilt into the disk cache for these. Not part of any design.
     pub allowed_rates: Vec<u32>,
+    /// PipeWire's smallest quantum at its default rate (`clock.min-quantum`,
+    /// `clock.rate`, from the script; 32 at 48000 when absent). The
+    /// convolution engine keeps blocks of the smallest quantum at the graph's
+    /// rate ready at all times (`smallest_quantum`).
+    pub min_quantum: u32,
+    pub clock_rate: u32,
     /// Problems found while reading (unknown keys or values), for the status file.
     pub warnings: Vec<String>,
+}
+
+impl Config {
+    /// PipeWire's smallest quantum at `rate`: it scales its quantum limits
+    /// with the graph's rate (32 at 48 kHz is 128 at 192 kHz).
+    pub fn smallest_quantum(&self, rate: u32) -> usize {
+        (self.min_quantum as u64 * rate as u64).div_ceil(self.clock_rate.max(1) as u64) as usize
+    }
 }
 
 pub fn active_path() -> PathBuf {
@@ -147,6 +163,8 @@ impl Config {
             object_max_distance: 100.0,
             object_min_distance: 1.0,
             allowed_rates: Vec::new(),
+            min_quantum: 32,
+            clock_rate: 48000,
             warnings: Vec::new(),
         };
         let mut device_type = "speakers".to_string();
@@ -155,6 +173,8 @@ impl Config {
                 "serial" => c.serial = v.parse().unwrap_or(0),
                 "device" => c.device = v,
                 "type" => device_type = v,
+                "min_quantum" => c.min_quantum = v.trim().parse().ok().filter(|&q: &u32| q > 0).unwrap_or(32),
+                "clock_rate" => c.clock_rate = v.trim().parse().ok().filter(|&r: &u32| r > 0).unwrap_or(48000),
                 "allowed_rates" => {
                     c.allowed_rates = v.split(',').filter_map(|r| r.trim().parse().ok()).filter(|&r: &u32| r > 0).collect();
                     c.allowed_rates.sort_unstable();
@@ -246,6 +266,9 @@ mod tests {
         assert!(c.allowed_rates.is_empty());
         let c = Config::from_text(&format!("{ACTIVE}allowed_rates=96000, 44100,48000,x,0,48000\n"), "");
         assert_eq!(c.allowed_rates, [44100, 48000, 96000]);
+        assert_eq!((c.min_quantum, c.clock_rate, c.smallest_quantum(192000), c.smallest_quantum(44100)), (32, 48000, 128, 30));
+        let c = Config::from_text(&format!("{ACTIVE}min_quantum=64\nclock_rate=44100\n"), "");
+        assert_eq!(c.smallest_quantum(88200), 128);
     }
 
     #[test]
