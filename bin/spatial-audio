@@ -23,6 +23,7 @@ After a change that alters a plugin's latency, PipeWire only reads it when the
 plugin is activated again: the command then asks the WirePlumber script to
 re-activate the Master (a short gap in the sound).
 """
+import json
 import os
 import subprocess
 import sys
@@ -125,15 +126,37 @@ def poke_reactivate():
                    capture_output=True, text=True)
 
 
+PLUGIN_OF_SINK = {"master_position": "master", "master_ambisonics": "master_decoder"}
+
+
+def running_plugins():
+    """Plugins whose sink is running now (a suspended sink has no instance,
+    so its status file is old)."""
+    try:
+        dump = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, check=True).stdout)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return list(PLUGIN_OF_SINK.values())
+    out = []
+    for o in dump:
+        info = o.get("info") or {}
+        name = (info.get("props") or {}).get("node.name")
+        if name in PLUGIN_OF_SINK and info.get("state") == "running":
+            out.append(PLUGIN_OF_SINK[name])
+    return out
+
+
 def settle(serial_before, timeout=15.0):
-    """Wait until both plugins applied the poke (status serial = the new
-    active serial), then re-activate the Master if a plugin's latency now
+    """Wait until the running plugins applied the poke (status serial = the
+    new active serial), then re-activate the Master if a plugin's latency now
     differs from what PipeWire last read."""
     start = time.time()
+    labels = running_plugins()
+    if not labels:
+        return          # nothing plays: the next instances read everything afresh
     while time.time() - start < timeout:
         a = read_kv(ACTIVE)
         serial = int(a.get("serial", "0") or 0)
-        sts = [read_kv(os.path.join(STATUS_DIR, l + ".status")) for l in ("master", "master_decoder")]
+        sts = [read_kv(os.path.join(STATUS_DIR, l + ".status")) for l in labels]
         sts = [s for s in sts if s]
         if serial > serial_before and sts and all(s.get("serial") == str(serial) for s in sts):
             stale = [s for s in sts if "reported_latency" in s and s.get("latency_samples") != s["reported_latency"]]

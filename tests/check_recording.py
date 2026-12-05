@@ -13,9 +13,15 @@ records both for a few seconds, and prints:
   - the same with left and right swapped in the prediction, as a control that
     the test can see a swap.
 
+When the live plugin renders headphones (status file mode=headphones), there
+is no Python reference: the prediction is the recorded Master input run
+offline through the installed plugin with the live settings and device facts
+(its own status files go to a temporary folder).
+
 usage: python3 -I tests/check_recording.py [seconds]   (default 6)
 """
 import array
+import ctypes as C
 import importlib.machinery
 import types
 import json
@@ -159,6 +165,73 @@ def predict(swap=False):
     return out
 
 
+STATUS = read_status = None
+st_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "spatial-audio", "master.status")
+live_mode = cli.read_kv(st_path).get("mode", "")
+PLUGIN = os.path.expanduser("~/.local/lib/ladspa/master-ambisonics.so")
+
+
+def render_offline(swap=False):
+    """The recorded Master input through the installed plugin (live settings)."""
+    work = tempfile.mkdtemp(prefix="master-offline-")
+    os.environ["SPATIAL_AUDIO_CONFIG"] = cli.ACTIVE
+    os.environ["SPATIAL_AUDIO_SETTINGS"] = cli.SETTINGS
+    os.environ["XDG_RUNTIME_DIR"] = work          # keep the live status files untouched
+    lib = C.CDLL(PLUGIN)
+
+    class Desc(C.Structure):
+        pass
+
+    Desc._fields_ = [("UniqueID", C.c_ulong), ("Label", C.c_char_p), ("Properties", C.c_int),
+                     ("Name", C.c_char_p), ("Maker", C.c_char_p), ("Copyright", C.c_char_p),
+                     ("PortCount", C.c_ulong), ("PortDescriptors", C.c_void_p), ("PortNames", C.c_void_p),
+                     ("PortRangeHints", C.c_void_p), ("ImplementationData", C.c_void_p),
+                     ("instantiate", C.CFUNCTYPE(C.c_void_p, C.POINTER(Desc), C.c_ulong)),
+                     ("connect_port", C.CFUNCTYPE(None, C.c_void_p, C.c_ulong, C.POINTER(C.c_float))),
+                     ("activate", C.CFUNCTYPE(None, C.c_void_p)),
+                     ("run", C.CFUNCTYPE(None, C.c_void_p, C.c_ulong)),
+                     ("run_adding", C.c_void_p), ("set_run_adding_gain", C.c_void_p),
+                     ("deactivate", C.c_void_p),
+                     ("cleanup", C.CFUNCTYPE(None, C.c_void_p))]
+    lib.ladspa_descriptor.restype = C.POINTER(Desc)
+    d = next(lib.ladspa_descriptor(i) for i in range(8) if lib.ladspa_descriptor(i).contents.Label == b"master")
+    h = d.contents.instantiate(d, RATE)
+    blk = 1024
+    ins = [(C.c_float * blk)() for _ in NAMES]
+    outs = [(C.c_float * blk)() for _ in NAMES]
+    ctrl = [C.c_float(0.0) for _ in range(3)]
+    for k, b in enumerate(ins + outs):
+        d.contents.connect_port(h, k, b)
+    for k, c in enumerate(ctrl):
+        d.contents.connect_port(h, 2 * len(NAMES) + k, C.cast(C.pointer(c), C.POINTER(C.c_float)))
+    d.contents.activate(h)
+    status = os.path.join(work, "spatial-audio", "master.status")
+    start = time.time()
+    while "while the HRTF tables are built" in open(status).read():
+        assert time.time() - start < 60, "offline plugin never left its stand-in"
+        d.contents.run(h, blk)
+        time.sleep(0.01)
+    for _ in range(4):
+        d.contents.run(h, blk)
+    print("offline: %s" % next(l for l in open(status).read().splitlines() if l.startswith("rendering="))[10:])
+    out = [[] for _ in dev_pos]
+    for k0 in range(0, n_in - blk + 1, blk):
+        for i, b in enumerate(ins):
+            src = xin[MIRROR[i]] if swap else xin[i]
+            for k in range(blk):
+                b[k] = src[k0 + k]
+        d.contents.run(h, blk)
+        for s, spk in enumerate(dev_pos):
+            out[s].extend(outs[g.IDX[spk]][:blk])
+    d.contents.cleanup(h)
+    for s in out:
+        s.extend([0.0] * (n_in - len(s)))
+    return out
+
+
+if live_mode == "headphones":
+    print("\nlive mode: headphones -> prediction = Master input through the installed plugin, offline")
+    predict = render_offline
 pred = predict()
 
 # Align the recordings (they start up to ~0.5 s apart): coarse on 64-sample
@@ -190,5 +263,5 @@ def compare(pr, label):
         print("  %-7s %13.1f %15.1f %14.1f dB" % (spk, db(pm), db(pp), db(res) - db(pm)))
 
 
-compare(pred, "device output vs prediction (bed router x Master input):")
+compare(pred, "device output vs prediction (%s):" % ("offline plugin" if live_mode == "headphones" else "bed router x Master input"))
 compare(predict(swap=True), "control: prediction with left and right swapped:")
