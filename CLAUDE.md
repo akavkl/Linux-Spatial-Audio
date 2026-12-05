@@ -6,11 +6,12 @@ Keep this file current: update it in the same commit as any change it describes,
 
 ## v2 in progress: runtime HRTF for any layout
 
-`docs/plan-v2.md` is the approved plan and the source of truth for v2: DTS-style headphones / speakers with virtual speakers / pass-through per device, any layout, HRTF from SOFA at runtime, objects with distance and Doppler, psychoacoustics across rates and bit depths. Its milestones are M0–M8; commits, tags and live installs happen only after asking the user.
+`docs/plan-v2.md` is the approved plan and the source of truth for v2: DTS-style headphones / speakers with virtual speakers / pass-through per device, any layout, HRTF from SOFA at runtime, objects with distance and Doppler, psychoacoustics across rates and bit depths. Its milestones are M0–M8. From M4 on, each milestone is committed locally on `v2` as soon as all its tests pass, without asking (user, 2026-12-05); tags, live installs and restarts still happen only after asking the user.
 
 - Done: M0 (facts verified on 1.6.12, notes, crate testable from Rust, zero-allocation test harness); M1a (worker + lock-free swap + 20 ms crossfade, config files + `Serial`/`Applied`/`latency` ports, runtime AllRAD + VBAP for any layout, 35 outputs, 1:1 beds, LFE routing, linked soft limiter); M1b (WirePlumber script v2, `spatial-audio` command with `status` and `mode`, PipeWire config for the v2 ports). M1b was installed live on 2026-12-05 from branch `v2`.
 - Done: M2 (convolution engine `engine.rs`, input history, latency option; not installed: no mode uses filters before M4).
-- Next: M3 (SOFA via libmysofa, HRTF tables, MagLS, diffuse-field EQ, caches).
+- Done: M3 (libmysofa FFI `mysofa.rs`, rate-independent HRTF model and headphone SH filters `hrtf.rs`, data-oriented `Mesh` in `geometry.rs` used by the speaker hull too; not wired into any design yet).
+- Next: M4 (headphones mode for `master` and `master_decoder`).
 - Every mode still renders as panning (pass-through) until M4 (headphones) and M5 (virtual speakers). Rollback to v1: `git checkout v1.0.1 && python3 generate.py`, then restart the three services.
 
 Decisions made while building M1a (beyond the plan's wording):
@@ -30,6 +31,23 @@ Decisions and facts from M2:
 - Bug found by the tests: the accumulator started from a stale older-partitions sum after switching to a block size with a single partition (regression test `growing_block_size_after_a_multi_partition_one`).
 - Gain-path speed after M2 (P-core, 1024 samples): `master` on 7.1: stereo stream 3.3 µs, 7.1 stream 3.5 µs, all 35 positions 14.5 µs; `master_decoder` 7.1 with 64 channels 9.2 µs (v2.0.0 built and measured the same day: 3.3 / 3.4 / 12.9-14.2 / 8.3-8.9).
 - Engine speed (P-core, per 1024 samples, every input busy, 530-tap filters to FL and FR): `master` 35 x 2 filters 80 µs at blocks of 1024, 274 µs at 64; `master_decoder` 64 x 2 filters 143 µs at 1024, 481 µs at 64. With `latency_ms = 10` the cost is flat across block sizes (113-129 / 204-242 µs). Silent inputs skip their FFTs.
+
+Decisions and facts from M3:
+- No brute-force searches anywhere (user, 2026-12-05). `geometry::Mesh`: convex hull of directions by an incremental algorithm with conflict lists in a fixed xorshift-shuffled order (expected O(n log n)), face adjacency, unit edge-plane normals, faces per vertex (CSR); a direction's face is found by walking from a hint face. Used by the speaker hull (VBAP, imaginary-speaker neighbours) and the HRTF mesh. `generate.py` has the same algorithm step for step (`shuffle`, `sphere_hull`, `flip_degenerate`, `group_directions`, `Mesh`), so both pick the same triangles.
+- Four points on one circle (user, 2026-12-05): the quad's diagonal joining two real points wins over one touching an imaginary point; then the shorter; then the one whose midpoint is nearer the horizon; a full tie keeps the hull's choice. Two speakers at the same direction (user): one hull point, gain shared equal-power (g/sqrt k). Versus v2.0.0 this changes only unusual layouts (6 of 40 random ones; none of stereo, 5.1, 7.1, 7.1.4).
+- HRTF model (`hrtf.rs`), all in physical units:
+  - SOFA through libmysofa (`load` → `check` → `tocartesian` → copy → `free`), largest radius only, left ear first (receiver with larger y). KEMAR facts verified: 710 directions, 14 rings from -40 to 90 degrees, 1.4 m, 44.1 kHz, 512 taps, exactly mirror-symmetric.
+  - Magnitude: psychoacoustic smoothing as REW's (user, 2026-12-05, instead of ERB): 1/3 octave below 100 Hz, 1/6 above 1 kHz, linear in log frequency between, cubic mean of the magnitude; stored on a 1/48-octave axis from 20 Hz; prefix sums make each point O(1).
+  - Below 2 x fs/N (172 Hz for KEMAR) the magnitude is held flat (user): the IRs don't resolve lower; left in, the noise made filters ring 180 ms and rates differ by 1 dB.
+  - Onset: cross-correlation peak with the IR's minimum-phase version, 1/16 sample plus a parabola, full band (low-passed variants tested: no better). Relative to the set's earliest onset.
+  - Fill poles where no measurement is within 10 degrees (KEMAR: the bottom), each the mean of its hull neighbours. Solid angle per point from the mesh; diffuse-field EQ with those weights.
+  - Synthesis at any rate: minimum phase by folded cepstrum (FFT spanning at least 0.17 s and 32768 points), delay as a phase ramp. Magnitude fades to 0 dB from 0.9 x band top (19.85 kHz for KEMAR) and every rate rolls off to -60 dB over its top 10% below Nyquist (user: per rate's Nyquist; needed for compact filters). No resampling (user, 2026-12-05).
+  - Every filter carries a 5-sample margin before its earliest onset (user: as low as possible; 5 is the least that leaves no error: 1 sample 0.22 dB, 4 samples 0.056 dB, 5+ the 0.040 dB floor). M4 must delay the gain paths (LFE) by the same.
+  - Length: where the energy left falls below -40 dB, positive time only: 10.4 ms for KEMAR (461 taps at 44.1 kHz, 501 at 48, 2003 at 192). Chosen for the 192 kHz budget (user: HDMI and DACs reach 192 kHz): -50 dB would be 44 ms and -60 dB 73 ms, which overrun it. Cost: 0.26 dB worst deviation from the model (400 Hz, one direction), identical at every rate.
+  - Results: every rate within 0.024 dB of 48 kHz (25 Hz - 19.8 kHz), ITD within 1.34 us of the model; interpolation exact at measured points.
+- Headphone SH filters (64 x 2, ACN/SN3D): fit points = mesh points + a Fibonacci fill grid at the set's median spacing inside the unmeasured cap (292 for KEMAR; with one fill pole the fit blew up 8-20 dB there). Time alignment above an octave around 4 kHz by blending the group delay (not the phase, which overshot to negative group delay); least squares (lambda 1e-4 of the mean diagonal); MagLS from 4 kHz to the band top, alternated with cutting the filters to their length (60 passes; phase from the cut filters), least squares held below 4 kHz and the exact omni-only solution above the band top; diffuse-field correction of the cut filters, twice; mirror-symmetric sets made exactly symmetric. KEMAR at 48 kHz: below 1.5 kHz -16.4 dB error with full ITD, 4-16 kHz mean magnitude error 1.58 dB (least squares alone 5.12), diffuse response within 0.44 dB. Cold build: analysis 0.65 s, SH filters 1.6-1.8 s at any rate (P-core).
+- 192 kHz budget (engine, all inputs busy, per call): 10 ms filters cost 11.7% (scene, 64 x 2) + 6.0% (beds, 35 x 2) of a 128-sample quantum, PipeWire's smallest at 192 kHz (it scales min/max/default quanta with the rate: 32 at 48 kHz is 128 at 192 kHz).
+- DTS Sound Unbound was studied clean-room (`docs/clean-room-dts.md`: techniques only, no code or data). Its fixed-48-kHz resampling is excluded; its reverb room and headphone EQ are not adopted (user, 2026-12-05).
 
 ## How it runs (v2, installed)
 

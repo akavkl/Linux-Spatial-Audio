@@ -167,7 +167,7 @@ pub fn scene_matrix(cfg: &Config) -> (Vec<f64>, Vec<(f64, f64)>) {
 /// The block size with the least work per sample for these filters: FFT work
 /// (about 5 log2(2B) per input and output channel) against complex
 /// multiply-adds (8 per partition and pair).
-fn best_block(n_in: usize, n_out: usize, n_pairs: usize, taps: usize) -> usize {
+pub(crate) fn best_block(n_in: usize, n_out: usize, n_pairs: usize, taps: usize) -> usize {
     let (mut best, mut best_b) = (f64::INFINITY, engine::MIN_B);
     let mut b = engine::MIN_B;
     while b <= engine::MAX_B {

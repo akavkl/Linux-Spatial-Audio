@@ -728,6 +728,55 @@ mod tests {
         }
     }
 
+    /// Real-time cost at 192 kHz of HRTF-sized filter sets (run with
+    /// `cargo test --release bench_192k -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn bench_192k() {
+        let rate = 192_000.0;
+        for (label, n_in) in [("scene 64 ch x 2 ears", 64usize), ("beds 35 ch x 2 ears", 35)] {
+            for ms in [10.3, 44.2, 73.4] {
+                let taps = (ms * rate / 1000.0f64).ceil() as usize;
+                let mut r = Rng(7);
+                let mut pairs = Vec::new();
+                for i in 0..n_in {
+                    for o in 0..2 {
+                        pairs.push(Pair { input: i, output: o, taps: (0..taps).map(|_| r.next() * 0.01).collect() });
+                    }
+                }
+                let b_max = crate::design::best_block(n_in, 2, pairs.len(), taps);
+                let fir = Fir::new(pairs, Timing::ZeroLatency, b_max).unwrap();
+                let mut line = format!("{label}, {ms} ms = {taps} taps (blocks up to {b_max}):");
+                for n in [4096usize, 1024, 256, 64, 32] {
+                    let mut st = State::new(&fir);
+                    let mut hist = History::new(n_in);
+                    let x: Vec<Vec<f32>> = (0..n_in).map(|_| (0..n).map(|_| r.next() * 0.1).collect()).collect();
+                    let ins: Vec<*const f32> = x.iter().map(|v| v.as_ptr()).collect();
+                    let mut y = vec![vec![0f32; n]; 2];
+                    let calls = (2_000_000 / n).clamp(20, 4000);
+                    let mut t_total = 0.0;
+                    for k in 0..calls + 20 {
+                        for v in &mut y {
+                            v.iter_mut().for_each(|s| *s = 0.0);
+                        }
+                        let outs: Vec<*mut f32> = y.iter_mut().map(|v| v.as_mut_ptr()).collect();
+                        let t0 = std::time::Instant::now();
+                        unsafe {
+                            hist.push(&ins, u64::MAX, n);
+                            st.process(&fir, &ins, &outs, n, &hist, 0);
+                        }
+                        if k >= 20 {
+                            t_total += t0.elapsed().as_secs_f64();
+                        }
+                    }
+                    let per = t_total / calls as f64;
+                    line += &format!("  n={n}: {:.0} us = {:.1}% of {:.2} ms", per * 1e6, 100.0 * per / (n as f64 / rate), n as f64 / rate * 1e3);
+                }
+                println!("{line}");
+            }
+        }
+    }
+
     #[test]
     fn restart_hides_samples_from_before_the_pause() {
         let mut h = History::new(1);

@@ -20,8 +20,10 @@ mod engine;
 #[doc(hidden)]
 pub mod ffi; // public only so the Rust tests can call the plugin through its C ABI
 mod geometry;
+mod hrtf;
 mod kernel;
 mod limiter;
+mod mysofa;
 mod positions;
 mod sh;
 mod worker;

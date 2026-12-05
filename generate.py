@@ -203,39 +203,232 @@ def solve3(m, b):
     return x0, x1, x2
 
 
-def hull_triangles(vecs):
-    """Faces of the convex hull of points on the unit sphere (brute force)."""
-    n = len(vecs)
-    tris = []
-    for i in range(n):
-        for j in range(i + 1, n):
-            for k in range(j + 1, n):
-                nrm = cross(sub(vecs[j], vecs[i]), sub(vecs[k], vecs[i]))
-                if dot(nrm, nrm) < 1e-12:
+MASK64 = (1 << 64) - 1
+NONE = -1
+
+
+def shuffle(v):
+    """Deterministic xorshift64 shuffle, the same sequence as geometry.rs."""
+    x = 0x9E3779B97F4A7C15
+    for i in range(len(v) - 1, 0, -1):
+        x ^= (x << 13) & MASK64
+        x ^= x >> 7
+        x ^= (x << 17) & MASK64
+        j = x % (i + 1)
+        v[i], v[j] = v[j], v[i]
+
+
+def sphere_hull(v):
+    """Convex hull of distinct points on the unit sphere: faces wound
+    counter-clockwise seen from outside, and adj[f][k], the face across edge
+    (f[k], f[k+1]). Incremental with conflict lists in a fixed shuffled order
+    (expected O(n log n)); step for step the same as geometry.rs's
+    `sphere_hull`, so both pick the same triangles for cocircular points."""
+    EPS = 1e-10
+    n = len(v)
+    assert n >= 4, "a hull needs 4 points"
+
+    def first_max(f):
+        best, bv = 0, f(0)
+        for i in range(1, n):
+            x = f(i)
+            if x > bv:
+                best, bv = i, x
+        return best
+
+    i0 = 0
+    i1 = first_max(lambda i: dot(sub(v[i], v[i0]), sub(v[i], v[i0])))
+
+    def line(i):
+        c = cross(sub(v[i1], v[i0]), sub(v[i], v[i0]))
+        return dot(c, c)
+    i2 = first_max(line)
+    n0 = cross(sub(v[i1], v[i0]), sub(v[i2], v[i0]))
+    i3 = first_max(lambda i: abs(dot(n0, sub(v[i], v[i0]))))
+    assert abs(dot(n0, sub(v[i3], v[i0]))) > EPS, "points are coplanar"
+
+    def above(f, q):
+        a, b, c = v[f[0]], v[f[1]], v[f[2]]
+        return dot(cross(sub(b, a), sub(c, a)), sub(v[q], a)) > EPS
+
+    centre = [(v[i0][k] + v[i1][k] + v[i2][k] + v[i3][k]) / 4.0 for k in range(3)]
+    faces = []
+    for f in ([i0, i1, i2], [i0, i1, i3], [i0, i2, i3], [i1, i2, i3]):
+        a, b, c = v[f[0]], v[f[1]], v[f[2]]
+        out = dot(cross(sub(b, a), sub(c, a)), sub(a, centre)) > 0.0
+        faces.append(f if out else [f[0], f[2], f[1]])
+    adj = [[NONE] * 3 for _ in range(4)]
+    for f in range(4):
+        for k in range(3):
+            a, b = faces[f][k], faces[f][(k + 1) % 3]
+            adj[f][k] = next(g for g in range(4)
+                             if any(faces[g][j] == b and faces[g][(j + 1) % 3] == a for j in range(3)))
+    alive = [True] * 4
+    outside = [[] for _ in range(4)]
+    conflict = [NONE] * n
+    order = [i for i in range(n) if i not in (i0, i1, i2, i3)]
+    shuffle(order)
+    for q in order:
+        for f in range(4):
+            if above(faces[f], q):
+                conflict[q] = f
+                outside[f].append(q)
+                break
+
+    mark = [False] * 4
+    start_of, end_of = [NONE] * n, [NONE] * n
+    for q in order:
+        f0 = conflict[q]
+        if f0 == NONE:
+            continue
+        visible, stack = [], [f0]
+        mark[f0] = True
+        while stack:
+            f = stack.pop()
+            visible.append(f)
+            for k in range(3):
+                g = adj[f][k]
+                if not mark[g] and above(faces[g], q):
+                    mark[g] = True
+                    stack.append(g)
+        fresh = []
+        for f in visible:
+            for k in range(3):
+                g = adj[f][k]
+                if mark[g]:
                     continue
-                side = [dot(nrm, sub(vecs[m], vecs[i])) for m in range(n) if m not in (i, j, k)]
-                if all(s <= 1e-9 for s in side) or all(s >= -1e-9 for s in side):
-                    tris.append((i, j, k))
-    return tris
+                a, b = faces[f][k], faces[f][(k + 1) % 3]
+                nf = len(faces)
+                faces.append([a, b, q])
+                adj.append([g, NONE, NONE])
+                alive.append(True)
+                outside.append([])
+                mark.append(False)
+                j = next(j for j in range(3) if faces[g][j] == b and faces[g][(j + 1) % 3] == a)
+                adj[g][j] = nf
+                start_of[a] = nf
+                end_of[b] = nf
+                fresh.append(nf)
+        for nf in fresh:
+            a, b, _ = faces[nf]
+            adj[nf][1] = start_of[b]
+            adj[nf][2] = end_of[a]
+        for f in visible:
+            alive[f] = False
+            mark[f] = False
+            moved, outside[f] = outside[f], []
+            for p in moved:
+                if p == q:
+                    continue
+                conflict[p] = NONE
+                for nf in fresh:
+                    if above(faces[nf], p):
+                        conflict[p] = nf
+                        outside[nf].append(p)
+                        break
+    index = [NONE] * len(faces)
+    tris = []
+    for f, face in enumerate(faces):
+        if alive[f]:
+            index[f] = len(tris)
+            tris.append(tuple(face))
+    adj = [[index[g] for g in adj[f]] for f in range(len(faces)) if alive[f]]
+    return tris, adj
 
 
-def vbap(p, vecs, tris):
-    best = None
-    for t in tris:
-        g = solve3([vecs[t[0]], vecs[t[1]], vecs[t[2]]], p)
-        if min(g) >= -1e-7:
-            best = (t, g)
-            break
-    if best is None:
-        raise RuntimeError("VBAP: no triangle for %r" % (p,))
-    t, g = best
-    g = [max(0.0, x) for x in g]
-    nrm = math.sqrt(sum(x * x for x in g))
-    out = [0.0] * len(vecs)
-    for idx, x in zip(t, g):
-        out[idx] = x / nrm
-    return out
+def flip_degenerate(v, real, tris, adj):
+    """Where 4 points of two neighbouring faces lie on one circle, flip their
+    quad to the preferred diagonal: joining two real points beats touching an
+    imaginary one; then the shorter; then the one whose midpoint is nearer
+    the horizon. Same loop order as geometry.rs."""
+    EPS = 1e-9
 
+    def key(i, j):
+        m = (v[i][0] + v[j][0], v[i][1] + v[j][1], v[i][2] + v[j][2])
+        l = math.sqrt(dot(m, m))
+        return (1 if (real[i] and real[j]) else 0, dot(v[i], v[j]), -abs(m[2] / l))
+
+    def better(a, b, c, d):
+        ka, kc = key(a, b), key(c, d)
+        if ka[0] != kc[0]:
+            return kc[0] > ka[0]
+        if abs(ka[1] - kc[1]) > EPS:
+            return kc[1] > ka[1]
+        return kc[2] > ka[2] + EPS
+
+    changed, rounds = True, 0
+    while changed and rounds < 4 * len(tris):
+        changed = False
+        rounds += 1
+        for f in range(len(tris)):
+            for k in range(3):
+                a, b, c = tris[f][k], tris[f][(k + 1) % 3], tris[f][(k + 2) % 3]
+                g = adj[f][k]
+                j = next(j for j in range(3) if tris[g][j] == b and tris[g][(j + 1) % 3] == a)
+                d = tris[g][(j + 2) % 3]
+                nrm = cross(sub(v[b], v[a]), sub(v[c], v[a]))
+                if abs(dot(nrm, sub(v[d], v[a]))) > EPS * math.sqrt(dot(nrm, nrm)) or not better(a, b, c, d):
+                    continue
+                fb, fc = adj[f][(k + 1) % 3], adj[f][(k + 2) % 3]
+                ga, gd = adj[g][(j + 1) % 3], adj[g][(j + 2) % 3]
+                tris[f] = (a, d, c)
+                adj[f] = [ga, g, fc]
+                tris[g] = (d, b, c)
+                adj[g] = [gd, fb, f]
+                for h, frm, to in ((ga, g, f), (fb, f, g)):
+                    adj[h] = [to if x == frm else x for x in adj[h]]
+                changed = True
+                break
+
+
+def group_directions(vecs):
+    """Indices sharing each direction (unit vectors equal to 1e-9), in order
+    of first appearance (as geometry.rs's group_directions)."""
+    q = lambda x: math.floor(x * 1e9 + 0.5)
+    idx = sorted(range(len(vecs)), key=lambda i: (q(vecs[i][0]), q(vecs[i][1]), q(vecs[i][2]), i))
+    groups = []
+    for n, i in enumerate(idx):
+        if n > 0 and [q(x) for x in vecs[idx[n - 1]]] == [q(x) for x in vecs[i]]:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    groups.sort(key=lambda g: g[0])
+    return groups
+
+
+class Mesh:
+    """A hull of directions with adjacency, unit inward edge-plane normals
+    and the faces around each vertex (as geometry.rs's Mesh)."""
+
+    def __init__(self, vecs, real):
+        self.vecs = vecs
+        self.tris, self.adj = sphere_hull(vecs)
+        flip_degenerate(vecs, real, self.tris, self.adj)
+        self.edge_n = []
+        for t in self.tris:
+            ns = []
+            for k in range(3):
+                c = cross(vecs[t[k]], vecs[t[(k + 1) % 3]])
+                l = math.sqrt(dot(c, c))
+                ns.append((c[0] / l, c[1] / l, c[2] / l))
+            self.edge_n.append(ns)
+        self.around = [[] for _ in vecs]
+        for f, t in enumerate(self.tris):
+            for i in t:
+                self.around[i].append(f)
+
+    def locate(self, u, hint=0):
+        """Walk from face `hint` to the face whose cone holds u; returns it
+        and u's barycentric coordinates."""
+        f = min(hint, len(self.tris) - 1)
+        for _ in range(len(self.tris)):
+            s = [dot(e, u) for e in self.edge_n[f]]
+            k = 0 if (s[0] <= s[1] and s[0] <= s[2]) else (1 if s[1] <= s[2] else 2)
+            if s[k] >= -1e-12:
+                break
+            f = self.adj[f][k]
+        t = self.tris[f]
+        return f, solve3([self.vecs[t[0]], self.vecs[t[1]], self.vecs[t[2]]], u)
 
 
 def wrap180(a):
@@ -293,13 +486,16 @@ class Hull:
     def __init__(self, real_dirs):
         self.n_real = len(real_dirs)
         self.imag = imaginary_speakers(real_dirs)
-        dirs = list(real_dirs) + self.imag
-        self.vecs = [unit(*d) for d in dirs]
-        self.tris = hull_triangles(self.vecs)
+        self.members = group_directions([unit(*d) for d in real_dirs])
+        nu = len(self.members)
+        vecs = [unit(*real_dirs[m[0]]) for m in self.members] + [unit(*d) for d in self.imag]
+        self.mesh = Mesh(vecs, [i < nu for i in range(len(vecs))])
         self.redist = {}
-        for ii in range(self.n_real, len(dirs)):
-            nb = sorted({v for t in self.tris if ii in t for v in t if v < self.n_real})
-            if abs(dirs[ii][1]) < RING_EL:
+        for k, im in enumerate(self.imag):
+            ii = nu + k
+            nb = sorted({r for f in self.mesh.around[ii] for v in self.mesh.tris[f] if v < nu
+                         for r in self.members[v]})
+            if abs(im[1]) < RING_EL:
                 flat = [r for r in nb if abs(real_dirs[r][1]) <= FLAT_EL]
                 if flat:
                     nb = flat
@@ -307,13 +503,19 @@ class Hull:
 
     def pan(self, az, el):
         """VBAP gains for the real speakers, unit power."""
-        g = vbap(unit(az, el), self.vecs, self.tris)
+        f, g = self.mesh.locate(unit(az, el), 0)
+        g = [max(0.0, x) for x in g]
+        nrm = math.sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2])
         out = [0.0] * self.n_real
-        for si, gs in enumerate(g):
+        for si, gs in zip(self.mesh.tris[f], g):
+            gs = gs / nrm
             if gs == 0.0:
                 continue
-            if si < self.n_real:
-                out[si] += gs
+            if si < len(self.members):
+                m = self.members[si]
+                share = gs / math.sqrt(len(m))
+                for r in m:
+                    out[r] += share
             else:
                 for r, tg in self.redist[si]:
                     out[r] += gs * tg
