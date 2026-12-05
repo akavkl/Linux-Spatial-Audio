@@ -250,7 +250,10 @@ seg = range(RATE, RATE + 16384)
 lag = max(range(best * B - 2 * B, best * B + 2 * B + 1),
           key=lambda L: sum(pred[0][k] * yout[0][k + L] for k in seg))
 print("\ndevice recording offset vs Master recording: %d samples" % lag)
-a, b = max(12000, 12000 - lag), min(n_in, n_out - lag) - 12000
+# The offline plugin starts from silence: its beds headroom (2 s hold, 0.5 s
+# glide) only matches the live one after 2.5 s.
+start = int(2.6 * RATE) if predict is render_offline else 12000
+a, b = max(start, start - lag), min(n_in, n_out - lag) - 12000
 
 
 def compare(pr, label):
