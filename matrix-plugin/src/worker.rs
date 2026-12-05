@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crate::config::{self, Config};
 use crate::design::{self, Design, Kind};
+use crate::engine;
 use crate::kernel::Plan;
 use crate::positions::{NAMES, N_POS};
 
@@ -29,11 +30,15 @@ pub struct RenderSet {
     pub plan: Plan,
     /// The active-input mask `plan` was built for.
     pub plan_key: Option<u64>,
+    /// The convolution engine's state for the design's filters (primed from
+    /// the instance's input history when the set starts rendering).
+    pub fir: Option<engine::State>,
 }
 
 impl RenderSet {
     pub fn boxed(design: Arc<Design>, serial: u32, n_in: usize) -> *mut RenderSet {
-        Box::into_raw(Box::new(RenderSet { design, serial, plan: Plan::with_capacity(n_in, N_POS), plan_key: None }))
+        let fir = design.fir.as_ref().map(engine::State::new);
+        Box::into_raw(Box::new(RenderSet { design, serial, plan: Plan::with_capacity(n_in, N_POS), plan_key: None, fir }))
     }
 }
 
@@ -50,6 +55,7 @@ pub unsafe fn free(p: *mut RenderSet) {
 pub struct Shared {
     pub kind: Kind,
     pub label: &'static str,
+    pub rate: u32,
     pub pending: AtomicPtr<RenderSet>,
     pub retired: AtomicPtr<RenderSet>,
     /// Latest `Serial` control value seen by `run()`.
@@ -58,10 +64,11 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(kind: Kind, label: &'static str, serial: u32) -> Shared {
+    pub fn new(kind: Kind, label: &'static str, rate: u32, serial: u32) -> Shared {
         Shared {
             kind,
             label,
+            rate,
             pending: AtomicPtr::new(ptr::null_mut()),
             retired: AtomicPtr::new(ptr::null_mut()),
             requested: AtomicU32::new(serial),
@@ -71,11 +78,13 @@ impl Shared {
 }
 
 /// The design for a configuration; a panic while computing it becomes an error.
-pub fn build(kind: Kind, cfg: &Config) -> Result<Arc<Design>, String> {
-    catch_unwind(AssertUnwindSafe(|| design::get(kind, cfg))).map_err(|e| {
-        e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_else(|| "panic while building the design".to_string())
-    })
+pub fn build(kind: Kind, cfg: &Config, rate: u32) -> Result<Arc<Design>, String> {
+    catch_unwind(AssertUnwindSafe(|| design::get(kind, cfg, rate)))
+        .map_err(|e| {
+            e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "panic while building the design".to_string())
+        })
+        .and_then(|r| r)
 }
 
 pub fn spawn(shared: Arc<Shared>, built_serial: u32) -> std::io::Result<JoinHandle<()>> {
@@ -96,7 +105,7 @@ pub fn spawn(shared: Arc<Shared>, built_serial: u32) -> std::io::Result<JoinHand
             last_serial = serial;
             last_stamps = stamps;
             let cfg = Config::load();
-            match build(shared.kind, &cfg) {
+            match build(shared.kind, &cfg, shared.rate) {
                 Ok(d) => {
                     write_status(shared.label, &cfg, Some(&d), None);
                     let set = RenderSet::boxed(d, cfg.serial, shared.kind.n_in());

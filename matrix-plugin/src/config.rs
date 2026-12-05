@@ -50,6 +50,9 @@ pub struct Config {
     pub hrtf: String,
     pub virtual_: String,
     pub target: String,
+    /// Hidden, for tests: a file of filters (`input output tap0 tap1 ...` per
+    /// line, channel indices) run through the convolution engine.
+    pub test_fir: String,
     /// Problems found while reading (unknown keys or values), for the status file.
     pub warnings: Vec<String>,
 }
@@ -123,6 +126,7 @@ impl Config {
             hrtf: "/usr/share/libmysofa/default.sofa".to_string(),
             virtual_: "auto".to_string(),
             target: "7.1.4".to_string(),
+            test_fir: String::new(),
             warnings: Vec::new(),
         };
         let mut device_type = "speakers".to_string();
@@ -172,6 +176,7 @@ impl Config {
                     "hrtf" => c.hrtf = v.clone(),
                     "virtual" => c.virtual_ = v.clone(),
                     "target" => c.target = v.clone(),
+                    "test_fir" => c.test_fir = v.clone(),
                     _ => c.warnings.push(format!("unknown setting {k:?}")),
                 }
             }

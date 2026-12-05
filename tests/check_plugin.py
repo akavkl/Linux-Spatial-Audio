@@ -94,7 +94,7 @@ def f32(x):
 SERIAL = [0]
 
 
-def configure(positions, angles=None, lfe_gain_db=0.0, mode="auto"):
+def configure(positions, angles=None, lfe_gain_db=0.0, mode="auto", extra=()):
     """Write both config files with a fresh serial; returns the serial."""
     SERIAL[0] += 1
     with open(ACTIVE + ".tmp", "w") as f:
@@ -104,6 +104,7 @@ def configure(positions, angles=None, lfe_gain_db=0.0, mode="auto"):
     lines = ["[global]", "mode = %s" % mode, "lfe_gain_db = %r" % lfe_gain_db]
     if angles:
         lines.append("angles = " + ", ".join("%s:%r:%r" % (n, a, e) for n, (a, e) in angles.items()))
+    lines += list(extra)
     with open(SETTINGS + ".tmp", "w") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(SETTINGS + ".tmp", SETTINGS)
@@ -213,6 +214,115 @@ for label in ("master", "master_decoder"):
         compare(label, inst, lay, ang, lfe, what)
     inst.free()
 
+# Convolution engine (via the hidden test_fir setting): gains + filters must
+# equal gains + direct convolution, for irregular call lengths (block-size
+# switches, partial blocks), at zero latency and with latency_ms set (then the
+# whole output is D samples late and the latency port says D).
+def engine_check(label, latency_ms):
+    rr = random.Random(5)
+    n_in = g.NPOS if label == "master" else g.NCH
+    pairs = [(0, 0), (2, 1), (4, 0), (12 if label == "master" else 9, 1)]
+    taps = {pq: [f32(rr.uniform(-0.05, 0.05)) for _ in range(rr.randint(150, 260))] for pq in pairs}
+    fir_path = os.path.join(TMP, "fir.txt")
+    with open(fir_path, "w") as f:
+        for (i, o), h in taps.items():
+            f.write("%d %d %s\n" % (i, o, " ".join(repr(v) for v in h)))
+    extra = ["test_fir = %s" % fir_path] + (["latency_ms = %r" % latency_ms] if latency_ms else [])
+    stereo = g.STANDARD_LAYOUTS["stereo"]
+    serial = configure(stereo, extra=extra)
+    inst = Inst(label)
+    inst.apply(serial)
+    D = int(round(latency_ms * RATE / 1000.0))
+    assert int(inst.ctrl[2].value) == D, "latency port %r, expected %d" % (inst.ctrl[2].value, D)
+    calls = [1024, 1024, 512, 512, 512, 1000, 37, 1, 256, 2048, 64, 64, 64, 1024, 777, 1024]
+    total = sum(calls)
+    used = sorted({i for i, _ in pairs})
+    x = {i: [f32(rr.uniform(-0.1, 0.1)) for _ in range(total)] for i in used}
+    y = {o: [] for o in (0, 1)}
+    pos = 0
+    for n in calls:
+        inst.silence(n)
+        for i in used:
+            for k in range(n):
+                inst.ins[i][k] = x[i][pos + k]
+        inst.run(n)
+        for o in (0, 1):
+            y[o].extend(inst.outs[o][k] for k in range(n))
+        pos += n
+    G = g.bed_matrix(set(stereo), {}) if label == "master" else g.scene_matrix(set(stereo), {})
+    worst = 0.0
+    for o in (0, 1):
+        for t_ in range(total):
+            tt = t_ - D
+            want = 0.0
+            if tt >= 0:
+                want = sum(G[o][i] * x[i][tt] for i in used)
+                for (i, oo), h in taps.items():
+                    if oo == o:
+                        want += sum(h[k] * x[i][tt - k] for k in range(min(len(h), tt + 1)))
+            worst = max(worst, abs(y[o][t_] - want))
+    assert worst < 2e-5, "%s engine (latency %r ms): max error %g" % (label, latency_ms, worst)
+    print("%-15s engine, latency %-5r ms: gains + filters vs direct convolution, max error %.1e, latency port %d"
+          % (label, latency_ms, worst, D))
+    inst.free()
+
+
+for label in ("master", "master_decoder"):
+    for lat in (0.0, 10.0, 0.3):
+        engine_check(label, lat)
+
+
+# The input history is kept only while a design has filters. Filters, then
+# pass-through (history paused, signal still playing), then filters again: the
+# new filters start from silence at the swapping call (no stale samples), and
+# the switch is the usual 20 ms crossfade.
+def history_restart_check():
+    rr = random.Random(8)
+    h = [f32(rr.uniform(-0.05, 0.05)) for _ in range(300)]
+    fir_path = os.path.join(TMP, "fir-restart.txt")
+    with open(fir_path, "w") as f:
+        f.write("0 0 %s\n" % " ".join(repr(v) for v in h))
+    stereo = g.STANDARD_LAYOUTS["stereo"]
+    inst = Inst("master")
+    blk = 64
+
+    def play():
+        inst.silence(blk)
+        for k in range(blk):
+            inst.ins[0][k] = f32(rr.uniform(-0.1, 0.1))
+        inst.run(blk)
+
+    inst.apply(configure(stereo, extra=["test_fir = %s" % fir_path]))
+    for _ in range(200):
+        play()
+    inst.apply(configure(stereo))
+    for _ in range(200):
+        play()
+    serial = configure(stereo, extra=["test_fir = %s" % fir_path])
+    inst.ctrl[0].value = float(serial)
+    x, y, swapped_at = [], [], None
+    start = time.time()
+    while swapped_at is None or len(y) - swapped_at < len(h) + 2048:
+        assert time.time() - start < 10, "configuration never applied"
+        play()
+        if swapped_at is None and int(inst.ctrl[1].value) == serial:
+            swapped_at = len(y)
+        x.extend(inst.ins[0][k] for k in range(blk))
+        y.extend(inst.outs[0][k] for k in range(blk))
+        time.sleep(0.0005)
+    fade = int(0.020 * RATE)
+    worst = 0.0
+    for t_ in range(swapped_at, len(y)):
+        w = min((t_ - swapped_at) / fade, 1.0)
+        conv = sum(h[k] * x[t_ - k] for k in range(min(len(h), t_ - swapped_at + 1)))
+        worst = max(worst, abs(y[t_] - (x[t_] + w * conv)))
+    assert worst < 2e-6, "filters after pass-through off by %g" % worst
+    print("history: filters after pass-through start from silence at the swap, max error %.1e" % worst)
+    inst.free()
+
+
+history_restart_check()
+
 # Limiter: everything at full scale on a 7.1 device.
 inst = Inst("master")
 inst.apply(configure(g.STANDARD_LAYOUTS["7.1"]))
@@ -304,5 +414,32 @@ if BENCH:
     feed(inst, range(g.NCH))
     print("  decoder 7.1     64 channels       %7.2f" % bench(inst))
     inst.free()
+
+    # Convolution engine, headphone-sized: every input to both ears, 530 taps
+    # (MIT KEMAR's length at 48 kHz after onset trim), per call of n samples.
+    def bench_n(inst, n, reps):
+        for _ in range(200):
+            inst.run(n)
+        t0 = time.perf_counter()
+        for _ in range(reps):
+            inst.run(n)
+        return (time.perf_counter() - t0) / reps * 1e6 * 1024 / n
+
+    print("\nconvolution engine, us per 1024 samples (every input -> FL and FR, 530 taps):")
+    fir_path = os.path.join(TMP, "fir-bench.txt")
+    for label, n_in in (("master", g.NPOS), ("master_decoder", g.NCH)):
+        with open(fir_path, "w") as f:
+            for i in range(n_in):
+                for o in (0, 1):
+                    f.write("%d %d %s\n" % (i, o, " ".join("%.6f" % rng.uniform(-0.05, 0.05) for _ in range(530))))
+        for lat in (0.0, 10.0):
+            inst = Inst(label)
+            extra = ["test_fir = %s" % fir_path] + (["latency_ms = %r" % lat] if lat else [])
+            inst.apply(configure(g.STANDARD_LAYOUTS["stereo"], extra=extra))
+            feed(inst, range(n_in))
+            for n in (1024, 256, 64):
+                print("  %-15s %2d x 2 filters, latency %4.1f ms, n=%-5d %8.1f" % (
+                    label, n_in, lat, n, bench_n(inst, n, max(200, 200000 // n))))
+            inst.free()
 
 print("\nall checks passed")

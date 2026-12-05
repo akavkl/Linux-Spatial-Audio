@@ -16,6 +16,7 @@
 
 mod config;
 mod design;
+mod engine;
 #[doc(hidden)]
 pub mod ffi; // public only so the Rust tests can call the plugin through its C ABI
 mod geometry;
@@ -33,6 +34,7 @@ use std::thread::{JoinHandle, Thread};
 
 use config::Config;
 use design::Kind;
+use engine::History;
 use kernel::{Plan, TILE};
 use limiter::Limiter;
 use positions::{NAMES, N_POS};
@@ -42,7 +44,8 @@ const _: () = assert!(N_POS <= 64 && sh::NCH <= 64, "channels must fit the u64 m
 
 /// Crossfade between designs.
 const FADE_S: f32 = 0.020;
-/// The old design is rendered in chunks of this many samples during a fade.
+/// Blocks are rendered in chunks of at most this many samples (crossfades,
+/// delayed gain-path inputs).
 const CHUNK: usize = 1024;
 
 impl Kind {
@@ -179,6 +182,14 @@ struct Instance {
     fade_len: usize,
     /// The old set's outputs during a fade: N_POS x CHUNK.
     scratch: Vec<f32>,
+    /// Gain-path inputs read `gain_delay` samples late: n_in x CHUNK.
+    delayed: Vec<f32>,
+    /// The last RING samples of every input: primes filter engines and feeds
+    /// delayed gain paths. Kept only while the current or fading design has
+    /// filters (`hist_on`); a filter design swapped in after a gain-only one
+    /// starts from silence.
+    hist: History,
+    hist_on: bool,
     last_serial: f32,
     limiter: Limiter,
 }
@@ -193,22 +204,23 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
     let kind = Kind::from_data(unsafe { (*desc).implementation_data });
     let n_in = kind.n_in();
     let cfg = Config::load();
-    let design = match worker::build(kind, &cfg) {
+    let rate_hz = rate.clamp(1, u32::MAX as c_ulong) as u32;
+    let design = match worker::build(kind, &cfg, rate_hz) {
         Ok(d) => d,
         Err(e) => {
             worker::write_status(kind.label(), &cfg, None, Some(&e));
             // Fall back to plain stereo so the Master still plays.
-            match worker::build(kind, &Config::from_text("", "")) {
+            match worker::build(kind, &Config::from_text("", ""), rate_hz) {
                 Ok(d) => d,
                 Err(_) => return ptr::null_mut(),
             }
         }
     };
     worker::write_status(kind.label(), &cfg, Some(&design), None);
-    let shared = Arc::new(Shared::new(kind, kind.label(), cfg.serial));
+    let shared = Arc::new(Shared::new(kind, kind.label(), rate_hz, cfg.serial));
     let worker = worker::spawn(shared.clone(), cfg.serial).ok();
     let worker_thread = worker.as_ref().map(|h| h.thread().clone());
-    let rate = rate.max(1) as f32;
+    let rate = rate_hz as f32;
     let inst = Instance {
         n_in,
         ports: vec![ptr::null_mut(); n_in + N_POS + 3],
@@ -223,6 +235,9 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         fade_pos: 0,
         fade_len: ((FADE_S * rate) as usize).max(1),
         scratch: vec![0.0; N_POS * CHUNK],
+        delayed: vec![0.0; n_in * CHUNK],
+        hist: History::new(n_in),
+        hist_on: false,
         last_serial: cfg.serial as f32,
         limiter: Limiter::new(rate),
     };
@@ -297,6 +312,50 @@ fn rebuild_plan(set: &mut RenderSet, n_in: usize, active: u64) {
     }
 }
 
+/// One set's contribution for `len` samples: gains (from inputs read
+/// `gain_delay` samples late when the design has one) into `outs`, then the
+/// filters added on top. `after`: samples in the history after this chunk.
+/// `active`: inputs with signal in the enclosing sub-block (a superset of this
+/// chunk's, which is still exact: a silent input in the plan adds zeros).
+///
+/// # Safety
+/// `ins` / `outs` valid for `len` samples; `delayed` holds n_in x CHUNK.
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_one(
+    tile: kernel::TileFn,
+    n_in: usize,
+    set: &mut RenderSet,
+    ins: &[*const f32],
+    outs: &[*mut f32],
+    len: usize,
+    after: usize,
+    active: u64,
+    hist: &History,
+    delayed: &mut [f32],
+) {
+    let d = set.design.gain_delay;
+    let mut gin = [ptr::null::<f32>(); 64];
+    let active = if d == 0 {
+        gin[..n_in].copy_from_slice(ins);
+        active
+    } else {
+        for (i, g) in gin.iter_mut().enumerate().take(n_in) {
+            let dst = &mut delayed[i * CHUNK..i * CHUNK + len];
+            hist.copy_window(i, after + d, dst);
+            *g = dst.as_ptr();
+        }
+        unsafe { kernel::active_mask(&gin[..n_in], len) }
+    };
+    rebuild_plan(set, n_in, active);
+    unsafe {
+        kernel::clear_dead(outs, &set.plan, len);
+        render(tile, &set.plan, &gin[..n_in], outs, len);
+    }
+    if let (Some(fir), Some(st)) = (set.design.fir.as_ref(), set.fir.as_mut()) {
+        unsafe { st.process(fir, ins, outs, len, hist, after) };
+    }
+}
+
 /// Real-time safe: no allocation, no frees, no locks, no I/O.
 unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
     let s = unsafe { &mut *(h as *mut Instance) };
@@ -330,58 +389,70 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         }
     }
 
-    let active = unsafe { kernel::active_mask(&s.ins, n) };
     let cur = unsafe { &mut *s.current };
-    rebuild_plan(cur, n_in, active);
     let mut live_mask = cur.design.live;
-
-    if s.fading.is_null() {
-        // Outputs without signal are cleared every block: PipeWire's output
-        // buffers rotate and nothing guarantees they keep earlier zeros.
-        unsafe {
-            kernel::clear_dead(&s.outs, &cur.plan, n);
-            render(s.tile, &cur.plan, &s.ins, &s.outs, n);
-        }
-    } else {
-        let old = unsafe { &mut *s.fading };
-        rebuild_plan(old, n_in, active);
+    let mut need_hist = cur.design.fir.is_some();
+    if !s.fading.is_null() {
+        let old = unsafe { &*s.fading };
         live_mask |= old.design.live;
+        need_hist |= old.design.fir.is_some();
+    }
+    if need_hist && !s.hist_on {
+        s.hist.restart();
+    }
+    s.hist_on = need_hist;
+    let step = 1.0 / s.fade_len as f32;
+    let mut done = 0;
+    while done < n {
+        // At most MAX_N samples per history push (the engine's window limits).
+        let sub = (n - done).min(engine::MAX_N);
+        let mut ins_sub = [ptr::null::<f32>(); 64];
+        for i in 0..n_in {
+            ins_sub[i] = unsafe { s.ins[i].add(done) };
+        }
+        let active = unsafe { kernel::active_mask(&ins_sub[..n_in], sub) };
+        if s.hist_on {
+            unsafe { s.hist.push(&ins_sub[..n_in], active, sub) };
+        }
         let mut t = 0;
-        while t < n {
-            let len = (n - t).min(CHUNK);
-            let mut ins_off = [ptr::null::<f32>(); 64];
-            let mut outs_off = [ptr::null_mut::<f32>(); N_POS];
-            let mut old_off = [ptr::null_mut::<f32>(); N_POS];
+        while t < sub {
+            let len = (sub - t).min(CHUNK);
+            let after = sub - t - len;
+            let at = done + t;
+            let mut ins_at = [ptr::null::<f32>(); 64];
+            let mut outs_at = [ptr::null_mut::<f32>(); N_POS];
             for i in 0..n_in {
-                ins_off[i] = unsafe { s.ins[i].add(t) };
+                ins_at[i] = unsafe { s.ins[i].add(at) };
             }
             for o in 0..N_POS {
-                outs_off[o] = unsafe { s.outs[o].add(t) };
-                old_off[o] = unsafe { s.scratch.as_mut_ptr().add(o * CHUNK) };
+                outs_at[o] = unsafe { s.outs[o].add(at) };
             }
-            unsafe {
-                kernel::clear_dead(&outs_off, &cur.plan, len);
-                render(s.tile, &cur.plan, &ins_off[..n_in], &outs_off, len);
-                kernel::clear_dead(&old_off, &old.plan, len);
-                render(s.tile, &old.plan, &ins_off[..n_in], &old_off, len);
-            }
-            let step = 1.0 / s.fade_len as f32;
-            for o in (0..N_POS).filter(|o| live_mask >> o & 1 != 0) {
-                let new = unsafe { std::slice::from_raw_parts_mut(outs_off[o], len) };
-                let prev = unsafe { std::slice::from_raw_parts(old_off[o], len) };
-                for (k, (y, &x)) in new.iter_mut().zip(prev).enumerate() {
-                    let w = ((s.fade_pos + k) as f32 * step).min(1.0);
-                    *y = *y * w + x * (1.0 - w);
+            unsafe { render_one(s.tile, n_in, cur, &ins_at[..n_in], &outs_at, len, after, active, &s.hist, &mut s.delayed) };
+            if !s.fading.is_null() {
+                let old = unsafe { &mut *s.fading };
+                let mut old_at = [ptr::null_mut::<f32>(); N_POS];
+                for (o, p) in old_at.iter_mut().enumerate() {
+                    *p = unsafe { s.scratch.as_mut_ptr().add(o * CHUNK) };
                 }
+                unsafe { render_one(s.tile, n_in, old, &ins_at[..n_in], &old_at, len, after, active, &s.hist, &mut s.delayed) };
+                for o in (0..N_POS).filter(|o| live_mask >> o & 1 != 0) {
+                    let new = unsafe { std::slice::from_raw_parts_mut(outs_at[o], len) };
+                    let prev = unsafe { std::slice::from_raw_parts(old_at[o], len) };
+                    for (k, (y, &x)) in new.iter_mut().zip(prev).enumerate() {
+                        let w = ((s.fade_pos + k) as f32 * step).min(1.0);
+                        *y = *y * w + x * (1.0 - w);
+                    }
+                }
+                s.fade_pos += len;
             }
-            s.fade_pos += len;
             t += len;
         }
-        if s.fade_pos >= s.fade_len {
-            // Only the worker frees memory.
-            s.shared.retired.store(s.fading, Ordering::Release);
-            s.fading = ptr::null_mut();
-        }
+        done += sub;
+    }
+    if !s.fading.is_null() && s.fade_pos >= s.fade_len {
+        // Only the worker frees memory.
+        s.shared.retired.store(s.fading, Ordering::Release);
+        s.fading = ptr::null_mut();
     }
 
     let mut live = [0u8; N_POS];

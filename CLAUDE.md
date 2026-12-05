@@ -9,7 +9,8 @@ Keep this file current: update it in the same commit as any change it describes,
 `docs/plan-v2.md` is the approved plan and the source of truth for v2: DTS-style headphones / speakers with virtual speakers / pass-through per device, any layout, HRTF from SOFA at runtime, objects with distance and Doppler, psychoacoustics across rates and bit depths. Its milestones are M0–M8; commits, tags and live installs happen only after asking the user.
 
 - Done: M0 (facts verified on 1.6.12, notes, crate testable from Rust, zero-allocation test harness); M1a (worker + lock-free swap + 20 ms crossfade, config files + `Serial`/`Applied`/`latency` ports, runtime AllRAD + VBAP for any layout, 35 outputs, 1:1 beds, LFE routing, linked soft limiter); M1b (WirePlumber script v2, `spatial-audio` command with `status` and `mode`, PipeWire config for the v2 ports). M1b was installed live on 2026-12-05 from branch `v2`.
-- Next: M2 (convolution engine and latency option).
+- Done: M2 (convolution engine `engine.rs`, input history, latency option; not installed: no mode uses filters before M4).
+- Next: M3 (SOFA via libmysofa, HRTF tables, MagLS, diffuse-field EQ, caches).
 - Every mode still renders as panning (pass-through) until M4 (headphones) and M5 (virtual speakers). Rollback to v1: `git checkout v1.0.1 && python3 generate.py`, then restart the three services.
 
 Decisions made while building M1a (beyond the plan's wording):
@@ -18,6 +19,17 @@ Decisions made while building M1a (beyond the plan's wording):
 - The limiter tracks attenuation (1 - gain) and decays it multiplicatively; adding small release steps to a gain near 1.0 stalls in f32 just below unity, so audio after limiting would never be bit-exact again.
 - Known limit: each plugin limits its own outputs; if Master, Master Ambisonics (and later Master Objects) all play loud into one device, their sum can still exceed full scale in PipeWire's mix.
 - Speed (P-core, 1024 samples, 48 kHz): `master` on 7.1: stereo stream 3.2 µs, 7.1 stream 3.4 µs, all 35 positions 13.7 µs; `master_decoder` 7.1 with 64 channels 8.5 µs.
+
+Decisions and facts from M2:
+- Engine: uniformly partitioned overlap-save, many inputs to many outputs. Its state is only spectra of past input, so it is re-primed from the instance's input history (`History`, 32768 samples per input) at design swaps and block-size changes. Zero latency: the current window is transformed every call; B = largest power of two <= the call length (32..`b_max` from a cost model), switched after two calls of the new size at a block boundary.
+- The history is kept only while the current or fading design has filters (user's decision, 2026-12-05): always keeping it cost up to 7 µs per 1024 samples with 64 busy channels (8 MB per decoder instance, larger than a P-core's L2), even in pass-through. A filter design swapped in after a gain-only one therefore starts from silence: its first filter-length of output (about 11 ms for HRIRs) lacks the tails of earlier input, inside the 20 ms crossfade. `History::restart` makes samples from before the pause read as silence. Filter-to-filter swaps and block-size changes stay exact.
+- `latency_ms` only applies to designs with filters (user's decision, 2026-12-05): pass-through stays at zero latency whatever the setting. D >= 32 samples: fixed blocks of the largest power of two <= D (output one block late) plus D - B leading zeros in the taps; D < 32: zero-latency blocks plus D zeros. The gain path then reads its inputs D samples late from the history, and the `latency` port reports D.
+- `run()` works in chunks of at most 1024 samples (calls over 8192 are split first); the history is pushed once per sub-block before rendering, and the gain path reuses that sub-block's silence mask (a superset of each chunk's, still exact).
+- Still open for M4: after a `latency_ms` change, filter-graph reads the `latency` port only at activation, so the script must re-activate the node (planned, not built: no mode uses filters yet).
+- Hidden setting for tests: `test_fir = <file>` (lines `input output tap0 tap1 ...`) runs arbitrary filters through the engine on top of the gains.
+- Bug found by the tests: the accumulator started from a stale older-partitions sum after switching to a block size with a single partition (regression test `growing_block_size_after_a_multi_partition_one`).
+- Gain-path speed after M2 (P-core, 1024 samples): `master` on 7.1: stereo stream 3.3 µs, 7.1 stream 3.5 µs, all 35 positions 14.5 µs; `master_decoder` 7.1 with 64 channels 9.2 µs (v2.0.0 built and measured the same day: 3.3 / 3.4 / 12.9-14.2 / 8.3-8.9).
+- Engine speed (P-core, per 1024 samples, every input busy, 530-tap filters to FL and FR): `master` 35 x 2 filters 80 µs at blocks of 1024, 274 µs at 64; `master_decoder` 64 x 2 filters 143 µs at 1024, 481 µs at 64. With `latency_ms = 10` the cost is flat across block sizes (113-129 / 204-242 µs). Silent inputs skip their FFTs.
 
 ## How it runs (v2, installed)
 

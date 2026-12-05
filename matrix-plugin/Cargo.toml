@@ -5,6 +5,11 @@ edition = "2024"
 description = "LADSPA matrix plugins for the PipeWire Master: 35 positions -> 7th-order Ambisonics -> speakers"
 publish = false
 
+[dependencies]
+# Real FFTs for the convolution engine (it brings rustfft, which picks AVX+FMA at runtime).
+# Only `process_with_scratch` with preallocated scratch is used in run(): no allocations.
+realfft = "3.5"
+
 [lib]
 crate-type = ["cdylib", "rlib"]   # rlib: lets `cargo test` call the plugin through its C ABI
 

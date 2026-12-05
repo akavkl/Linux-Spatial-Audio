@@ -14,6 +14,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
+use crate::engine::{self, Fir, Pair, Timing};
 use crate::geometry::Hull;
 use crate::positions::{IS_LFE, NAMES, N_POS, ZERO};
 use crate::sh::{self, NCH, ORDER};
@@ -38,12 +39,18 @@ impl Kind {
 pub struct Design {
     /// Row-major `[N_POS outputs][n_in]`.
     pub gains: Vec<f32>,
-    /// Outputs that can carry signal: the device's speakers and LFE outputs.
+    /// Outputs that can carry signal: the device's speakers and LFE outputs
+    /// (and every filter output).
     pub live: u64,
-    /// Added latency in samples (always 0 for gain-only designs).
+    /// Filters added on top of the gains (the convolution engine), if any.
+    pub fir: Option<Fir>,
+    /// The gain path reads its inputs this many samples late, so it lines up
+    /// with filters run at a fixed latency.
+    pub gain_delay: usize,
+    /// Added latency in samples, reported on the `latency` port.
     pub latency: u32,
     /// What is actually rendered, for the status file.
-    pub rendering: &'static str,
+    pub rendering: String,
     pub imaginary: Vec<(f64, f64)>,
 }
 
@@ -157,7 +164,70 @@ pub fn scene_matrix(cfg: &Config) -> (Vec<f64>, Vec<(f64, f64)>) {
     (g, imag)
 }
 
-fn compute(kind: Kind, cfg: &Config) -> Design {
+/// The block size with the least work per sample for these filters: FFT work
+/// (about 5 log2(2B) per input and output channel) against complex
+/// multiply-adds (8 per partition and pair).
+fn best_block(n_in: usize, n_out: usize, n_pairs: usize, taps: usize) -> usize {
+    let (mut best, mut best_b) = (f64::INFINITY, engine::MIN_B);
+    let mut b = engine::MIN_B;
+    while b <= engine::MAX_B {
+        let fft = (n_in + n_out) as f64 * 5.0 * (2.0 * b as f64).log2();
+        let mac = n_pairs as f64 * taps.div_ceil(b) as f64 * 8.0 * (b + 1) as f64 / b as f64;
+        if fft + mac < best {
+            best = fft + mac;
+            best_b = b;
+        }
+        b *= 2;
+    }
+    best_b
+}
+
+/// The hidden `test_fir` file: one filter per line, `input output tap0 tap1 ...`.
+fn load_test_fir(path: &str, n_in: usize) -> Result<Vec<Pair>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("test_fir {path}: {e}"))?;
+    let mut pairs = Vec::new();
+    for (k, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        let v: Vec<&str> = line.split_whitespace().collect();
+        let bad = || format!("test_fir {path}:{}: expected `input output taps...`", k + 1);
+        let input: usize = v.first().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+        let output: usize = v.get(1).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+        let taps: Result<Vec<f32>, _> = v[2..].iter().map(|s| s.parse::<f32>()).collect();
+        let taps = taps.map_err(|_| bad())?;
+        if input >= n_in || output >= N_POS || taps.is_empty() {
+            return Err(bad());
+        }
+        pairs.push(Pair { input, output, taps });
+    }
+    Ok(pairs)
+}
+
+/// Filters with the configured latency applied: D = latency_ms at this rate.
+/// D >= MIN_B: whole blocks of the largest power of two <= D (delay B) plus
+/// D - B leading zeros; 0 < D < MIN_B: zero-latency blocks and D leading
+/// zeros. Returns the filters, their timing and D.
+fn with_latency(mut pairs: Vec<Pair>, latency_ms: f64, rate: u32) -> Result<(Vec<Pair>, Timing, usize), String> {
+    let d = (latency_ms * rate as f64 / 1000.0).round() as usize;
+    let max_d = engine::RING - engine::MAX_N;
+    if d > max_d {
+        return Err(format!("latency_ms {latency_ms} is more than the {max_d} samples supported"));
+    }
+    let (timing, pad) = if d >= engine::MIN_B {
+        let b = 1usize << (usize::BITS - 1 - d.min(engine::MAX_B).leading_zeros());
+        (Timing::Fixed(b), d - b)
+    } else {
+        (Timing::ZeroLatency, d)
+    };
+    if pad > 0 {
+        for p in &mut pairs {
+            let mut taps = vec![0.0f32; pad];
+            taps.extend_from_slice(&p.taps);
+            p.taps = taps;
+        }
+    }
+    Ok((pairs, timing, d))
+}
+
+fn compute(kind: Kind, cfg: &Config, rate: u32) -> Result<Design, String> {
     let (g, imaginary) = match kind {
         Kind::Master => bed_matrix(cfg),
         Kind::Decoder => scene_matrix(cfg),
@@ -166,44 +236,63 @@ fn compute(kind: Kind, cfg: &Config) -> Design {
     if kind == Kind::Master {
         live |= lfe_outputs(cfg).iter().fold(0u64, |m, &i| m | 1 << i);
     }
-    Design {
+    let mut rendering = "panning (pass-through; HRTF modes arrive with M4/M5)".to_string();
+    let (mut fir, mut gain_delay) = (None, 0);
+    if !cfg.test_fir.is_empty() {
+        let pairs = load_test_fir(&cfg.test_fir, kind.n_in())?;
+        let (pairs, timing, d) = with_latency(pairs, cfg.latency_ms, rate)?;
+        let n_in = pairs.iter().map(|p| p.input).collect::<std::collections::BTreeSet<_>>().len();
+        let n_out = pairs.iter().map(|p| p.output).collect::<std::collections::BTreeSet<_>>().len();
+        let taps = pairs.iter().map(|p| p.taps.len()).max().unwrap_or(1);
+        let b_max = best_block(n_in, n_out, pairs.len(), taps);
+        for p in &pairs {
+            live |= 1 << p.output;
+        }
+        let f = Fir::new(pairs, timing, b_max)?;
+        rendering = format!("{rendering} + test filters ({:?}, up to {b_max}-sample blocks)", f.timing);
+        fir = Some(f);
+        gain_delay = d;
+    }
+    Ok(Design {
         gains: g.iter().map(|&x| x as f32).collect(),
         live,
-        latency: 0,
-        rendering: "panning (pass-through; HRTF modes arrive with M4/M5)",
+        fir,
+        gain_delay,
+        latency: gain_delay as u32,
+        rendering,
         imaginary,
-    }
+    })
 }
 
-/// The part of a configuration a design depends on.
+/// The part of a configuration a design depends on (the rate is keyed apart).
 fn design_key(cfg: &Config) -> Config {
     Config { serial: 0, device: String::new(), warnings: Vec::new(), ..cfg.clone() }
 }
 
 const CACHE_SIZE: usize = 8;
-static CACHE: Mutex<Vec<(Kind, Config, Arc<Design>)>> = Mutex::new(Vec::new());
+static CACHE: Mutex<Vec<(Kind, u32, Config, Arc<Design>)>> = Mutex::new(Vec::new());
 
 /// The design for a configuration, from the in-process cache when possible
 /// (plugin instances are recreated on every suspend/resume). Never called on
 /// the audio thread.
-pub fn get(kind: Kind, cfg: &Config) -> Arc<Design> {
+pub fn get(kind: Kind, cfg: &Config, rate: u32) -> Result<Arc<Design>, String> {
     let key = design_key(cfg);
     {
         let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = c.iter().position(|(k, kc, _)| *k == kind && *kc == key) {
+        if let Some(pos) = c.iter().position(|(k, r, kc, _)| *k == kind && *r == rate && *kc == key) {
             let e = c.remove(pos);
-            let d = e.2.clone();
+            let d = e.3.clone();
             c.push(e);
-            return d;
+            return Ok(d);
         }
     }
-    let d = Arc::new(compute(kind, &key));
+    let d = Arc::new(compute(kind, &key, rate)?);
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    c.push((kind, key, d.clone()));
+    c.push((kind, rate, key, d.clone()));
     if c.len() > CACHE_SIZE {
         c.remove(0);
     }
-    d
+    Ok(d)
 }
 
 #[cfg(test)]

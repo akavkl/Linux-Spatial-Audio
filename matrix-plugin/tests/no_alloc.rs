@@ -152,6 +152,31 @@ impl Drop for Instance {
 const LENGTHS: [usize; 9] = [32, 64, 1024, 8192, 1, 63, 1000, 4097, 256];
 const LAYOUTS: [&str; 5] = ["FL,FR", "FL,FR,FC,LFE,SL,SR", "FL,FR,FC,LFE,RL,RR,SL,SR,TFL,TFR,TRL,TRR", "MONO", "FL,FR,FC,LFE,RL,RR,SL,SR"];
 
+/// Settings variants: plain, then the convolution engine via the hidden
+/// `test_fir` setting at zero latency and at two fixed latencies.
+fn write_settings(dir: &std::path::Path, variant: usize) {
+    let fir = dir.join("fir.txt");
+    if !fir.exists() {
+        // 3 filters of 700 taps (two partitions at 512): inputs 0,1,4 -> outputs 0,1.
+        let mut s = String::new();
+        for (i, o) in [(0, 0), (1, 1), (4, 0)] {
+            s += &format!("{i} {o}");
+            for k in 0..700 {
+                s += &format!(" {}", ((k * 37 + i * 11) % 101) as f32 / 1010.0 - 0.05);
+            }
+            s += "\n";
+        }
+        std::fs::write(&fir, s).unwrap();
+    }
+    let extra = match variant {
+        0 => String::new(),
+        1 => format!("test_fir = {}\n", fir.display()),
+        2 => format!("test_fir = {}\nlatency_ms = 10\n", fir.display()),
+        _ => format!("test_fir = {}\nlatency_ms = 0.3\n", fir.display()),
+    };
+    std::fs::write(dir.join("settings.ini"), format!("[global]\nmode = auto\n{extra}")).unwrap();
+}
+
 fn exercise(label: &str) {
     let dir = config_dir();
     let mut inst = Instance::new(label);
@@ -160,9 +185,10 @@ fn exercise(label: &str) {
 
     let mut events = 0;
     let mut serial = 100 + if label == "master" { 0 } else { 1000 };
-    for layout in LAYOUTS {
+    for (k, layout) in LAYOUTS.iter().chain(LAYOUTS.iter()).enumerate() {
         // A new configuration: the worker builds it, run() crossfades to it.
         serial += 1;
+        write_settings(&dir, k % 4);
         write_active(&dir, serial, layout);
         *inst.controls[0] = serial as f32;
         let start = Instant::now();
