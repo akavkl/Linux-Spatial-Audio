@@ -11,7 +11,7 @@ Keep this file current: update it in the same commit as any change it describes,
 - Done: M0 (facts verified on 1.6.12, notes, crate testable from Rust, zero-allocation test harness); M1a (worker + lock-free swap + 20 ms crossfade, config files + `Serial`/`Applied`/`latency` ports, runtime AllRAD + VBAP for any layout, 35 outputs, 1:1 beds, LFE routing, linked soft limiter); M1b (WirePlumber script v2, `spatial-audio` command with `status` and `mode`, PipeWire config for the v2 ports). M1b was installed live on 2026-12-05 from branch `v2`.
 - Done: M2 (convolution engine `engine.rs`, input history, latency option; not installed: no mode uses filters before M4).
 - Done: M3 (libmysofa FFI `mysofa.rs`, rate-independent HRTF model and headphone SH filters `hrtf.rs`, data-oriented `Mesh` in `geometry.rs` used by the speaker hull too; not wired into any design yet).
-- Done: M4 (headphones mode for `master` and `master_decoder`, cold-start stand-in, latency re-activation through the command and the script; not installed).
+- Done: M4 (headphones mode for `master` and `master_decoder`, cold-start stand-in, latency re-activation through the command and the script). Installed live on 2026-12-05; the MOMENTUM 4 has `mode = headphones` in its settings section (it reports `port.type spdif`, so auto says speakers).
 - Next: M5 (virtual speakers + crosstalk cancellation; CLI `angles`, `virtual`, `target`).
 - Every mode still renders as panning (pass-through) until M4 (headphones) and M5 (virtual speakers). Rollback to v1: `git checkout v1.0.1 && python3 generate.py`, then restart the three services.
 
@@ -56,7 +56,7 @@ Decisions and facts from M4:
 - A 2-channel device is rendered by its type, never by its channel count: headphones (route/form factor or override) binaural; anything else speakers (FL/FR at their angles, plus virtual speakers in M5).
 - Latency: the filters' 5-sample margin is reported on the `latency` port (plus `latency_ms` if set); the gain path is delayed to match.
 - Cold start: `instantiate` never builds HRTF tables (it runs on PipeWire's main thread). If they aren't cached it renders a stand-in (panning to the front pair, gain path delayed to the final latency, so the latency PipeWire reads is right from the start) and the worker builds the HRTF design at once and crossfades to it.
-- Re-activation: the status file has `latency_samples` (the current design) and `reported_latency` (what PipeWire last read at activation). `spatial-audio mode|latency|hrtf` wait until both plugins applied the change; if the two differ, the command sets `spatial-audio.reactivate` in the "spatial-audio" metadata and the script suspends `master_position` and `master_ambisonics` (`node:send_command ("Suspend")`, as WirePlumber's own suspend-node.lua does); new instances on resume report the new latency. Automatic device switches don't go through the command: the latency is re-read at the next suspend or rate change (the margin is 5 samples; it matters only with `latency_ms` set). Untested live.
+- Re-activation: the status file has `latency_samples` (the current design) and `reported_latency` (what PipeWire last read at activation). `spatial-audio mode|latency|hrtf` wait until the plugins whose sink is running (`pw-dump` state; a suspended sink has no instance and an old status file) applied the change; if the two differ, the command sets `spatial-audio.reactivate` in the "spatial-audio" metadata and the script suspends `master_position` and `master_ambisonics` (`node:send_command ("Suspend")`, as WirePlumber's own suspend-node.lua does); new instances on resume report the new latency. Verified live 2026-12-05 while playing: `latency 10` gave 485 samples read by PipeWire, `latency 0` back to 5. Automatic device switches don't go through the command: the latency is re-read at the next suspend or rate change (the margin is 5 samples; it matters only with `latency_ms` set).
 - Output controls (`Applied`, `latency`) are not visible in the node's Props (only `master:Serial` is), so the script cannot read them.
 - Headphones cost (P-core, every input busy, KEMAR 10.4 ms filters): 48 kHz `master` 14 µs per 64-sample call (1.0%), `master_decoder` 19 µs (1.4%); 192 kHz at its smallest quantum (128) 38 µs (5.8%) and 48 µs (7.1%); per 1024 samples at 48 kHz 72 and 128 µs.
 
@@ -118,6 +118,11 @@ Decisions and facts from M4:
 
 - Live (`pw-top` busy): `master_position` 33.5 µs + `master_position.output` 18.0 µs ≈ 52 µs; v1 on the same stream: 38.6 + 17.4 ≈ 56 µs. The 35-channel output stream costs about what v1's 8-channel one did.
 - `tests/check_recording.py`: device output identical to the prediction (residual -inf dB: Cider's audio was on FL/FR only, which pass 1:1); the left/right-swap control showed -4 dB.
+
+## Live check M4 (2026-12-05: MOMENTUM 4, S16LE, 48 kHz, headphones mode)
+
+- Input: 25 s of independent noise at -30 dBFS on the 8 channels of 7.1 (`pw-play` into the Master). `tests/check_recording.py`, which in headphones mode predicts by running the recorded input through the installed plugin offline: FL and FR residual -inf dB (bit-exact); the left/right-swapped control +2.3 dB.
+- `pw-top` (device quantum 2048): `master_position` 57 µs, `master_position.output` 156 µs per quantum, B/Q 0.00, no errors.
 
 ## Open items
 
