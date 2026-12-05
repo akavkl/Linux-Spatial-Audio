@@ -13,10 +13,10 @@ records both for a few seconds, and prints:
   - the same with left and right swapped in the prediction, as a control that
     the test can see a swap.
 
-When the live plugin renders headphones (status file mode=headphones), there
-is no Python reference: the prediction is the recorded Master input run
-offline through the installed plugin with the live settings and device facts
-(its own status files go to a temporary folder).
+When the live plugin renders headphones or speakers mode (status file mode),
+there is no Python reference for its filters: the prediction is the recorded
+Master input run offline through the installed plugin with the live settings
+and device facts (its own status files go to a temporary folder).
 
 usage: python3 -I tests/check_recording.py [seconds]   (default 6)
 """
@@ -207,7 +207,7 @@ def render_offline(swap=False):
     d.contents.activate(h)
     status = os.path.join(work, "spatial-audio", "master.status")
     start = time.time()
-    while "while the HRTF tables are built" in open(status).read():
+    while "while the HRTF tables are built" in open(status).read() or "rendering=" not in open(status).read():
         assert time.time() - start < 60, "offline plugin never left its stand-in"
         d.contents.run(h, blk)
         time.sleep(0.01)
@@ -229,8 +229,8 @@ def render_offline(swap=False):
     return out
 
 
-if live_mode == "headphones":
-    print("\nlive mode: headphones -> prediction = Master input through the installed plugin, offline")
+if live_mode in ("headphones", "speakers"):
+    print("\nlive mode: %s -> prediction = Master input through the installed plugin, offline" % live_mode)
     predict = render_offline
 pred = predict()
 
@@ -263,5 +263,5 @@ def compare(pr, label):
         print("  %-7s %13.1f %15.1f %14.1f dB" % (spk, db(pm), db(pp), db(res) - db(pm)))
 
 
-compare(pred, "device output vs prediction (%s):" % ("offline plugin" if live_mode == "headphones" else "bed router x Master input"))
+compare(pred, "device output vs prediction (%s):" % ("offline plugin" if predict is render_offline else "bed router x Master input"))
 compare(predict(swap=True), "control: prediction with left and right swapped:")

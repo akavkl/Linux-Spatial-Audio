@@ -12,7 +12,7 @@ Keep this file current: update it in the same commit as any change it describes,
 - Done: M2 (convolution engine `engine.rs`, input history, latency option; not installed: no mode uses filters before M4).
 - Done: M3 (libmysofa FFI `mysofa.rs`, rate-independent HRTF model and headphone SH filters `hrtf.rs`, data-oriented `Mesh` in `geometry.rs` used by the speaker hull too; not wired into any design yet).
 - Done: M4 (headphones mode for `master` and `master_decoder`, cold-start stand-in, latency re-activation through the command and the script). Installed live on 2026-12-05; the MOMENTUM 4 has `mode = headphones` in its settings section (it reports `port.type spdif`, so auto says speakers).
-- Done: M5 (speakers mode: virtual speakers by crosstalk cancellation, `virt.rs`, `ctc.rs`; CLI `angles`, `virtual`, `target`; not installed).
+- Done: M5 (speakers mode: virtual speakers by crosstalk cancellation, `virt.rs`, `ctc.rs`; CLI `angles`, `virtual`, `target`). Installed live on 2026-12-05 and checked on the X4 and the laptop speakers.
 - Next: M6 (Master Objects).
 - Every mode still renders as panning (pass-through) until M4 (headphones) and M5 (virtual speakers). Rollback to v1: `git checkout v1.0.1 && python3 generate.py`, then restart the three services.
 
@@ -135,6 +135,12 @@ Decisions and facts from M5:
 
 - Input: 25 s of independent noise at -30 dBFS on the 8 channels of 7.1 (`pw-play` into the Master). `tests/check_recording.py`, which in headphones mode predicts by running the recorded input through the installed plugin offline: FL and FR residual -inf dB (bit-exact); the left/right-swapped control +2.3 dB.
 - `pw-top` (device quantum 2048): `master_position` 57 µs, `master_position.output` 156 µs per quantum, B/Q 0.00, no errors.
+
+## Live check M5 (2026-12-05: speakers mode, 48 kHz, no angle overrides)
+
+- Sound Blaster X4 (7.1, into the receiver; the MOMENTUM 4 was unplugged, so the Master played there by default): virtual TFL/TFR on FL/FR, TRL/TRR on RL/RR, latency 48 samples read by PipeWire. 7.1 noise and 7.1.4 noise (12 channels, -30 dBFS each; the heights raise FL/FR/RL/RR to about -27 dBFS): all 8 channels bit-exact against the offline render (`check_recording.py`, which now predicts through the installed plugin in speakers mode too); swapped control +3.0 dB (FC, LFE unchanged by a swap). `pw-top`: `master_position` 36 µs, `.output` 52 µs per quantum.
+- Laptop speakers (`...HiFi__Speaker__sink`, reached with a temporary `target.object` on `master_position.output`, removed afterwards; the default output was not changed): virtual SL, SR, RL, RR and 4 heights on FL/FR; 7.1.4 noise bit-exact; swapped control +2.3 dB.
+- `master_ambisonics.output` keeps a `target.object` set by the script (it follows the Master's device): expected.
 
 ## Open items
 
