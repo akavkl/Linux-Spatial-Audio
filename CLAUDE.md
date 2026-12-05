@@ -15,7 +15,7 @@ Keep this file current: update it in the same commit as any change it describes,
 - Done: M5 (speakers mode: virtual speakers by crosstalk cancellation, `virt.rs`, `ctc.rs`; CLI `angles`, `virtual`, `target`). Installed live on 2026-12-05 and checked on the X4 and the laptop speakers.
 - Done: M6 (Master Objects: `objects.rs`, third plugin `master_objects`, sink "Master Objects", CLI `object`). Installed live on 2026-12-05 and checked on the X4.
 - Done: M7 (HRTF disk cache `cache.rs`, prebuilding for PipeWire's allowed rates). Installed live on 2026-12-05: on the X4 the table was built once, saved, and loaded from disk at the next restart (no stand-in).
-- Next: M8 (optional).
+- Done: M8 (optional; measured, nothing adopted: see below). Every milestone of `docs/plan-v2.md` is done.
 - Every mode still renders as panning (pass-through) until M4 (headphones) and M5 (virtual speakers). Rollback to v1: `git checkout v1.0.1 && python3 generate.py`, then restart the three services.
 
 Decisions made while building M1a (beyond the plan's wording):
@@ -91,6 +91,12 @@ Decisions and facts from M7:
 - Bug found live while installing M7 (present since M4), fixed: the worker read the latency PipeWire had read (`reported_latency`) and the headroom when its thread first ran, so if `activate` came first (it follows `instantiate` at once on PipeWire's main thread) the status never got `reported_latency`, and `spatial-audio mode|latency` skipped the re-activation. `spawn` now reads them before starting the thread. Regression test `tests/startup.rs` (pinned to one CPU, activate right after instantiate: 20 of 20 failed before).
 - The CLI now knows `master_objects` (an M6 omission): `status` lists it, and `mode|latency` wait for it and re-activate on its account (user, 2026-12-05).
 - Known (pre-existing, unchanged): the in-memory caches key a SOFA file by path and mtime, and the design cache by settings, so replacing a SOFA file in place takes effect at the next PipeWire restart.
+
+Facts from M8 (2026-12-05, measured; nothing adopted):
+- Hand-written AVX2/FMA complex multiply-accumulate for the convolution engine (`--intrinsics`): no faster than the portable loop, which the compiler already vectorises for this CPU (engine benchmark `bench_192k`, every case within +-2 %). Removed (user).
+- Register blocking (all of an output's terms summed in registers 32 bins at a time, written once): equal for the 10 ms filters in use, up to 2x slower for longer filters (scene 64 x 2, 44 ms, 64-sample calls: 360 -> 745 us). The accumulator (at most 16 KB) stays in L1, so adding into it term by term is cheap; the cost is streaming the filter and input spectra, and blocking turns those long sequential reads into hundreds of interleaved short ones the prefetcher can't follow (plus a second pass over every term for the odd last bin). Reverted (user's condition: keep only if faster).
+- `stream.dont-remix` on `master_position.output`, live on the X4 (stereo, speakers mode, quiet 7.1 noise, quantum 1024 at 48 kHz, 11 `pw-top` samples): output stream 74.2 us (49.5-92.5) with PipeWire's remixing, 67.3 us (38.2-87.2) without; the difference is smaller than the spread, and without remixing a mono-only device would get no sound (FL/FR are not folded). Not adopted (user). The 35-channel stream costs more on the X4 than M1b measured on the MOMENTUM 4 (18 us).
+- Test sounds with more channels than the device has engage the beds' headroom (7.1 on stereo: -6.44 dB, gliding in over 0.5 s): that is the designed behaviour, not a dip.
 
 ## How it runs (v2, installed)
 
