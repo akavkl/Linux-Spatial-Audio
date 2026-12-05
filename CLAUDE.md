@@ -16,6 +16,7 @@ Keep this file current: update it in the same commit as any change it describes,
 - Done: M6 (Master Objects: `objects.rs`, third plugin `master_objects`, sink "Master Objects", CLI `object`). Installed live on 2026-12-05 and checked on the X4.
 - Done: M7 (HRTF disk cache `cache.rs`, prebuilding for PipeWire's allowed rates). Installed live on 2026-12-05: on the X4 the table was built once, saved, and loaded from disk at the next restart (no stand-in).
 - Done: M8 (optional; measured, nothing adopted: see below). Every milestone of `docs/plan-v2.md` is done.
+- Released as v2.1.0 (tag on `v2`) and installed from the tag on 2026-12-05; checked live on the X4.
 - Every mode still renders as panning (pass-through) until M4 (headphones) and M5 (virtual speakers). Rollback to v1: `git checkout v1.0.1 && python3 generate.py`, then restart the three services.
 
 Decisions made while building M1a (beyond the plan's wording):
