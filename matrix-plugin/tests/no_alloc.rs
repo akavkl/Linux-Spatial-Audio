@@ -152,8 +152,9 @@ impl Drop for Instance {
 const LENGTHS: [usize; 9] = [32, 64, 1024, 8192, 1, 63, 1000, 4097, 256];
 const LAYOUTS: [&str; 5] = ["FL,FR", "FL,FR,FC,LFE,SL,SR", "FL,FR,FC,LFE,RL,RR,SL,SR,TFL,TFR,TRL,TRR", "MONO", "FL,FR,FC,LFE,RL,RR,SL,SR"];
 
-/// Settings variants: plain, then the convolution engine via the hidden
-/// `test_fir` setting at zero latency and at two fixed latencies.
+/// Settings variants: plain; the convolution engine via the hidden `test_fir`
+/// setting at zero latency and at two fixed latencies; headphones, without
+/// and with a latency.
 fn write_settings(dir: &std::path::Path, variant: usize) {
     let fir = dir.join("fir.txt");
     if !fir.exists() {
@@ -168,11 +169,16 @@ fn write_settings(dir: &std::path::Path, variant: usize) {
         }
         std::fs::write(&fir, s).unwrap();
     }
+    let kemar = std::path::Path::new("/usr/share/libmysofa/default.sofa").exists();
     let extra = match variant {
         0 => String::new(),
         1 => format!("test_fir = {}\n", fir.display()),
         2 => format!("test_fir = {}\nlatency_ms = 10\n", fir.display()),
-        _ => format!("test_fir = {}\nlatency_ms = 0.3\n", fir.display()),
+        3 => format!("test_fir = {}\nlatency_ms = 0.3\n", fir.display()),
+        // headphones: HRTF pairs / SH filters (cold build, stand-in, crossfades)
+        4 if kemar => "mode = headphones\n".to_string(),
+        5 if kemar => "mode = headphones\nlatency_ms = 3\n".to_string(),
+        _ => String::new(),
     };
     std::fs::write(dir.join("settings.ini"), format!("[global]\nmode = auto\n{extra}")).unwrap();
 }
@@ -185,18 +191,30 @@ fn exercise(label: &str) {
 
     let mut events = 0;
     let mut serial = 100 + if label == "master" { 0 } else { 1000 };
-    for (k, layout) in LAYOUTS.iter().chain(LAYOUTS.iter()).enumerate() {
+    for (k, layout) in LAYOUTS.iter().chain(LAYOUTS.iter()).chain(LAYOUTS.iter()).enumerate() {
         // A new configuration: the worker builds it, run() crossfades to it.
         serial += 1;
-        write_settings(&dir, k % 4);
+        write_settings(&dir, k % 6);
         write_active(&dir, serial, layout);
         *inst.controls[0] = serial as f32;
         let start = Instant::now();
-        while inst.applied() != serial {
-            assert!(start.elapsed() < Duration::from_secs(10), "{label}: serial {serial} never applied");
+        // Applied, and past any stand-in (headphones before the HRTF tables exist).
+        let status = dir.join("spatial-audio").join(format!("{label}.status"));
+        let stand_in = || std::fs::read_to_string(&status).unwrap_or_default().contains("while the HRTF tables are built");
+        let mut hrtf_seen = false;
+        while inst.applied() != serial || stand_in() {
+            assert!(start.elapsed() < Duration::from_secs(60), "{label}: serial {serial} never applied");
+            hrtf_seen |= stand_in();
             inst.fill(all, 256);
             events += track(|| inst.run(256));
             std::thread::sleep(Duration::from_millis(2));
+        }
+        if hrtf_seen {
+            eprintln!("{label}: rendered a headphones stand-in, then crossfaded to the HRTF design");
+        }
+        let rendering = std::fs::read_to_string(&status).unwrap_or_default();
+        if let Some(r) = rendering.lines().find(|l| l.starts_with("rendering=headphones")) {
+            eprintln!("{label} serial {serial}: {}", &r[..r.len().min(90)]);
         }
         for &active in &patterns {
             for &n in &LENGTHS {

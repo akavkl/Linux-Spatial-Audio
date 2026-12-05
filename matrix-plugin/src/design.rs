@@ -7,13 +7,20 @@
 //!   LFE output, else to the front pair at -6 dB each (else equally);
 //! - the scene (`master_decoder`): AllRAD (max-rE) over the device's speakers.
 //!
-//! Headphones and virtual speakers arrive with M4/M5; until then every mode
-//! renders like pass-through. Ports of `generate.py`'s `bed_matrix` and
-//! `scene_matrix`, its test references.
+//! Headphones (M4): every non-LFE bed channel gets the HRTF pair of its
+//! direction (`cfg.angles`: the standard one unless overridden for the
+//! device); LFE-type channels go diotic to both ears at -6 dB, delayed by the
+//! filters' onset margin; the scene gets the SH headphone filters, with a
+//! mirror-symmetric set rendered as L = A + B, R = A - B (A from the channels
+//! even in azimuth, B from the odd ones: half the filters).
+//! Virtual speakers arrive with M5; until then speakers mode renders like
+//! pass-through. Ports of `generate.py`'s `bed_matrix` and `scene_matrix`,
+//! its test references.
 
 use std::sync::{Arc, Mutex};
 
-use crate::config::Config;
+use crate::config::{Config, Mode};
+use crate::hrtf;
 use crate::engine::{self, Fir, Pair, Timing};
 use crate::geometry::Hull;
 use crate::positions::{IS_LFE, NAMES, N_POS, ZERO};
@@ -49,6 +56,12 @@ pub struct Design {
     pub gain_delay: usize,
     /// Added latency in samples, reported on the `latency` port.
     pub latency: u32,
+    /// After the filters: outputs FL, FR hold A and B; replace them with
+    /// A + B and A - B (mirror-symmetric headphone filters).
+    pub sum_diff: bool,
+    /// A stand-in (panning with the final latency) while the HRTF tables are
+    /// built: the worker builds the real design at once.
+    pub pending: bool,
     /// What is actually rendered, for the status file.
     pub rendering: String,
     pub imaginary: Vec<(f64, f64)>,
@@ -205,9 +218,16 @@ fn load_test_fir(path: &str, n_in: usize) -> Result<Vec<Pair>, String> {
 /// D >= MIN_B: whole blocks of the largest power of two <= D (delay B) plus
 /// D - B leading zeros; 0 < D < MIN_B: zero-latency blocks and D leading
 /// zeros. Returns the filters, their timing and D.
+fn latency_samples(latency_ms: f64, rate: u32) -> usize {
+    (latency_ms * rate as f64 / 1000.0).round() as usize
+}
+
+/// The gain path's delay is this plus the latency, so keep D below the history.
+const MAX_GAIN_EXTRA: usize = 64;
+
 fn with_latency(mut pairs: Vec<Pair>, latency_ms: f64, rate: u32) -> Result<(Vec<Pair>, Timing, usize), String> {
-    let d = (latency_ms * rate as f64 / 1000.0).round() as usize;
-    let max_d = engine::RING - engine::MAX_N;
+    let d = latency_samples(latency_ms, rate);
+    let max_d = engine::RING - engine::MAX_N - MAX_GAIN_EXTRA;
     if d > max_d {
         return Err(format!("latency_ms {latency_ms} is more than the {max_d} samples supported"));
     }
@@ -227,7 +247,114 @@ fn with_latency(mut pairs: Vec<Pair>, latency_ms: f64, rate: u32) -> Result<(Vec
     Ok((pairs, timing, d))
 }
 
-fn compute(kind: Kind, cfg: &Config, rate: u32) -> Result<Design, String> {
+/// The HRTF filters' onset margin, in whole samples (the gain path is delayed
+/// by as much so LFE stays aligned with the filtered channels).
+const MARGIN: usize = hrtf::ONSET_MARGIN_SAMPLES as usize;
+
+/// Headphones: HRTF filter pairs (beds) or SH filters (scene). With
+/// `allow_slow` false and the HRTF tables not built yet, returns the pending
+/// stand-in instead of building them.
+fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Design, String> {
+    let lfe_g = 10f64.powf(cfg.lfe_gain_db / 20.0);
+    let mut gains = vec![0f32; N_POS * kind.n_in()];
+    let mut pairs = Vec::new();
+    let mut sum_diff = false;
+    let what;
+    match kind {
+        Kind::Master => {
+            let set = if allow_slow { Some(hrtf::set(&cfg.hrtf)?) } else { hrtf::set_if_cached(&cfg.hrtf) };
+            let Some(set) = set else { return Ok(stand_in(kind, cfg, rate)) };
+            let beds: Vec<usize> = (0..N_POS).filter(|&i| !IS_LFE[i]).collect();
+            let dirs: Vec<(f64, f64)> = beds.iter().map(|&i| cfg.angles[i]).collect();
+            let (taps, f) = hrtf::filters_at(&set, &dirs, rate as f64);
+            for (k, &i) in beds.iter().enumerate() {
+                for ear in 0..2 {
+                    let o = (k * 2 + ear) * taps;
+                    pairs.push(Pair { input: i, output: ear, taps: f[o..o + taps].to_vec() });
+                }
+            }
+            for i in (0..N_POS).filter(|&i| IS_LFE[i]) {
+                gains[i] = (0.5 * lfe_g) as f32; // FL row
+                gains[N_POS + i] = (0.5 * lfe_g) as f32; // FR row
+            }
+            what = format!(
+                "HRTF pairs for {} bed channels, {taps} taps, from {} directions measured at {} Hz",
+                beds.len(),
+                set.n_measured,
+                set.source_rate
+            );
+        }
+        Kind::Decoder => {
+            let hp = if allow_slow { Some(hrtf::headphone_sh(&cfg.hrtf, rate)?) } else { hrtf::headphone_sh_if_cached(&cfg.hrtf, rate) };
+            let Some(hp) = hp else { return Ok(stand_in(kind, cfg, rate)) };
+            let taps = hp.taps;
+            let filter = |ear: usize, c: usize| hp.filters[(ear * NCH + c) * taps..(ear * NCH + c + 1) * taps].to_vec();
+            for c in 0..NCH {
+                let n = (c as f64).sqrt().floor() as usize;
+                if hp.symmetric {
+                    // even in azimuth (m >= 0) -> A on FL, odd -> B on FR
+                    let out = if c < n * n + n { 1 } else { 0 };
+                    pairs.push(Pair { input: c, output: out, taps: filter(0, c) });
+                } else {
+                    pairs.push(Pair { input: c, output: 0, taps: filter(0, c) });
+                    pairs.push(Pair { input: c, output: 1, taps: filter(1, c) });
+                }
+            }
+            sum_diff = hp.symmetric;
+            what = format!(
+                "SH filters, {taps} taps{}, MagLS 4-16 kHz mean error {:.2} dB after {} passes (least squares {:.2} dB)",
+                if sum_diff { ", mirror-symmetric (L = A + B, R = A - B)" } else { "" },
+                hp.fit.magls_db,
+                hp.fit.passes,
+                hp.fit.ls_db
+            );
+        }
+    }
+    let (pairs, timing, d) = with_latency(pairs, cfg.latency_ms, rate)?;
+    let taps = pairs.iter().map(|p| p.taps.len()).max().unwrap_or(1);
+    let n_in = pairs.iter().map(|p| p.input).collect::<std::collections::BTreeSet<_>>().len();
+    let b_max = best_block(n_in, 2, pairs.len(), taps);
+    let fir = Fir::new(pairs, timing, b_max)?;
+    Ok(Design {
+        gains,
+        live: 0b11,
+        fir: Some(fir),
+        gain_delay: MARGIN + d,
+        latency: (MARGIN + d) as u32,
+        sum_diff,
+        pending: false,
+        rendering: format!("headphones: {what} from {} ({:?}, blocks up to {b_max})", cfg.hrtf, timing),
+        imaginary: Vec::new(),
+    })
+}
+
+/// While the HRTF tables are built: panning to the front pair, with the gain
+/// path delayed to the final design's latency (so the latency PipeWire reads
+/// at activation is already right).
+fn stand_in(kind: Kind, cfg: &Config, rate: u32) -> Design {
+    let stereo = Config { positions: 0b11, ..cfg.clone() };
+    let (g, imaginary) = match kind {
+        Kind::Master => bed_matrix(&stereo),
+        Kind::Decoder => scene_matrix(&stereo),
+    };
+    let d = MARGIN + latency_samples(cfg.latency_ms, rate).min(engine::RING - engine::MAX_N - MAX_GAIN_EXTRA);
+    Design {
+        gains: g.iter().map(|&x| x as f32).collect(),
+        live: 0b11,
+        fir: None,
+        gain_delay: d,
+        latency: d as u32,
+        sum_diff: false,
+        pending: true,
+        rendering: "headphones: panning while the HRTF tables are built".to_string(),
+        imaginary,
+    }
+}
+
+fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Design, String> {
+    if cfg.mode == Mode::Headphones && cfg.test_fir.is_empty() {
+        return headphones(kind, cfg, rate, allow_slow);
+    }
     let (g, imaginary) = match kind {
         Kind::Master => bed_matrix(cfg),
         Kind::Decoder => scene_matrix(cfg),
@@ -236,7 +363,7 @@ fn compute(kind: Kind, cfg: &Config, rate: u32) -> Result<Design, String> {
     if kind == Kind::Master {
         live |= lfe_outputs(cfg).iter().fold(0u64, |m, &i| m | 1 << i);
     }
-    let mut rendering = "panning (pass-through; HRTF modes arrive with M4/M5)".to_string();
+    let mut rendering = "panning (virtual speakers arrive with M5)".to_string();
     let (mut fir, mut gain_delay) = (None, 0);
     if !cfg.test_fir.is_empty() {
         let pairs = load_test_fir(&cfg.test_fir, kind.n_in())?;
@@ -259,6 +386,8 @@ fn compute(kind: Kind, cfg: &Config, rate: u32) -> Result<Design, String> {
         fir,
         gain_delay,
         latency: gain_delay as u32,
+        sum_diff: false,
+        pending: false,
         rendering,
         imaginary,
     })
@@ -275,7 +404,10 @@ static CACHE: Mutex<Vec<(Kind, u32, Config, Arc<Design>)>> = Mutex::new(Vec::new
 /// The design for a configuration, from the in-process cache when possible
 /// (plugin instances are recreated on every suspend/resume). Never called on
 /// the audio thread.
-pub fn get(kind: Kind, cfg: &Config, rate: u32) -> Result<Arc<Design>, String> {
+/// The design for a configuration at a rate (cached). `allow_slow` false
+/// (in `instantiate`): never builds HRTF tables, returns a pending stand-in
+/// instead, which is not cached.
+pub fn get(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Arc<Design>, String> {
     let key = design_key(cfg);
     {
         let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -286,7 +418,10 @@ pub fn get(kind: Kind, cfg: &Config, rate: u32) -> Result<Arc<Design>, String> {
             return Ok(d);
         }
     }
-    let d = Arc::new(compute(kind, &key, rate)?);
+    let d = Arc::new(compute(kind, &key, rate, allow_slow)?);
+    if d.pending {
+        return Ok(d);
+    }
     let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     c.push((kind, rate, key, d.clone()));
     if c.len() > CACHE_SIZE {

@@ -12,7 +12,9 @@
 --   * on a 16-bit device sets noise-shaped dither (shaped5) and restores the
 --     previous setting when the Master moves on;
 --   * when the spatial-audio command pokes the "spatial-audio" metadata after
---     changing settings, bumps the serial so the plugins reread them at once.
+--     changing settings, bumps the serial so the plugins reread them at once;
+--     on its "spatial-audio.reactivate" key, suspends the Master's sinks so
+--     PipeWire re-reads a changed plugin latency (a short gap).
 -- The sandbox has no file I/O; State is the only way to write a file.
 
 local log = Log.open_topic ("s-spatial-audio")
@@ -207,7 +209,21 @@ spatial_audio_metadata:activate (Features.ALL, function (m, e)
     log:warning ("cannot create the spatial-audio metadata: " .. tostring (e))
   end
 end)
-spatial_audio_metadata:connect ("changed", function () apply (true) end)
+spatial_audio_metadata:connect ("changed", function (m, subject, key, vtype, value)
+  if key == "spatial-audio.reactivate" then
+    -- A plugin's latency changed: PipeWire reads it only when the plugin is
+    -- activated, so suspend the Master's sinks (new instances on resume).
+    for sink, _ in pairs (SERIAL_CONTROLS) do
+      local node = node_by_name (sink)
+      if node then
+        node:send_command ("Suspend")
+        log:info (string.format ("%s suspended to re-read its latency", sink))
+      end
+    end
+  else
+    apply (true)
+  end
+end)
 
 nodes_om:connect ("object-added", function () apply (false) end)
 links_om:connect ("object-added", function () apply (false) end)

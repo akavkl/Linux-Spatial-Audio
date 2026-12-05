@@ -8,6 +8,11 @@
 //!   `retired`. Only the worker frees it: the audio thread never frees memory.
 //! - The worker wakes when `run()` sees the `Serial` control change (unpark),
 //!   and every second to notice hand edits of the settings files (mtime).
+//! - A pending design (headphones before the HRTF tables exist) is replaced
+//!   at once: the worker builds the real one first thing.
+//! - The status file also records the latency the plugin last reported at
+//!   activation (`reported_latency`), so the `spatial-audio` command can tell
+//!   when PipeWire needs a re-activation to read a new latency.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
@@ -60,6 +65,8 @@ pub struct Shared {
     pub retired: AtomicPtr<RenderSet>,
     /// Latest `Serial` control value seen by `run()`.
     pub requested: AtomicU32,
+    /// The latency `activate()` last wrote to the `latency` port (u32::MAX: none yet).
+    pub reported_latency: AtomicU32,
     pub shutdown: AtomicBool,
 }
 
@@ -72,14 +79,15 @@ impl Shared {
             pending: AtomicPtr::new(ptr::null_mut()),
             retired: AtomicPtr::new(ptr::null_mut()),
             requested: AtomicU32::new(serial),
+            reported_latency: AtomicU32::new(u32::MAX),
             shutdown: AtomicBool::new(false),
         }
     }
 }
 
 /// The design for a configuration; a panic while computing it becomes an error.
-pub fn build(kind: Kind, cfg: &Config, rate: u32) -> Result<Arc<Design>, String> {
-    catch_unwind(AssertUnwindSafe(|| design::get(kind, cfg, rate)))
+pub fn build(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Arc<Design>, String> {
+    catch_unwind(AssertUnwindSafe(|| design::get(kind, cfg, rate, allow_slow)))
         .map_err(|e| {
             e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "panic while building the design".to_string())
@@ -87,38 +95,51 @@ pub fn build(kind: Kind, cfg: &Config, rate: u32) -> Result<Arc<Design>, String>
         .and_then(|r| r)
 }
 
-pub fn spawn(shared: Arc<Shared>, built_serial: u32) -> std::io::Result<JoinHandle<()>> {
+pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new().name(format!("spatial-{}", shared.label)).spawn(move || {
-        let mut last_serial = built_serial;
+        let mut last_serial = cfg.serial;
         let mut last_stamps = config::stamps();
+        let mut pending = design.pending;
+        let mut shown = (cfg, design);
+        let mut shown_latency = shared.reported_latency.load(Ordering::Acquire);
         loop {
-            thread::park_timeout(Duration::from_secs(1));
+            if !pending {
+                thread::park_timeout(Duration::from_secs(1));
+            }
             if shared.shutdown.load(Ordering::Acquire) {
                 break;
             }
             unsafe { free(shared.retired.swap(ptr::null_mut(), Ordering::AcqRel)) };
+            let reported = shared.reported_latency.load(Ordering::Acquire);
+            if reported != shown_latency {
+                shown_latency = reported;
+                write_status(&shared, &shown.0, Some(&shown.1), None);
+            }
             let serial = shared.requested.load(Ordering::Acquire);
             let stamps = config::stamps();
-            if serial == last_serial && stamps == last_stamps {
+            if serial == last_serial && stamps == last_stamps && !pending {
                 continue;
             }
+            pending = false;
             last_serial = serial;
             last_stamps = stamps;
             let cfg = Config::load();
-            match build(shared.kind, &cfg, shared.rate) {
+            match build(shared.kind, &cfg, shared.rate, true) {
                 Ok(d) => {
-                    write_status(shared.label, &cfg, Some(&d), None);
-                    let set = RenderSet::boxed(d, cfg.serial, shared.kind.n_in());
+                    write_status(&shared, &cfg, Some(&d), None);
+                    let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
                     unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
+                    shown = (cfg, d);
                 }
-                Err(e) => write_status(shared.label, &cfg, None, Some(&e)),
+                Err(e) => write_status(&shared, &cfg, None, Some(&e)),
             }
         }
     })
 }
 
 /// `$XDG_RUNTIME_DIR/spatial-audio/<label>.status`, replaced atomically.
-pub fn write_status(label: &str, cfg: &Config, d: Option<&Design>, error: Option<&str>) {
+pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Option<&str>) {
+    let label = shared.label;
     let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else { return };
     let dir = std::path::Path::new(&dir).join("spatial-audio");
     let _ = std::fs::create_dir_all(&dir);
@@ -132,6 +153,10 @@ pub fn write_status(label: &str, cfg: &Config, d: Option<&Design>, error: Option
     if let Some(d) = d {
         let live: Vec<&str> = (0..N_POS).filter(|i| d.live >> i & 1 != 0).map(|i| NAMES[i]).collect();
         s += &format!("rendering={}\noutputs={}\nlatency_samples={}\n", d.rendering, live.join(","), d.latency);
+        let r = shared.reported_latency.load(Ordering::Acquire);
+        if r != u32::MAX {
+            s += &format!("reported_latency={r}\n");
+        }
         let imag: Vec<String> = d.imaginary.iter().map(|(a, e)| format!("{a}:{e}")).collect();
         s += &format!("imaginary={}\n", imag.join(","));
     }

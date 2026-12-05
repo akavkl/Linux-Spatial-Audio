@@ -26,7 +26,6 @@
 //! lightly regularised least squares below `MAGLS_HZ`, magnitude least squares
 //! (MagLS) above, then a diffuse-field correction so the renderer's diffuse
 //! response equals the HRTFs'.
-#![allow(dead_code)] // wired into the designs in M4 (headphones)
 
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -134,10 +133,12 @@ pub struct HrtfSet {
     /// Axis frequencies (Hz).
     pub freqs: Vec<f64>,
     /// Measured directions, then fill poles (degrees, azimuth positive left).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub dirs: Vec<(f64, f64)>,
     pub n_measured: usize,
     pub mesh: Mesh,
     /// Solid angle per point (sums to 4 pi).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub area: Vec<f64>,
     /// `[point][ear][freq]`, dB, diffuse-field equalised.
     pub mag_db: Vec<f32>,
@@ -243,7 +244,6 @@ impl BinMap {
 /// a phase-ramp delay. Buffers allocated once per (rate, size).
 pub struct Synth {
     rate: f64,
-    taps: usize,
     fft: Fft,
     map: BinMap,
 }
@@ -254,11 +254,7 @@ impl Synth {
         let mut planner = RealFftPlanner::<f64>::new();
         let fft = Fft::new(&mut planner, n);
         let map = BinMap::new(set, rate, n);
-        Synth { rate, taps, fft, map }
-    }
-
-    pub fn taps(&self) -> usize {
-        self.taps
+        Synth { rate, fft, map }
     }
 
     /// Writes `taps` samples of the filter with magnitude `db` (on the
@@ -609,6 +605,7 @@ pub struct HeadphoneSh {
     /// `[ear][channel][taps]`.
     pub filters: Vec<f32>,
     pub symmetric: bool,
+    pub fit: ShFit,
 }
 
 /// Cholesky solve of the SPD system `a x = b` in place (`a`: n x n, `b`: n x m,
@@ -716,7 +713,7 @@ pub struct ShFit {
 /// 5. Diffuse-field correction of the cut filters (SN3D: the renderer's
 ///    diffuse response is sum |c|^2 / (2n + 1), made equal to the targets'),
 ///    then cut once more.
-pub fn build_headphone_sh(set: &HrtfSet, rate: f64) -> Result<(HeadphoneSh, ShFit), String> {
+pub fn build_headphone_sh(set: &HrtfSet, rate: f64) -> Result<HeadphoneSh, String> {
     use std::f64::consts::{FRAC_PI_2, PI};
     let taps = taps_at(set, rate);
     let nd = (2 * taps).next_power_of_two();
@@ -991,7 +988,7 @@ pub fn build_headphone_sh(set: &HrtfSet, rate: f64) -> Result<(HeadphoneSh, ShFi
         }
     }
     let filters: Vec<f32> = out.iter().map(|&x| x as f32).collect();
-    Ok((HeadphoneSh { taps, filters, symmetric: set.symmetric }, ShFit { passes, magls_db, ls_db }))
+    Ok(HeadphoneSh { taps, filters, symmetric: set.symmetric, fit: ShFit { passes, magls_db, ls_db } })
 }
 
 // In-process caches, keyed by path and modification time (and rate).
@@ -1023,6 +1020,21 @@ pub fn set(path: &str) -> Result<Arc<HrtfSet>, String> {
     Ok(s)
 }
 
+/// The analysed set if it is already cached, without waiting: `None` when it
+/// is not built yet or another thread is building it right now.
+pub fn set_if_cached(path: &str) -> Option<Arc<HrtfSet>> {
+    let m = mtime(path);
+    let c = SETS.try_lock().ok()?;
+    c.iter().find(|(p, t, _)| p == path && *t == m).map(|e| e.2.clone())
+}
+
+/// Headphone SH filters if already cached, without waiting.
+pub fn headphone_sh_if_cached(path: &str, rate: u32) -> Option<Arc<HeadphoneSh>> {
+    let m = mtime(path);
+    let c = SHS.try_lock().ok()?;
+    c.iter().find(|(p, t, r, _)| p == path && *t == m && *r == rate).map(|e| e.3.clone())
+}
+
 /// Headphone SH filters for a SOFA file at a rate (cached).
 pub fn headphone_sh(path: &str, rate: u32) -> Result<Arc<HeadphoneSh>, String> {
     let m = mtime(path);
@@ -1036,7 +1048,7 @@ pub fn headphone_sh(path: &str, rate: u32) -> Result<Arc<HeadphoneSh>, String> {
         }
     }
     let s = set(path)?;
-    let h = Arc::new(build_headphone_sh(&s, rate as f64)?.0);
+    let h = Arc::new(build_headphone_sh(&s, rate as f64)?);
     let mut c = SHS.lock().unwrap_or_else(|e| e.into_inner());
     c.push((path.to_string(), m, rate, h.clone()));
     if c.len() > 4 {
@@ -1187,7 +1199,8 @@ mod tests {
         let Some(s) = kemar() else { return };
         let rate = 48000.0;
         let t0 = Instant::now();
-        let (hp, fit) = build_headphone_sh(&s, rate).unwrap();
+        let hp = build_headphone_sh(&s, rate).unwrap();
+        let fit = hp.fit;
         eprintln!("headphone SH filters at 48 kHz: {} taps, {} MagLS passes, built in {:.0} ms", hp.taps, fit.passes, t0.elapsed().as_secs_f64() * 1e3);
         let taps = hp.taps;
         let nd = (2 * taps).next_power_of_two();
@@ -1276,7 +1289,8 @@ mod tests {
         eprintln!("analysis of {KEMAR}: {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         for rate in [44100.0, 48000.0, 96000.0, 192000.0] {
             let t0 = Instant::now();
-            let (hp, fit) = build_headphone_sh(&s, rate).unwrap();
+            let hp = build_headphone_sh(&s, rate).unwrap();
+            let fit = hp.fit;
             eprintln!(
                 "headphone SH at {rate}: {} taps, {} passes, MagLS band {:.2} dB (LS {:.2}), {:.0} ms",
                 hp.taps, fit.passes, fit.magls_db, fit.ls_db, t0.elapsed().as_secs_f64() * 1e3

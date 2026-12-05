@@ -11,8 +11,17 @@ usage:
   spatial-audio status
   spatial-audio mode [MODE] [--device NAME | --global]
       MODE: auto | headphones | speakers | passthrough
-      Without MODE: show the mode. Default target: the device the Master
-      plays into now.
+  spatial-audio latency [MS] [--device NAME | --global]
+      Added latency for the filter modes (headphones, virtual speakers);
+      0 = none (default). Pass-through is never delayed.
+  spatial-audio hrtf [FILE.sofa] [--device NAME | --global]
+      The HRTF set (default /usr/share/libmysofa/default.sofa).
+  Without a value: show the setting. Default target: the device the Master
+  plays into now.
+
+After a change that alters a plugin's latency, PipeWire only reads it when the
+plugin is activated again: the command then asks the WirePlumber script to
+re-activate the Master (a short gap in the sound).
 """
 import os
 import subprocess
@@ -107,6 +116,39 @@ def poke():
                        capture_output=True, text=True)
     if r.returncode != 0:
         print("note: the WirePlumber script isn't reachable; the change applies within about a second anyway")
+        return False
+    return True
+
+
+def poke_reactivate():
+    subprocess.run(["pw-metadata", "-n", "spatial-audio", "0", "spatial-audio.reactivate", str(time.time())],
+                   capture_output=True, text=True)
+
+
+def settle(serial_before, timeout=15.0):
+    """Wait until both plugins applied the poke (status serial = the new
+    active serial), then re-activate the Master if a plugin's latency now
+    differs from what PipeWire last read."""
+    start = time.time()
+    while time.time() - start < timeout:
+        a = read_kv(ACTIVE)
+        serial = int(a.get("serial", "0") or 0)
+        sts = [read_kv(os.path.join(STATUS_DIR, l + ".status")) for l in ("master", "master_decoder")]
+        sts = [s for s in sts if s]
+        if serial > serial_before and sts and all(s.get("serial") == str(serial) for s in sts):
+            stale = [s for s in sts if "reported_latency" in s and s.get("latency_samples") != s["reported_latency"]]
+            if stale:
+                print("re-activating the Master so PipeWire reads the new latency (a short gap)")
+                poke_reactivate()
+            return
+        time.sleep(0.1)
+    print("note: the plugins didn't confirm the change within %.0f s (see spatial-audio status)" % timeout)
+
+
+def apply_change():
+    before = int(read_kv(ACTIVE).get("serial", "0") or 0)
+    if poke():
+        settle(before)
 
 
 def active_device():
@@ -128,6 +170,7 @@ def cmd_status(_):
         if st:
             print("\n%s: serial %s, mode %s, rendering %s" % (label, st.get("serial"), st.get("mode"), st.get("rendering")))
             print("  outputs:   %s" % st.get("outputs", ""))
+            print("  latency:   %s samples (PipeWire last read %s)" % (st.get("latency_samples", "?"), st.get("reported_latency", "-")))
             if st.get("imaginary"):
                 print("  imaginary: %s" % st["imaginary"])
             for k in ("warning", "error"):
@@ -160,7 +203,36 @@ def cmd_mode(args):
         sys.exit("mode must be one of: %s" % ", ".join(MODES))
     write_setting(dev, "mode", mode)
     print("%s: mode %s" % (dev or "global", mode))
-    poke()
+    apply_change()
+
+
+def cmd_latency(args):
+    dev, args = target_device(args)
+    if not args:
+        print("%s: latency %s ms" % (dev or "global", setting(dev, "latency_ms", "0")))
+        return
+    try:
+        ms = float(args[0])
+    except ValueError:
+        sys.exit("latency must be a number of milliseconds")
+    if not 0.0 <= ms <= 400.0:
+        sys.exit("latency must be between 0 and 400 ms")
+    write_setting(dev, "latency_ms", "%g" % ms)
+    print("%s: latency %g ms" % (dev or "global", ms))
+    apply_change()
+
+
+def cmd_hrtf(args):
+    dev, args = target_device(args)
+    if not args:
+        print("%s: hrtf %s" % (dev or "global", setting(dev, "hrtf", "/usr/share/libmysofa/default.sofa")))
+        return
+    path = os.path.abspath(os.path.expanduser(args[0]))
+    if not os.path.isfile(path):
+        sys.exit("no such file: %s" % path)
+    write_setting(dev, "hrtf", path)
+    print("%s: hrtf %s" % (dev or "global", path))
+    apply_change()
 
 
 def main():
@@ -168,7 +240,7 @@ def main():
     if not args or args[0] in ("-h", "--help"):
         print(__doc__.strip())
         return
-    cmds = {"status": cmd_status, "mode": cmd_mode}
+    cmds = {"status": cmd_status, "mode": cmd_mode, "latency": cmd_latency, "hrtf": cmd_hrtf}
     if args[0] not in cmds:
         sys.exit("unknown command %r; see spatial-audio --help" % args[0])
     cmds[args[0]](args[1:])

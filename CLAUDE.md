@@ -11,7 +11,8 @@ Keep this file current: update it in the same commit as any change it describes,
 - Done: M0 (facts verified on 1.6.12, notes, crate testable from Rust, zero-allocation test harness); M1a (worker + lock-free swap + 20 ms crossfade, config files + `Serial`/`Applied`/`latency` ports, runtime AllRAD + VBAP for any layout, 35 outputs, 1:1 beds, LFE routing, linked soft limiter); M1b (WirePlumber script v2, `spatial-audio` command with `status` and `mode`, PipeWire config for the v2 ports). M1b was installed live on 2026-12-05 from branch `v2`.
 - Done: M2 (convolution engine `engine.rs`, input history, latency option; not installed: no mode uses filters before M4).
 - Done: M3 (libmysofa FFI `mysofa.rs`, rate-independent HRTF model and headphone SH filters `hrtf.rs`, data-oriented `Mesh` in `geometry.rs` used by the speaker hull too; not wired into any design yet).
-- Next: M4 (headphones mode for `master` and `master_decoder`).
+- Done: M4 (headphones mode for `master` and `master_decoder`, cold-start stand-in, latency re-activation through the command and the script; not installed).
+- Next: M5 (virtual speakers + crosstalk cancellation; CLI `angles`, `virtual`, `target`).
 - Every mode still renders as panning (pass-through) until M4 (headphones) and M5 (virtual speakers). Rollback to v1: `git checkout v1.0.1 && python3 generate.py`, then restart the three services.
 
 Decisions made while building M1a (beyond the plan's wording):
@@ -48,6 +49,16 @@ Decisions and facts from M3:
 - Headphone SH filters (64 x 2, ACN/SN3D): fit points = mesh points + a Fibonacci fill grid at the set's median spacing inside the unmeasured cap (292 for KEMAR; with one fill pole the fit blew up 8-20 dB there). Time alignment above an octave around 4 kHz by blending the group delay (not the phase, which overshot to negative group delay); least squares (lambda 1e-4 of the mean diagonal); MagLS from 4 kHz to the band top, alternated with cutting the filters to their length (60 passes; phase from the cut filters), least squares held below 4 kHz and the exact omni-only solution above the band top; diffuse-field correction of the cut filters, twice; mirror-symmetric sets made exactly symmetric. KEMAR at 48 kHz: below 1.5 kHz -16.4 dB error with full ITD, 4-16 kHz mean magnitude error 1.58 dB (least squares alone 5.12), diffuse response within 0.44 dB. Cold build: analysis 0.65 s, SH filters 1.6-1.8 s at any rate (P-core).
 - 192 kHz budget (engine, all inputs busy, per call): 10 ms filters cost 11.7% (scene, 64 x 2) + 6.0% (beds, 35 x 2) of a 128-sample quantum, PipeWire's smallest at 192 kHz (it scales min/max/default quanta with the rate: 32 at 48 kHz is 128 at 192 kHz).
 - DTS Sound Unbound was studied clean-room (`docs/clean-room-dts.md`: techniques only, no code or data). Its fixed-48-kHz resampling is excluded; its reverb room and headphone EQ are not adopted (user, 2026-12-05).
+
+Decisions and facts from M4:
+- Headphones, beds: every non-LFE bed channel gets the HRTF pair of its direction `cfg.angles[i]` (the standard direction unless the headphone device's section overrides it: then it places that virtual speaker; my call). LFE-type channels go to both ears at -6 dB (the existing "front pair at -6 dB" rule), delayed by the filters' 5-sample margin.
+- Headphones, scene: the 64 x 2 SH filters; a mirror-symmetric set (KEMAR) runs 64 filters: channels even in azimuth into A (FL), odd into B (FR), then FL, FR = A + B, A - B (`Design::sum_diff`).
+- A 2-channel device is rendered by its type, never by its channel count: headphones (route/form factor or override) binaural; anything else speakers (FL/FR at their angles, plus virtual speakers in M5).
+- Latency: the filters' 5-sample margin is reported on the `latency` port (plus `latency_ms` if set); the gain path is delayed to match.
+- Cold start: `instantiate` never builds HRTF tables (it runs on PipeWire's main thread). If they aren't cached it renders a stand-in (panning to the front pair, gain path delayed to the final latency, so the latency PipeWire reads is right from the start) and the worker builds the HRTF design at once and crossfades to it.
+- Re-activation: the status file has `latency_samples` (the current design) and `reported_latency` (what PipeWire last read at activation). `spatial-audio mode|latency|hrtf` wait until both plugins applied the change; if the two differ, the command sets `spatial-audio.reactivate` in the "spatial-audio" metadata and the script suspends `master_position` and `master_ambisonics` (`node:send_command ("Suspend")`, as WirePlumber's own suspend-node.lua does); new instances on resume report the new latency. Automatic device switches don't go through the command: the latency is re-read at the next suspend or rate change (the margin is 5 samples; it matters only with `latency_ms` set). Untested live.
+- Output controls (`Applied`, `latency`) are not visible in the node's Props (only `master:Serial` is), so the script cannot read them.
+- Headphones cost (P-core, every input busy, KEMAR 10.4 ms filters): 48 kHz `master` 14 µs per 64-sample call (1.0%), `master_decoder` 19 µs (1.4%); 192 kHz at its smallest quantum (128) 38 µs (5.8%) and 48 µs (7.1%); per 1024 samples at 48 kHz 72 and 128 µs.
 
 ## How it runs (v2, installed)
 

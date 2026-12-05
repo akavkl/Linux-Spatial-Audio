@@ -115,9 +115,9 @@ MAXN = 8192
 
 
 class Inst:
-    def __init__(self, label):
+    def __init__(self, label, rate=None):
         self.d = descs[label]
-        self.h = self.d.contents.instantiate(self.d, RATE)
+        self.h = self.d.contents.instantiate(self.d, rate or RATE)
         assert self.h
         self.n_in = g.NPOS if label == "master" else g.NCH
         self.ins = [(C.c_float * MAXN)() for _ in range(self.n_in)]
@@ -143,7 +143,7 @@ class Inst:
         self.silence(1024)
         start = time.time()
         while int(self.ctrl[1].value) != serial:
-            assert time.time() - start < 10, "serial %d never applied" % serial
+            assert time.time() - start < 60, "serial %d never applied" % serial
             self.run(1024)
             time.sleep(0.002)
         self.run(1024)      # the 20 ms crossfade (960 samples) is over after one more block
@@ -323,6 +323,82 @@ def history_restart_check():
 
 history_restart_check()
 
+# Headphones (M4), through the C interface: a bed's impulse response is a
+# mirror image of its mirror channel's; LFE goes diotic at -6 dB after the
+# filters' 5-sample margin; the scene's channels odd in azimuth reach the two
+# ears with opposite signs, the even ones identically; the response doesn't
+# depend on the block size; the latency port reports the margin. (The filters
+# themselves are checked against the HRTF model in Rust.)
+KEMAR = "/usr/share/libmysofa/default.sofa"
+MARGIN = 5
+
+
+def impulse_response(inst, ch, n, blocks):
+    out = ([], [])
+    pos, k = 0, 0
+    while pos < n:
+        b = min(blocks[k % len(blocks)], n - pos)
+        k += 1
+        inst.silence(b)
+        if pos == 0:
+            inst.ins[ch][0] = 1.0
+        inst.run(b)
+        for e in (0, 1):
+            out[e].extend(inst.outs[e][i] for i in range(b))
+        pos += b
+    for _ in range(48):          # flush (history, partitions)
+        inst.silence(1024)
+        inst.run(1024)
+    return out
+
+
+if os.path.exists(KEMAR):
+    hp = configure(g.STANDARD_LAYOUTS["stereo"], mode="headphones")
+    m = Inst("master")
+    assert int(m.ctrl[2].value) == MARGIN, "stand-in latency %r" % m.ctrl[2].value
+    m.apply(hp)
+    st = open(os.path.join(TMP, "spatial-audio", "master.status")).read()
+    while "while the HRTF tables are built" in st:
+        m.silence(1024); m.run(1024); time.sleep(0.01)
+        st = open(os.path.join(TMP, "spatial-audio", "master.status")).read()
+    for _ in range(4):
+        m.silence(1024); m.run(1024)
+    n = 1024
+    fl = impulse_response(m, g.IDX["FL"], n, [256])
+    fr = impulse_response(m, g.IDX["FR"], n, [256])
+    worst = max(max(abs(a - b) for a, b in zip(fl[0], fr[1])), max(abs(a - b) for a, b in zip(fl[1], fr[0])))
+    assert worst < 4e-6, "FL/FR not mirrored: %g" % worst
+    early = sum(x * x for x in fl[0][:MARGIN]) / sum(x * x for x in fl[0])
+    assert early < 1e-4, "%.1f dB of FL's energy before the margin" % (10 * math.log10(early))
+    for blocks in ([1024], [37, 1000, 1, 64]):
+        other = impulse_response(m, g.IDX["FL"], n, blocks)
+        d = max(abs(a - b) for e in (0, 1) for a, b in zip(other[e], fl[e]))
+        assert d < 1e-6, "block sizes %r change the response by %g" % (blocks, d)
+    lfe = impulse_response(m, g.IDX["LFE"], 64, [64])
+    for e in (0, 1):
+        assert all(abs(x - (0.5 if i == MARGIN else 0.0)) < 1e-7 for i, x in enumerate(lfe[e])), "LFE not diotic"
+    m.free()
+    dec = Inst("master_decoder")
+    dec.apply(hp)
+    st = open(os.path.join(TMP, "spatial-audio", "master_decoder.status")).read()
+    while "while the HRTF tables are built" in st:
+        dec.silence(1024); dec.run(1024); time.sleep(0.01)
+        st = open(os.path.join(TMP, "spatial-audio", "master_decoder.status")).read()
+    for _ in range(4):
+        dec.silence(1024); dec.run(1024)
+    for c in (0, 1, 2, 3, 4, 5, 9, 15, 24, 63):
+        n_ord = int(math.isqrt(c)); m_deg = c - n_ord * n_ord - n_ord
+        l, r = impulse_response(dec, c, 1024, [512])
+        sign = -1.0 if m_deg < 0 else 1.0
+        d = max(abs(b - sign * a) for a, b in zip(l, r))
+        assert d < 1e-6 and max(abs(a) for a in l) > 1e-4, "ACN %d: right != %+g x left (%g)" % (c, sign, d)
+    assert int(dec.ctrl[2].value) == MARGIN
+    dec.free()
+    print("headphones: beds mirrored, block-size independent, LFE diotic -6 dB at %d samples; "
+          "scene parity per ACN channel; latency port %d" % (MARGIN, MARGIN))
+else:
+    print("headphones: skipped (%s missing)" % KEMAR)
+
 # Limiter: everything at full scale on a 7.1 device.
 inst = Inst("master")
 inst.apply(configure(g.STANDARD_LAYOUTS["7.1"]))
@@ -424,6 +500,23 @@ if BENCH:
         for _ in range(reps):
             inst.run(n)
         return (time.perf_counter() - t0) / reps * 1e6 * 1024 / n
+
+    if os.path.exists(KEMAR):
+        print("\nheadphones (KEMAR, every input busy), us per call and share of the call's duration:")
+        for rate in (48000, 192000):
+            for label, n_in in (("master", g.NPOS), ("master_decoder", g.NCH)):
+                inst = Inst(label, rate)
+                inst.apply(configure(g.STANDARD_LAYOUTS["stereo"], mode="headphones"))
+                path = os.path.join(TMP, "spatial-audio", label + ".status")
+                while "while the HRTF tables are built" in open(path).read():
+                    inst.run(1024); time.sleep(0.01)
+                feed(inst, range(n_in))
+                row = []
+                for n in ((1024, 256, 64) if rate == 48000 else (4096, 1024, 128)):
+                    us = bench_n(inst, n, max(200, 200000 // n)) * n / 1024
+                    row.append("n=%d %.0f us (%.1f%%)" % (n, us, 100.0 * us * 1e-6 / (n / rate)))
+                print("  %-15s %6d Hz  %s" % (label, rate, "   ".join(row)))
+                inst.free()
 
     print("\nconvolution engine, us per 1024 samples (every input -> FL and FR, 530 taps):")
     fir_path = os.path.join(TMP, "fir-bench.txt")

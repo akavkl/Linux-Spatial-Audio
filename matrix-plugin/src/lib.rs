@@ -20,6 +20,8 @@ mod engine;
 #[doc(hidden)]
 pub mod ffi; // public only so the Rust tests can call the plugin through its C ABI
 mod geometry;
+#[cfg(test)]
+mod headphone_tests;
 mod hrtf;
 mod kernel;
 mod limiter;
@@ -207,20 +209,22 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
     let n_in = kind.n_in();
     let cfg = Config::load();
     let rate_hz = rate.clamp(1, u32::MAX as c_ulong) as u32;
-    let design = match worker::build(kind, &cfg, rate_hz) {
+    let shared = Arc::new(Shared::new(kind, kind.label(), rate_hz, cfg.serial));
+    // Never builds HRTF tables here (a pending stand-in instead): instantiate
+    // runs on PipeWire's main thread.
+    let design = match worker::build(kind, &cfg, rate_hz, false) {
         Ok(d) => d,
         Err(e) => {
-            worker::write_status(kind.label(), &cfg, None, Some(&e));
+            worker::write_status(&shared, &cfg, None, Some(&e));
             // Fall back to plain stereo so the Master still plays.
-            match worker::build(kind, &Config::from_text("", ""), rate_hz) {
+            match worker::build(kind, &Config::from_text("", ""), rate_hz, false) {
                 Ok(d) => d,
                 Err(_) => return ptr::null_mut(),
             }
         }
     };
-    worker::write_status(kind.label(), &cfg, Some(&design), None);
-    let shared = Arc::new(Shared::new(kind, kind.label(), rate_hz, cfg.serial));
-    let worker = worker::spawn(shared.clone(), cfg.serial).ok();
+    worker::write_status(&shared, &cfg, Some(&design), None);
+    let worker = worker::spawn(shared.clone(), cfg.clone(), design.clone()).ok();
     let worker_thread = worker.as_ref().map(|h| h.thread().clone());
     let rate = rate_hz as f32;
     let inst = Instance {
@@ -258,8 +262,13 @@ unsafe extern "C" fn activate(h: ffi::Handle) {
     s.limiter.reset();
     // filter-graph reads the latency port right after activate.
     let lat = s.ports[s.n_in + N_POS + 2];
+    let latency = unsafe { &*s.current }.design.latency;
     if !lat.is_null() {
-        unsafe { *lat = (&*s.current).design.latency as f32 };
+        unsafe { *lat = latency as f32 };
+    }
+    s.shared.reported_latency.store(latency, Ordering::Release);
+    if let Some(t) = &s.worker_thread {
+        t.unpark();
     }
 }
 
@@ -356,6 +365,15 @@ unsafe fn render_one(
     if let (Some(fir), Some(st)) = (set.design.fir.as_ref(), set.fir.as_mut()) {
         unsafe { st.process(fir, ins, outs, len, hist, after) };
     }
+    if set.design.sum_diff {
+        // Mirror-symmetric headphone filters: FL, FR hold A, B.
+        let (l, r) = unsafe { (std::slice::from_raw_parts_mut(outs[0], len), std::slice::from_raw_parts_mut(outs[1], len)) };
+        for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+            let (x, y) = (*a, *b);
+            *a = x + y;
+            *b = x - y;
+        }
+    }
 }
 
 /// Real-time safe: no allocation, no frees, no locks, no I/O.
@@ -393,11 +411,11 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
 
     let cur = unsafe { &mut *s.current };
     let mut live_mask = cur.design.live;
-    let mut need_hist = cur.design.fir.is_some();
+    let mut need_hist = cur.design.fir.is_some() || cur.design.gain_delay > 0;
     if !s.fading.is_null() {
         let old = unsafe { &*s.fading };
         live_mask |= old.design.live;
-        need_hist |= old.design.fir.is_some();
+        need_hist |= old.design.fir.is_some() || old.design.gain_delay > 0;
     }
     if need_hist && !s.hist_on {
         s.hist.restart();
