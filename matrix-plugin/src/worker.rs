@@ -86,6 +86,8 @@ pub struct Shared {
     pub requested: AtomicU32,
     /// The latency `activate()` last wrote to the `latency` port (u32::MAX: none yet).
     pub reported_latency: AtomicU32,
+    /// Latency the plugin adds on top of its designs' (master_objects' encoder).
+    pub extra_latency: u32,
     /// The beds' headroom target in hundredths of a dB (0 = unity), for the status.
     pub headroom_centi_db: AtomicI32,
     pub shutdown: AtomicBool,
@@ -101,6 +103,7 @@ impl Shared {
             retired: AtomicPtr::new(ptr::null_mut()),
             requested: AtomicU32::new(serial),
             reported_latency: AtomicU32::new(u32::MAX),
+            extra_latency: 0,
             headroom_centi_db: AtomicI32::new(0),
             shutdown: AtomicBool::new(false),
         }
@@ -177,7 +180,7 @@ pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Op
     );
     if let Some(d) = d {
         let live: Vec<&str> = (0..N_POS).filter(|i| d.live >> i & 1 != 0).map(|i| NAMES[i]).collect();
-        s += &format!("rendering={}\noutputs={}\nlatency_samples={}\n", d.rendering, live.join(","), d.latency);
+        s += &format!("rendering={}\noutputs={}\nlatency_samples={}\n", d.rendering, live.join(","), d.latency + shared.extra_latency);
         let r = shared.reported_latency.load(Ordering::Acquire);
         if r != u32::MAX {
             s += &format!("reported_latency={r}\n");

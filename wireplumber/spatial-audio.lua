@@ -8,7 +8,8 @@
 --     ~/.local/state/wireplumber/spatial-audio-active, with a new serial, then
 --     sets each plugin's Serial control so it rebuilds; the plugin reads that
 --     file and the user's ~/.config/spatial-audio/settings.ini;
---   * points Master Ambisonics' output at that device (target.object);
+--   * points Master Ambisonics' and Master Objects' outputs at that device
+--     (target.object);
 --   * on a 16-bit device sets noise-shaped dither (shaped5) and restores the
 --     previous setting when the Master moves on;
 --   * when the spatial-audio command pokes the "spatial-audio" metadata after
@@ -24,9 +25,10 @@ local MASTER_OUT = "master_position.output"
 local SERIAL_CONTROLS = {
   ["master_position"] = "master:Serial",
   ["master_ambisonics"] = "dec:Serial",
+  ["master_objects"] = "obj:Serial",
 }
 -- outputs that must play into the Master's device, outside the Master's chain
-local ROUTED_OUTPUTS = { "master_ambisonics.output" }
+local ROUTED_OUTPUTS = { "master_ambisonics.output", "master_objects.output" }
 local HEADPHONE_FORM_FACTORS = {
   ["headphone"] = true, ["headset"] = true, ["hands-free"] = true, ["handset"] = true,
 }

@@ -137,6 +137,28 @@ impl Instance {
         unsafe { (self.desc.run.unwrap())(self.handle, n as _) };
     }
 
+    /// master_objects: moves the objects (some with Distance on, gliding,
+    /// Doppler), bumping their Commit. A no-op for the other plugins.
+    fn move_objects(&mut self, step: usize) {
+        if self.controls.len() <= 3 {
+            return;
+        }
+        for k in 0..64 {
+            if (step + k) % 3 != 0 {
+                continue;
+            }
+            let c = 3 + 7 * k;
+            let a = (step * 7 + k * 13) as f32;
+            *self.controls[c] = (a * 0.11).sin() * (1.0 + (k % 9) as f32);
+            *self.controls[c + 1] = (a * 0.07).cos() * 2.0;
+            *self.controls[c + 2] = -(a * 0.05).cos() * (1.0 + (k % 5) as f32 * 7.0);
+            *self.controls[c + 3] = 0.5;
+            *self.controls[c + 4] = [0.0, 20.0, 300.0][(step + k) % 3];
+            *self.controls[c + 5] = if (step / 4 + k) % 2 == 0 { 1.0 } else { 0.0 };
+            *self.controls[c + 6] += 1.0;
+        }
+    }
+
     fn applied(&self) -> u32 {
         *self.controls[1] as u32
     }
@@ -220,9 +242,10 @@ fn exercise(label: &str) {
         if let Some(r) = rendering.lines().find(|l| l.starts_with("rendering=headphones") || l.starts_with("rendering=speakers")) {
             eprintln!("{label} serial {serial}: {}", &r[..r.len().min(90)]);
         }
-        for &active in &patterns {
-            for &n in &LENGTHS {
+        for (p, &active) in patterns.iter().enumerate() {
+            for (q, &n) in LENGTHS.iter().enumerate() {
                 inst.fill(active, n);
+                inst.move_objects(k * 100 + p * 10 + q);
                 events += track(|| inst.run(n));
             }
         }
@@ -235,6 +258,7 @@ fn exercise(label: &str) {
 fn run_never_allocates() {
     exercise("master");
     exercise("master_decoder");
+    exercise("master_objects");
 }
 
 #[test]

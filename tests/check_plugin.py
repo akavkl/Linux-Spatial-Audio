@@ -70,7 +70,7 @@ while lib.ladspa_descriptor(i):
     p = lib.ladspa_descriptor(i)
     descs[p.contents.Label.decode()] = p
     i += 1
-assert set(descs) == {"master", "master_decoder"}, descs.keys()
+assert set(descs) == {"master", "master_decoder", "master_objects"}, descs.keys()
 
 AIN, AOUT, CIN, COUT = 0x9, 0xA, 0x5, 0x6
 OUTS = [("Out %s" % n, AOUT) for n in g.NAMES]
@@ -84,6 +84,9 @@ def ports_of(d):
 
 assert ports_of(descs["master"]) == [("In %s" % n, AIN) for n in g.NAMES] + OUTS + CTRL
 assert ports_of(descs["master_decoder"]) == [("ACN %d" % c, AIN) for c in range(g.NCH)] + OUTS + CTRL
+OBJ_CTRL = ["X", "Y", "Z", "Gain", "Ramp", "Distance", "Commit"]
+assert ports_of(descs["master_objects"]) == ([("Object %d" % k, AIN) for k in range(1, 65)] + OUTS + CTRL
+                                             + [("%s %d" % (c, k), CIN) for k in range(1, 65) for c in OBJ_CTRL])
 print("descriptors: labels, port names and kinds OK")
 
 
@@ -125,7 +128,10 @@ class Inst:
         self.n_in = g.NPOS if label == "master" else g.NCH
         self.ins = [(C.c_float * MAXN)() for _ in range(self.n_in)]
         self.outs = [(C.c_float * MAXN)() for _ in range(g.NPOS)]
-        self.ctrl = [C.c_float(0.0) for _ in range(3)]
+        # Serial, Applied, latency, then master_objects' 7 controls per object
+        self.ctrl = [C.c_float(0.0) for _ in range(self.d.contents.PortCount - self.n_in - g.NPOS)]
+        for k in range(64 if label == "master_objects" else 0):
+            self.ctrl[3 + 7 * k + 3].value = 1.0   # gain (the LADSPA default; ports start at what the host sets)
         cp = self.d.contents.connect_port
         for k, b in enumerate(self.ins + self.outs):
             cp(self.h, k, b)
@@ -470,6 +476,40 @@ def headroom_check():
 
 headroom_check()
 
+# Master Objects: a still object (Distance off) is the scene's decoder x its
+# SN3D direction x gain, half the interpolator late; the latency port says so.
+def objects_check():
+    stereo = g.STANDARD_LAYOUTS["stereo"]
+    inst = Inst("master_objects")
+    inst.apply(configure(stereo))
+    half = int(inst.ctrl[2].value)
+    G = g.scene_matrix(set(stereo), {})
+    worst = 0.0
+    for k, (x, y, z, az, el) in enumerate([(-1.0, 0.0, 0.0, 90.0, 0.0), (0.5, 0.5, -0.5, -45.0, 35.26438968), (0.0, 0.0, 2.0, 180.0, 0.0)]):
+        c = 3 + 7 * k
+        for i, v in enumerate((x, y, z, 0.5, 0.0, 0.0)):
+            inst.ctrl[c + i].value = v
+        inst.ctrl[c + 6].value += 1.0
+        for _ in range(4):
+            inst.silence(1024)
+            inst.run(1024)
+        inst.silence(1024)
+        inst.ins[k][0] = 1.0
+        inst.run(1024)
+        Y = g.sh(az, el)
+        for o in (g.IDX["FL"], g.IDX["FR"]):
+            want = [0.0] * 1024
+            want[half] = 0.5 * sum(G[o][ch] * Y[ch] for ch in range(g.NCH))
+            worst = max(worst, max(abs(inst.outs[o][t] - want[t]) for t in range(1024)))
+        inst.ins[k][0] = 0.0
+    assert worst < 1e-5, "objects: off by %g" % worst
+    inst.free()
+    print("objects: still objects = AllRAD x SN3D direction x gain, %d samples late (latency port), max error %.1e"
+          % (half, worst))
+
+
+objects_check()
+
 # Limiter: everything at full scale on a 7.1 device.
 inst = Inst("master")
 inst.apply(configure(g.STANDARD_LAYOUTS["7.1"]))
@@ -590,6 +630,28 @@ if BENCH:
                     row.append("n=%d %.0f us (%.1f%%)" % (n, us, 100.0 * us * 1e-6 / (n / rate)))
                 print("  %-15s %6d Hz  %s" % (label, rate, "   ".join(row)))
                 inst.free()
+
+    print("\nmaster_objects: 64 objects busy, Distance on, all moving (stereo device), us per call and share of the call:")
+    for mode in ("passthrough", "headphones"):
+        for rate in (48000, 192000):
+            inst = Inst("master_objects", rate)
+            inst.apply(configure(g.STANDARD_LAYOUTS["stereo"], mode=mode))
+            path = os.path.join(TMP, "spatial-audio", "master_objects.status")
+            while "while the HRTF tables are built" in open(path).read():
+                inst.run(1024); time.sleep(0.01)
+            for k in range(64):
+                c = 3 + 7 * k
+                vals = (math.sin(k) * 20.0, math.cos(k * 0.7) * 5.0, -math.cos(k) * 30.0, 0.5, 60000.0, 1.0)
+                for i, v in enumerate(vals):
+                    inst.ctrl[c + i].value = v
+                inst.ctrl[c + 6].value += 1.0
+            feed(inst, range(64))
+            row = []
+            for n in ((1024, 256, 64) if rate == 48000 else (4096, 1024, 128)):
+                us = bench_n(inst, n, max(200, 100000 // n)) * n / 1024
+                row.append("n=%d %.0f us (%.1f%%)" % (n, us, 100.0 * us * 1e-6 / (n / rate)))
+            print("  %-11s %6d Hz  %s" % (mode, rate, "   ".join(row)))
+            inst.free()
 
     print("\nconvolution engine, us per 1024 samples (every input -> FL and FR, 530 taps):")
     fir_path = os.path.join(TMP, "fir-bench.txt")

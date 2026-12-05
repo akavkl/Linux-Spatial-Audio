@@ -59,6 +59,10 @@ pub struct Config {
     /// Hidden, for tests: no beds headroom (gain matrices measured one input
     /// at a time would otherwise see all recently fed inputs as playing).
     pub test_no_headroom: bool,
+    /// Master Objects: the farthest distance the delay lines hold (m; applies
+    /// to the next plugin instance) and where the distance level starts to fall.
+    pub object_max_distance: f64,
+    pub object_min_distance: f64,
     /// Problems found while reading (unknown keys or values), for the status file.
     pub warnings: Vec<String>,
 }
@@ -135,6 +139,8 @@ impl Config {
             test_fir: String::new(),
             test_virtual_out: false,
             test_no_headroom: false,
+            object_max_distance: 100.0,
+            object_min_distance: 1.0,
             warnings: Vec::new(),
         };
         let mut device_type = "speakers".to_string();
@@ -187,6 +193,8 @@ impl Config {
                     "test_fir" => c.test_fir = v.clone(),
                     "test_virtual_out" => c.test_virtual_out = v == "1" || v == "true",
                     "test_no_headroom" => c.test_no_headroom = v == "1" || v == "true",
+                    "object_max_distance" => c.object_max_distance = v.parse::<f64>().unwrap_or(100.0).clamp(0.0, 1000.0),
+                    "object_min_distance" => c.object_min_distance = v.parse::<f64>().unwrap_or(1.0).clamp(0.01, 100.0),
                     _ => c.warnings.push(format!("unknown setting {k:?}")),
                 }
             }

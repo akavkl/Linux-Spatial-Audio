@@ -17,7 +17,10 @@ pub const HINT_BOUNDED_BELOW: c_int = 0x1;
 pub const HINT_BOUNDED_ABOVE: c_int = 0x2;
 pub const HINT_INTEGER: c_int = 0x20;
 pub const HINT_DEFAULT_0: c_int = 0x200;
+pub const HINT_DEFAULT_1: c_int = 0x240;
+pub const HINT_TOGGLED: c_int = 0x4;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct PortRangeHint {
     pub hint_descriptor: c_int,

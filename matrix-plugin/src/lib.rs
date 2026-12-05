@@ -27,6 +27,7 @@ mod hrtf;
 mod kernel;
 mod limiter;
 mod mysofa;
+mod objects;
 mod positions;
 mod sh;
 mod virt;
@@ -59,9 +60,22 @@ const GLIDE_S: f32 = 0.5;
 /// delayed gain-path inputs).
 pub(crate) const CHUNK: usize = 1024;
 
-impl Kind {
-    fn from_data(data: *mut c_void) -> Kind {
-        if data as usize == 1 { Kind::Decoder } else { Kind::Master }
+/// The three plugins in this library. `master_objects` renders its scene
+/// with the scene's designs (`Kind::Decoder`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PluginKind {
+    Master,
+    Decoder,
+    Objects,
+}
+
+impl PluginKind {
+    fn from_data(data: *mut c_void) -> PluginKind {
+        match data as usize {
+            1 => PluginKind::Decoder,
+            2 => PluginKind::Objects,
+            _ => PluginKind::Master,
+        }
     }
 
     fn data(self) -> *mut c_void {
@@ -70,16 +84,37 @@ impl Kind {
 
     fn label(self) -> &'static str {
         match self {
-            Kind::Master => "master",
-            Kind::Decoder => "master_decoder",
+            PluginKind::Master => "master",
+            PluginKind::Decoder => "master_decoder",
+            PluginKind::Objects => "master_objects",
+        }
+    }
+
+    fn design(self) -> Kind {
+        match self {
+            PluginKind::Master => Kind::Master,
+            PluginKind::Decoder | PluginKind::Objects => Kind::Decoder,
+        }
+    }
+
+    fn n_in(self) -> usize {
+        match self {
+            PluginKind::Objects => objects::MAX_OBJECTS,
+            k => k.design().n_in(),
         }
     }
 
     fn inputs(self) -> Vec<String> {
         match self {
-            Kind::Master => NAMES.iter().map(|s| format!("In {s}")).collect(),
-            Kind::Decoder => (0..sh::NCH).map(|c| format!("ACN {c}")).collect(),
+            PluginKind::Master => NAMES.iter().map(|s| format!("In {s}")).collect(),
+            PluginKind::Decoder => (0..sh::NCH).map(|c| format!("ACN {c}")).collect(),
+            PluginKind::Objects => (1..=objects::MAX_OBJECTS).map(|k| format!("Object {k}")).collect(),
         }
+    }
+
+    /// Control ports after Serial, Applied, latency.
+    fn extra_controls(self) -> usize {
+        if self == PluginKind::Objects { objects::MAX_OBJECTS * objects::CONTROLS } else { 0 }
     }
 }
 
@@ -100,10 +135,11 @@ struct Plugin {
 unsafe impl Send for Plugin {}
 unsafe impl Sync for Plugin {}
 
-fn build(kind: Kind) -> Plugin {
+fn build(kind: PluginKind) -> Plugin {
     let (id, name) = match kind {
-        Kind::Master => (1, "Master: channel beds -> the device's speakers"),
-        Kind::Decoder => (2, "Master Ambisonics: 7th-order scene -> the device's speakers"),
+        PluginKind::Master => (1, "Master: channel beds -> the device's speakers"),
+        PluginKind::Decoder => (2, "Master Ambisonics: 7th-order scene -> the device's speakers"),
+        PluginKind::Objects => (3, "Master Objects: positioned mono objects -> 7th-order scene -> the device's speakers"),
     };
     let strings: Vec<CString> = [kind.label(), name, "Linux Spatial Audio (generate.py)", "None"]
         .iter()
@@ -133,6 +169,25 @@ fn build(kind: Kind) -> Plugin {
     add("Serial".into(), ffi::PORT_INPUT | ffi::PORT_CONTROL, serial_hint);
     add("Applied".into(), ffi::PORT_OUTPUT | ffi::PORT_CONTROL, no_hint());
     add("latency".into(), ffi::PORT_OUTPUT | ffi::PORT_CONTROL, no_hint());
+    if kind == PluginKind::Objects {
+        let bounded = |lo: f32, hi: f32, d: c_int| ffi::PortRangeHint {
+            hint_descriptor: ffi::HINT_BOUNDED_BELOW | ffi::HINT_BOUNDED_ABOVE | d,
+            lower_bound: lo,
+            upper_bound: hi,
+        };
+        for k in 1..=objects::MAX_OBJECTS {
+            for (c, name) in objects::CONTROL_NAMES.iter().enumerate() {
+                let h = match c {
+                    0..=2 => bounded(-10_000.0, 10_000.0, ffi::HINT_DEFAULT_0), // metres
+                    3 => bounded(0.0, 16.0, ffi::HINT_DEFAULT_1),              // gain
+                    4 => bounded(0.0, 60_000.0, ffi::HINT_DEFAULT_0),          // ramp, ms
+                    5 => bounded(0.0, 1.0, ffi::HINT_TOGGLED | ffi::HINT_DEFAULT_0),
+                    _ => serial_hint,                                          // commit
+                };
+                add(format!("{name} {k}"), ffi::PORT_INPUT | ffi::PORT_CONTROL, h);
+            }
+        }
+    }
     let name_ptrs: Vec<*const c_char> = port_names.iter().map(|s| s.as_ptr()).collect();
 
     let desc = ffi::Descriptor {
@@ -166,11 +221,11 @@ fn build(kind: Kind) -> Plugin {
     }
 }
 
-static PLUGINS: OnceLock<[Plugin; 2]> = OnceLock::new();
+static PLUGINS: OnceLock<[Plugin; 3]> = OnceLock::new();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const ffi::Descriptor {
-    let plugins = PLUGINS.get_or_init(|| [build(Kind::Master), build(Kind::Decoder)]);
+    let plugins = PLUGINS.get_or_init(|| [build(PluginKind::Master), build(PluginKind::Decoder), build(PluginKind::Objects)]);
     plugins.get(index as usize).map_or(ptr::null(), |p| &p.desc)
 }
 
@@ -203,6 +258,11 @@ struct Instance {
     hist_on: bool,
     last_serial: f32,
     limiter: Limiter,
+    /// `master_objects`: the objects' state, the encoded scene (NCH x MAX_N),
+    /// and the latency the encoder adds (half the interpolator).
+    objects: Option<Box<objects::Objects>>,
+    scene: Vec<f32>,
+    extra_latency: u32,
     /// Beds' headroom: on for `master` only (its inputs are independent
     /// channels; the scene's are not). Samples since each input last carried
     /// signal, the current gain, its target and per-sample step, and what the
@@ -224,11 +284,17 @@ impl Instance {
 }
 
 unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) -> ffi::Handle {
-    let kind = Kind::from_data(unsafe { (*desc).implementation_data });
-    let n_in = kind.n_in();
+    let plugin = PluginKind::from_data(unsafe { (*desc).implementation_data });
+    let kind = plugin.design();
+    let n_in = plugin.n_in();
     let cfg = Config::load();
     let rate_hz = rate.clamp(1, u32::MAX as c_ulong) as u32;
-    let shared = Arc::new(Shared::new(kind, kind.label(), rate_hz, cfg.serial));
+    let objs = (plugin == PluginKind::Objects)
+        .then(|| Box::new(objects::Objects::new(rate_hz as f64, cfg.object_max_distance, cfg.object_min_distance)));
+    let extra_latency = objs.as_ref().map_or(0, |o| o.latency() as u32);
+    let mut sh = Shared::new(kind, plugin.label(), rate_hz, cfg.serial);
+    sh.extra_latency = extra_latency;
+    let shared = Arc::new(sh);
     // Never builds HRTF tables here (a pending stand-in instead): instantiate
     // runs on PipeWire's main thread.
     let design = match worker::build(kind, &cfg, rate_hz, false) {
@@ -248,7 +314,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
     let rate = rate_hz as f32;
     let inst = Instance {
         n_in,
-        ports: vec![ptr::null_mut(); n_in + N_POS + 3],
+        ports: vec![ptr::null_mut(); n_in + N_POS + 3 + plugin.extra_controls()],
         ins: vec![ptr::null(); n_in],
         outs: vec![ptr::null_mut(); N_POS],
         tile: kernel::select(),
@@ -265,7 +331,10 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         hist_on: false,
         last_serial: cfg.serial as f32,
         limiter: Limiter::new(rate),
-        headroom: kind == Kind::Master,
+        scene: if objs.is_some() { vec![0.0; sh::NCH * engine::MAX_N] } else { Vec::new() },
+        objects: objs,
+        extra_latency,
+        headroom: plugin == PluginKind::Master,
         quiet: [u32::MAX; 64],
         hold: (HOLD_S * rate) as u32,
         glide: (GLIDE_S * rate).max(1.0),
@@ -289,7 +358,7 @@ unsafe extern "C" fn activate(h: ffi::Handle) {
     s.limiter.reset();
     // filter-graph reads the latency port right after activate.
     let lat = s.ports[s.n_in + N_POS + 2];
-    let latency = unsafe { &*s.current }.design.latency;
+    let latency = unsafe { &*s.current }.design.latency + s.extra_latency;
     if !lat.is_null() {
         unsafe { *lat = latency as f32 };
     }
@@ -459,6 +528,10 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         }
     }
 
+    if let Some(o) = s.objects.as_mut() {
+        unsafe { o.read_controls(&s.ports[n_in + N_POS + 3..]) };
+    }
+
     let cur = unsafe { &mut *s.current };
     let mut live_mask = cur.design.live;
     let mut need_hist = cur.design.fir.is_some() || cur.design.gain_delay > 0;
@@ -480,6 +553,17 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         for i in 0..n_in {
             ins_sub[i] = unsafe { s.ins[i].add(done) };
         }
+        // master_objects: the objects become the scene, which is the input from here on.
+        if let Some(o) = s.objects.as_mut() {
+            let mut sc = [ptr::null_mut::<f32>(); 64];
+            for (c, p) in sc.iter_mut().enumerate().take(sh::NCH) {
+                *p = unsafe { s.scene.as_mut_ptr().add(c * engine::MAX_N) };
+            }
+            unsafe { o.encode(&ins_sub[..n_in], &sc[..sh::NCH], sub) };
+            for c in 0..sh::NCH {
+                ins_sub[c] = sc[c];
+            }
+        }
         let active = unsafe { kernel::active_mask(&ins_sub[..n_in], sub) };
         for (i, q) in s.quiet.iter_mut().enumerate().take(n_in) {
             *q = if active >> i & 1 != 0 { 0 } else { q.saturating_add(sub as u32) };
@@ -491,11 +575,11 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         while t < sub {
             let len = (sub - t).min(CHUNK);
             let after = sub - t - len;
-            let at = done + t;
+            let at = done + t; // in the plugin's buffers
             let mut ins_at = [ptr::null::<f32>(); 64];
             let mut outs_at = [ptr::null_mut::<f32>(); N_POS];
             for i in 0..n_in {
-                ins_at[i] = unsafe { s.ins[i].add(at) };
+                ins_at[i] = unsafe { ins_sub[i].add(t) };
             }
             for o in 0..N_POS {
                 outs_at[o] = unsafe { s.outs[o].add(at) };
@@ -543,7 +627,7 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
 
     unsafe {
         *s.ports[n_in + N_POS + 1] = cur.serial as f32;
-        *s.ports[n_in + N_POS + 2] = cur.design.latency as f32;
+        *s.ports[n_in + N_POS + 2] = (cur.design.latency + s.extra_latency) as f32;
     }
 }
 
