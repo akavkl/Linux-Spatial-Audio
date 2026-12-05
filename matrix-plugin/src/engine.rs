@@ -170,6 +170,48 @@ impl Fir {
 
 /// Input history of an instance: the last RING samples of every input. Silent
 /// channels stop being written once their history is all zeros.
+/// Where the engine reads past input from when it primes: the instance's
+/// input history, or signals mixed from it (virtual speaker feeds).
+pub trait Windows {
+    /// Copies the `dst.len()` samples of channel `c` that end `back` samples
+    /// before now into `dst`.
+    fn copy_window(&self, c: usize, back: usize, dst: &mut [f32]);
+}
+
+impl Windows for History {
+    fn copy_window(&self, c: usize, back: usize, dst: &mut [f32]) {
+        History::copy_window(self, c, back, dst)
+    }
+}
+
+/// Signals mixed from the input history on demand: channel k is
+/// sum over inputs i of `gains[k][i]` x input i (virtual speaker feeds).
+/// Inputs silent over the window are skipped. `scratch` holds at least the
+/// longest window the engine copies (2 x MAX_B).
+pub struct Mixed<'a> {
+    pub hist: &'a History,
+    pub gains: &'a [f32],
+    pub n_in: usize,
+    pub scratch: &'a std::cell::RefCell<Vec<f32>>,
+}
+
+impl Windows for Mixed<'_> {
+    fn copy_window(&self, k: usize, back: usize, dst: &mut [f32]) {
+        dst.iter_mut().for_each(|x| *x = 0.0);
+        let mut s = self.scratch.borrow_mut();
+        let tmp = &mut s[..dst.len()];
+        for (i, &g) in self.gains[k * self.n_in..(k + 1) * self.n_in].iter().enumerate() {
+            if g == 0.0 || self.hist.is_silent(i, back, dst.len()) {
+                continue;
+            }
+            self.hist.copy_window(i, back, tmp);
+            for (d, &x) in dst.iter_mut().zip(tmp.iter()) {
+                *d += g * x;
+            }
+        }
+    }
+}
+
 pub struct History {
     data: Vec<f32>,
     zero_run: Vec<usize>,
@@ -182,6 +224,12 @@ pub struct History {
 impl History {
     pub fn new(n_ch: usize) -> History {
         History { data: vec![0.0; n_ch * RING], zero_run: vec![RING; n_ch], pos: 0, filled: RING }
+    }
+
+    /// True when channel `c` is silent over the `len` samples ending `back`
+    /// samples before now (its trailing run of pushed zeros covers them).
+    pub fn is_silent(&self, c: usize, back: usize, len: usize) -> bool {
+        self.zero_run[c] >= back + len
     }
 
     /// Starts over after pushes were paused: everything before the next push
@@ -329,7 +377,7 @@ impl State {
 
     /// Spectrum of input i's 2B window ending `back` samples before now, from
     /// the history, stored as delay-line slot `slot` (or `cur` if None).
-    fn prime_window(&mut self, fir: &Fir, hist: &History, i: usize, back: usize, slot: Option<usize>) {
+    fn prime_window<W: Windows + ?Sized>(&mut self, fir: &Fir, hist: &W, i: usize, back: usize, slot: Option<usize>) {
         let lv = &fir.levels[self.level];
         let b = lv.b;
         hist.copy_window(fir.inputs[i], back, &mut self.time[..2 * b]);
@@ -354,7 +402,7 @@ impl State {
 
     /// Rebuilds the state for `level` at a block boundary that lies `back`
     /// samples before the end of the history.
-    fn prime(&mut self, fir: &Fir, hist: &History, level: usize, back: usize) {
+    fn prime<W: Windows + ?Sized>(&mut self, fir: &Fir, hist: &W, level: usize, back: usize) {
         self.level = level;
         let lv = &fir.levels[level];
         let (b, parts) = (lv.b, lv.parts);
@@ -512,7 +560,7 @@ impl State {
     ///
     /// # Safety
     /// Every `ins[c]` / `outs[c]` for the filter's channels must be valid for `n` samples.
-    pub unsafe fn process(&mut self, fir: &Fir, ins: &[*const f32], outs: &[*mut f32], n: usize, hist: &History, after: usize) {
+    pub unsafe fn process<W: Windows + ?Sized>(&mut self, fir: &Fir, ins: &[*const f32], outs: &[*mut f32], n: usize, hist: &W, after: usize) {
         // Block size follows the caller's block size (zero-latency only).
         if fir.timing == Timing::ZeroLatency {
             let want = fir.level_for(n);

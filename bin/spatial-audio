@@ -16,6 +16,16 @@ usage:
       0 = none (default). Pass-through is never delayed.
   spatial-audio hrtf [FILE.sofa] [--device NAME | --global]
       The HRTF set (default /usr/share/libmysofa/default.sofa).
+  spatial-audio angles [NAME:AZ[:EL],...] [--device NAME | --global]
+      Where the device's speakers are (degrees; azimuth positive to the left),
+      e.g. FL:25,FR:-25 for a soundbar's real spread; also places virtual
+      speakers. "standard" clears the overrides.
+  spatial-audio virtual [auto | none | NAME,...] [--device NAME | --global]
+      Speakers mode: which directions become virtual speakers (auto: the
+      target layout's directions the device can't cover).
+  spatial-audio target [LAYOUT | NAME,...] [--device NAME | --global]
+      The layout speakers mode completes with virtual speakers (default
+      7.1.4; also 5.1, 7.1, 5.1.2, 5.1.4, 7.1.2, 9.1.6, or a list).
   Without a value: show the setting. Default target: the device the Master
   plays into now.
 
@@ -34,6 +44,20 @@ SETTINGS = os.environ.get("SPATIAL_AUDIO_SETTINGS", os.path.join(HOME, ".config/
 ACTIVE = os.environ.get("SPATIAL_AUDIO_CONFIG", os.path.join(HOME, ".local/state/wireplumber/spatial-audio-active"))
 STATUS_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "spatial-audio")
 MODES = ("auto", "headphones", "speakers", "passthrough")
+POSITIONS = ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR', 'FLC', 'FRC', 'RC', 'RL', 'RR', 'TC', 'TFL', 'TFC', 'TFR', 'TRL', 'TRC', 'TRR', 'RLC', 'RRC', 'FLW', 'FRW', 'LFE2', 'FLH', 'FCH', 'FRH', 'TFLC', 'TFRC', 'TSL', 'TSR', 'LLFE', 'RLFE', 'BC', 'BLC', 'BRC']
+LAYOUTS = ("5.1", "7.1", "5.1.2", "5.1.4", "7.1.2", "7.1.4", "9.1.6")
+
+
+def position_list(s):
+    """Upper-cased position names of a comma list, or exit with the bad one."""
+    out = []
+    for x in (y.strip() for y in s.split(",")):
+        if not x:
+            continue
+        if x.upper() not in POSITIONS:
+            sys.exit("unknown position %r; positions: %s" % (x, " ".join(POSITIONS)))
+        out.append(x.upper())
+    return out
 
 
 def read_kv(path):
@@ -258,12 +282,69 @@ def cmd_hrtf(args):
     apply_change()
 
 
+def cmd_angles(args):
+    dev, args = target_device(args)
+    if not args:
+        print("%s: angles %s" % (dev or "global", setting(dev, "angles", "standard") or "standard"))
+        return
+    if args[0] == "standard":
+        write_setting(dev, "angles", "")
+        print("%s: angles standard" % (dev or "global"))
+        apply_change()
+        return
+    items = []
+    for item in " ".join(args).split(","):
+        parts = [x.strip() for x in item.split(":")]
+        if not parts[0]:
+            continue
+        if len(parts) not in (2, 3):
+            sys.exit("angles: expected NAME:AZ[:EL], got %r" % item.strip())
+        name = position_list(parts[0])[0]
+        try:
+            nums = [float(x) for x in parts[1:]]
+        except ValueError:
+            sys.exit("angles: %r is not a number" % item.strip())
+        if not -180.0 <= nums[0] <= 360.0 or (len(nums) > 1 and not -90.0 <= nums[1] <= 90.0):
+            sys.exit("angles: %r out of range" % item.strip())
+        items.append(":".join([name] + ["%g" % x for x in nums]))
+    write_setting(dev, "angles", ", ".join(items))
+    print("%s: angles %s" % (dev or "global", ", ".join(items)))
+    apply_change()
+
+
+def cmd_virtual(args):
+    dev, args = target_device(args)
+    if not args:
+        print("%s: virtual %s" % (dev or "global", setting(dev, "virtual", "auto")))
+        return
+    value = " ".join(args).strip()
+    if value not in ("auto", "none"):
+        value = ",".join(position_list(value))
+    write_setting(dev, "virtual", value)
+    print("%s: virtual %s" % (dev or "global", value))
+    apply_change()
+
+
+def cmd_target(args):
+    dev, args = target_device(args)
+    if not args:
+        print("%s: target %s" % (dev or "global", setting(dev, "target", "7.1.4")))
+        return
+    value = " ".join(args).strip()
+    if value not in LAYOUTS:
+        value = ",".join(position_list(value))
+    write_setting(dev, "target", value)
+    print("%s: target %s" % (dev or "global", value))
+    apply_change()
+
+
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
         print(__doc__.strip())
         return
-    cmds = {"status": cmd_status, "mode": cmd_mode, "latency": cmd_latency, "hrtf": cmd_hrtf}
+    cmds = {"status": cmd_status, "mode": cmd_mode, "latency": cmd_latency, "hrtf": cmd_hrtf,
+            "angles": cmd_angles, "virtual": cmd_virtual, "target": cmd_target}
     if args[0] not in cmds:
         sys.exit("unknown command %r; see spatial-audio --help" % args[0])
     cmds[args[0]](args[1:])

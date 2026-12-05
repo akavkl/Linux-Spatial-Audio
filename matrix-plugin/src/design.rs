@@ -23,6 +23,8 @@ use crate::config::{Config, Mode};
 use crate::hrtf;
 use crate::engine::{self, Fir, Pair, Timing};
 use crate::geometry::Hull;
+use crate::virt::{self, Virtualization};
+use crate::ctc;
 use crate::positions::{IS_LFE, NAMES, N_POS, ZERO};
 use crate::sh::{self, NCH, ORDER};
 
@@ -62,6 +64,10 @@ pub struct Design {
     /// A stand-in (panning with the final latency) while the HRTF tables are
     /// built: the worker builds the real design at once.
     pub pending: bool,
+    /// Speakers mode with virtual speakers: the inputs are mixed into one feed
+    /// per virtual speaker (`gains`, `[V][n_in]`), and the filters run on the
+    /// feeds (filter input k = feed k).
+    pub feeds: Option<Feeds>,
     /// What is actually rendered, for the status file.
     pub rendering: String,
     pub imaginary: Vec<(f64, f64)>,
@@ -69,6 +75,13 @@ pub struct Design {
 
 /// The device's real speakers (not LFE) in enum order; FL/FR if it has none
 /// (a MONO or AUX-only device: PipeWire's channel mixer folds them).
+pub struct Feeds {
+    /// Position index of each virtual speaker.
+    pub virt: Vec<usize>,
+    /// `[V][n_in]`.
+    pub gains: Vec<f32>,
+}
+
 pub fn speakers(cfg: &Config) -> Vec<usize> {
     let real: Vec<usize> = (0..N_POS).filter(|&i| cfg.positions >> i & 1 != 0 && !IS_LFE[i]).collect();
     if real.is_empty() { vec![0, 1] } else { real }
@@ -84,9 +97,20 @@ fn clean(x: f64) -> f64 {
 
 /// Beds: gains `[N_POS outputs][N_POS inputs]`.
 pub fn bed_matrix(cfg: &Config) -> (Vec<f64>, Vec<(f64, f64)>) {
+    let (g, _, imag) = bed_matrix_v(cfg, &Virtualization { virt: vec![], pairs: vec![], dropped: vec![] });
+    (g, imag)
+}
+
+/// Beds over the device's speakers plus virtual ones: gains to the real
+/// outputs `[N_POS][N_POS]`, gains to the virtual feeds `[V][N_POS]`.
+/// Virtual targets without a pair are imaginary speakers.
+pub fn bed_matrix_v(cfg: &Config, v: &Virtualization) -> (Vec<f64>, Vec<f64>, Vec<(f64, f64)>) {
     let real = speakers(cfg);
-    let dirs: Vec<(f64, f64)> = real.iter().map(|&i| cfg.angles[i]).collect();
-    let hull = Hull::new(&dirs);
+    let n_real = real.len();
+    let dirs: Vec<(f64, f64)> = real.iter().chain(&v.virt).map(|&i| cfg.angles[i]).collect();
+    let extra: Vec<(f64, f64)> = v.dropped.iter().map(|&i| cfg.angles[i]).collect();
+    let hull = Hull::with_imaginary(&dirs, &extra);
+    let mut gv = vec![0.0; v.virt.len() * N_POS];
     let lfe_outs = lfe_outputs(cfg);
     let lfe_g = 10f64.powf(cfg.lfe_gain_db / 20.0);
     let lfe_main = NAMES.iter().position(|n| *n == "LFE").unwrap();
@@ -109,21 +133,26 @@ pub fn bed_matrix(cfg: &Config) -> (Vec<f64>, Vec<(f64, f64)>) {
             }
         } else if real.contains(&i) {
             set(i, i, 1.0);
+        } else if let Some(k) = v.virt.iter().position(|&x| x == i) {
+            gv[k * N_POS + i] = 1.0;
         } else {
             // Unmatched beds are panned from their standard direction.
             let p = hull.pan(crate::positions::AZ[i], crate::positions::EL[i]);
-            for (&r, &v) in real.iter().zip(&p) {
-                set(r, i, clean(v));
+            for (&r, &x) in real.iter().zip(&p) {
+                set(r, i, clean(x));
+            }
+            for k in 0..v.virt.len() {
+                gv[k * N_POS + i] = clean(p[n_real + k]);
             }
         }
     }
-    (g, hull.imag)
+    (g, gv, hull.imag)
 }
 
 /// AllRAD (max-rE) decoder: one row per real speaker, energy-normalised so the
 /// mean output energy over the sphere is 1.
-fn allrad_decoder(dirs: &[(f64, f64)]) -> (Vec<[f64; NCH]>, Vec<(f64, f64)>) {
-    let hull = Hull::new(dirs);
+fn allrad_decoder(dirs: &[(f64, f64)], extra_imag: &[(f64, f64)]) -> (Vec<[f64; NCH]>, Vec<(f64, f64)>) {
+    let hull = Hull::with_imaginary(dirs, extra_imag);
     let grid = sh::sphere_grid(2 * ORDER + 7);
     let a = sh::max_re_weights();
     let mut d = vec![[0.0; NCH]; dirs.len()];
@@ -165,16 +194,30 @@ fn allrad_decoder(dirs: &[(f64, f64)]) -> (Vec<[f64; NCH]>, Vec<(f64, f64)>) {
 
 /// Scene: gains `[N_POS outputs][NCH inputs]`; LFE outputs stay silent.
 pub fn scene_matrix(cfg: &Config) -> (Vec<f64>, Vec<(f64, f64)>) {
+    let (g, _, imag) = scene_matrix_v(cfg, &Virtualization { virt: vec![], pairs: vec![], dropped: vec![] });
+    (g, imag)
+}
+
+/// The scene by AllRAD over the device's speakers plus virtual ones: gains
+/// to the real outputs `[N_POS][NCH]`, to the virtual feeds `[V][NCH]`.
+pub fn scene_matrix_v(cfg: &Config, v: &Virtualization) -> (Vec<f64>, Vec<f64>, Vec<(f64, f64)>) {
     let real = speakers(cfg);
-    let dirs: Vec<(f64, f64)> = real.iter().map(|&i| cfg.angles[i]).collect();
-    let (d, imag) = allrad_decoder(&dirs);
+    let dirs: Vec<(f64, f64)> = real.iter().chain(&v.virt).map(|&i| cfg.angles[i]).collect();
+    let extra: Vec<(f64, f64)> = v.dropped.iter().map(|&i| cfg.angles[i]).collect();
+    let (d, imag) = allrad_decoder(&dirs, &extra);
     let mut g = vec![0.0; N_POS * NCH];
     for (&r, row) in real.iter().zip(&d) {
         for c in 0..NCH {
             g[r * NCH + c] = clean(row[c]);
         }
     }
-    (g, imag)
+    let mut gv = vec![0.0; v.virt.len() * NCH];
+    for (k, row) in d[real.len()..].iter().enumerate() {
+        for c in 0..NCH {
+            gv[k * NCH + c] = clean(row[c]);
+        }
+    }
+    (g, gv, imag)
 }
 
 /// The block size with the least work per sample for these filters: FFT work
@@ -323,6 +366,7 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
         latency: (MARGIN + d) as u32,
         sum_diff,
         pending: false,
+        feeds: None,
         rendering: format!("headphones: {what} from {} ({:?}, blocks up to {b_max})", cfg.hrtf, timing),
         imaginary: Vec::new(),
     })
@@ -346,6 +390,7 @@ fn stand_in(kind: Kind, cfg: &Config, rate: u32) -> Design {
         latency: d as u32,
         sum_diff: false,
         pending: true,
+        feeds: None,
         rendering: "headphones: panning while the HRTF tables are built".to_string(),
         imaginary,
     }
@@ -355,6 +400,9 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
     if cfg.mode == Mode::Headphones && cfg.test_fir.is_empty() {
         return headphones(kind, cfg, rate, allow_slow);
     }
+    if cfg.mode == Mode::Speakers && cfg.test_fir.is_empty() {
+        return speakers_mode(kind, cfg, rate, allow_slow);
+    }
     let (g, imaginary) = match kind {
         Kind::Master => bed_matrix(cfg),
         Kind::Decoder => scene_matrix(cfg),
@@ -363,7 +411,7 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
     if kind == Kind::Master {
         live |= lfe_outputs(cfg).iter().fold(0u64, |m, &i| m | 1 << i);
     }
-    let mut rendering = "panning (virtual speakers arrive with M5)".to_string();
+    let mut rendering = "panning (pass-through)".to_string();
     let (mut fir, mut gain_delay) = (None, 0);
     if !cfg.test_fir.is_empty() {
         let pairs = load_test_fir(&cfg.test_fir, kind.n_in())?;
@@ -388,7 +436,118 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
         latency: gain_delay as u32,
         sum_diff: false,
         pending: false,
+        feeds: None,
         rendering,
+        imaginary,
+    })
+}
+
+/// Speakers mode: the device's speakers play what they cover (1:1, VBAP /
+/// AllRAD over real + virtual speakers); each virtual speaker's feed goes
+/// through crosstalk-cancellation filters to its pair; everything direct is
+/// delayed by the filters' modelling delay. No virtual speaker: panning.
+fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Design, String> {
+    let v = virt::choose(cfg)?;
+    let n_in = kind.n_in();
+    let (g, gv, imaginary) = match kind {
+        Kind::Master => bed_matrix_v(cfg, &v),
+        Kind::Decoder => scene_matrix_v(cfg, &v),
+    };
+    let mut live = speakers(cfg).iter().fold(0u64, |m, &i| m | 1 << i);
+    if kind == Kind::Master {
+        live |= lfe_outputs(cfg).iter().fold(0u64, |m, &i| m | 1 << i);
+    }
+    let dropped = if v.dropped.is_empty() { String::new() } else { format!("; no speaker pair for {}: imaginary", virt::names(&v.dropped)) };
+    let mut gains: Vec<f32> = g.iter().map(|&x| x as f32).collect();
+    if v.virt.is_empty() {
+        return Ok(Design {
+            gains,
+            live,
+            fir: None,
+            gain_delay: 0,
+            latency: 0,
+            sum_diff: false,
+            pending: false,
+            feeds: None,
+            rendering: format!("speakers: panning, no virtual speaker needed{dropped}"),
+            imaginary,
+        });
+    }
+    if cfg.test_virtual_out {
+        // Test hook: virtual feed k plays, as plain gains, on the k-th output
+        // the device doesn't have (so the gains can be measured).
+        let spare: Vec<usize> = (0..N_POS).filter(|&i| cfg.positions >> i & 1 == 0).collect();
+        for (k, &o) in spare.iter().take(v.virt.len()).enumerate() {
+            for i in 0..n_in {
+                gains[o * n_in + i] = gv[k * n_in + i] as f32;
+            }
+            live |= 1 << o;
+        }
+        return Ok(Design {
+            gains,
+            live,
+            fir: None,
+            gain_delay: 0,
+            latency: 0,
+            sum_diff: false,
+            pending: false,
+            feeds: None,
+            rendering: format!("speakers (test): virtual {} on spare outputs", virt::names(&v.virt)),
+            imaginary,
+        });
+    }
+    let tau = ctc::tau_samples(rate as f64);
+    let set = if allow_slow { Some(hrtf::set(&cfg.hrtf)?) } else { hrtf::set_if_cached(&cfg.hrtf) };
+    let Some(set) = set else {
+        // Stand-in: the real speakers only, with the final latency.
+        let (g0, imag0) = match kind {
+            Kind::Master => bed_matrix(cfg),
+            Kind::Decoder => scene_matrix(cfg),
+        };
+        let d = tau + latency_samples(cfg.latency_ms, rate).min(engine::RING - engine::MAX_N - MAX_GAIN_EXTRA);
+        return Ok(Design {
+            gains: g0.iter().map(|&x| x as f32).collect(),
+            live,
+            fir: None,
+            gain_delay: d,
+            latency: d as u32,
+            sum_diff: false,
+            pending: true,
+            feeds: None,
+            rendering: "speakers: panning while the HRTF tables are built".to_string(),
+            imaginary: imag0,
+        });
+    };
+    let mut pairs = Vec::new();
+    let mut taps = 0;
+    for (k, (&t, &(a, b))) in v.virt.iter().zip(&v.pairs).enumerate() {
+        let w = ctc::filters(&set, rate as f64, [cfg.angles[a], cfg.angles[b]], cfg.angles[t]);
+        taps = w[0].len();
+        let [wa, wb] = w;
+        pairs.push(Pair { input: k, output: a, taps: wa });
+        pairs.push(Pair { input: k, output: b, taps: wb });
+    }
+    let (pairs, timing, d) = with_latency(pairs, cfg.latency_ms, rate)?;
+    let n_pairs = pairs.len();
+    let b_max = best_block(v.virt.len(), 2, n_pairs, taps + d);
+    let fir = Fir::new(pairs, timing, b_max)?;
+    let pair_names: Vec<String> = v.pairs.iter().map(|&(a, b)| format!("{}/{}", NAMES[a], NAMES[b])).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    Ok(Design {
+        gains,
+        live,
+        fir: Some(fir),
+        gain_delay: tau + d,
+        latency: (tau + d) as u32,
+        sum_diff: false,
+        pending: false,
+        feeds: Some(Feeds { virt: v.virt.clone(), gains: gv.iter().map(|&x| x as f32).collect() }),
+        rendering: format!(
+            "speakers: virtual {} by crosstalk cancellation on {} ({taps} taps, {:.1} ms modelling delay, {:?}){dropped}",
+            virt::names(&v.virt),
+            pair_names.join(", "),
+            tau as f64 * 1000.0 / rate as f64,
+            timing
+        ),
         imaginary,
     })
 }

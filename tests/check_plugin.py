@@ -94,7 +94,7 @@ def f32(x):
 SERIAL = [0]
 
 
-def configure(positions, angles=None, lfe_gain_db=0.0, mode="auto", extra=()):
+def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra=()):
     """Write both config files with a fresh serial; returns the serial."""
     SERIAL[0] += 1
     with open(ACTIVE + ".tmp", "w") as f:
@@ -179,16 +179,28 @@ def measure(inst):
     return G, exact
 
 
-def compare(label, inst, positions, angles, lfe_db, what):
-    serial = configure(positions, angles, lfe_db)
+def compare(label, inst, positions, angles, lfe_db, what, speakers=False):
+    """Pass-through: the plugin's gains vs generate.py's. speakers=True:
+    speakers mode with the test hook that plays each virtual speaker's feed
+    as gains on a spare output (the k-th position the device doesn't have),
+    vs generate.py's virtual-speaker choice and matrices."""
+    extra = ["test_virtual_out = 1"] if speakers else []
+    serial = configure(positions, angles, lfe_db, mode="speakers" if speakers else "passthrough", extra=extra)
     inst.apply(serial)
     assert inst.ctrl[2].value == 0.0, "latency port should be 0 for gain designs"
     G, exact = measure(inst)
     dev = set(positions)
+    v = g.virtual_speakers(dev, angles or {}) if speakers else None
     if label == "master":
-        R = g.bed_matrix(dev, angles or {}, lfe_db)
+        R = g.bed_matrix(dev, angles or {}, lfe_db, v)
     else:
-        R = g.scene_matrix(dev, angles or {})
+        R = g.scene_matrix(dev, angles or {}, v)
+    if speakers:
+        R, RV = R
+        spare = [n for n in g.NAMES if n not in dev]
+        for k, row in enumerate(RV):
+            R[g.IDX[spare[k]]] = row
+        what = "%s, virtual %s" % (what, ",".join(v[0]) or "none")
     worst = 0.0
     for o in range(g.NPOS):
         for i in range(inst.n_in):
@@ -212,6 +224,14 @@ for label in ("master", "master_decoder"):
     inst = Inst(label)
     for what, lay, ang, lfe in cases:
         compare(label, inst, lay, ang, lfe, what)
+    inst.free()
+
+# Speakers mode (M5): which targets become virtual, their pairs, and the gains
+# over real + virtual speakers, against generate.py.
+for label in ("master", "master_decoder"):
+    inst = Inst(label)
+    for what, lay, ang, lfe in cases:
+        compare(label, inst, lay, ang, lfe, what, speakers=True)
     inst.free()
 
 # Convolution engine (via the hidden test_fir setting): gains + filters must
@@ -502,11 +522,13 @@ if BENCH:
         return (time.perf_counter() - t0) / reps * 1e6 * 1024 / n
 
     if os.path.exists(KEMAR):
-        print("\nheadphones (KEMAR, every input busy), us per call and share of the call's duration:")
-        for rate in (48000, 192000):
+        for mode in ("headphones", "speakers"):
+          print("\n%s (KEMAR, stereo device%s, every input busy), us per call and share of the call's duration:"
+                % (mode, ", 8 virtual speakers" if mode == "speakers" else ""))
+          for rate in (48000, 192000):
             for label, n_in in (("master", g.NPOS), ("master_decoder", g.NCH)):
                 inst = Inst(label, rate)
-                inst.apply(configure(g.STANDARD_LAYOUTS["stereo"], mode="headphones"))
+                inst.apply(configure(g.STANDARD_LAYOUTS["stereo"], mode=mode))
                 path = os.path.join(TMP, "spatial-audio", label + ".status")
                 while "while the HRTF tables are built" in open(path).read():
                     inst.run(1024); time.sleep(0.01)

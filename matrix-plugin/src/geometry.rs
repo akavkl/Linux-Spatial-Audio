@@ -397,8 +397,25 @@ pub fn group_directions(vecs: &[Vec3]) -> Vec<Vec<usize>> {
 }
 
 impl Hull {
+    #[cfg(test)]
     pub fn new(real: &[(f64, f64)]) -> Hull {
-        let imag = imaginary_speakers(real);
+        Hull::with_imaginary(real, &[])
+    }
+
+    /// `extra`: more imaginary speakers (virtual speakers without a pair),
+    /// skipped where they coincide with a speaker already there.
+    pub fn with_imaginary(real: &[(f64, f64)], extra: &[(f64, f64)]) -> Hull {
+        let mut imag = imaginary_speakers(real);
+        for &e in extra {
+            let u = unit(e.0, e.1);
+            let close = |d: &(f64, f64)| {
+                let v = unit(d.0, d.1);
+                dot(u, v) > 1.0 - 1e-12
+            };
+            if !real.iter().any(close) && !imag.iter().any(close) {
+                imag.push(e);
+            }
+        }
         let n_real = real.len();
         let members = group_directions(&real.iter().map(|d| unit(d.0, d.1)).collect::<Vec<_>>());
         let n_unique = members.len();

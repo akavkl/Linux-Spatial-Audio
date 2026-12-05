@@ -15,6 +15,7 @@
 //! serial being rendered) and `latency` (out: added latency in samples).
 
 mod config;
+mod ctc;
 mod design;
 mod engine;
 #[doc(hidden)]
@@ -28,6 +29,7 @@ mod limiter;
 mod mysofa;
 mod positions;
 mod sh;
+mod virt;
 mod worker;
 
 use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
@@ -38,7 +40,7 @@ use std::thread::{JoinHandle, Thread};
 
 use config::Config;
 use design::Kind;
-use engine::History;
+use engine::{History, Mixed};
 use kernel::{Plan, TILE};
 use limiter::Limiter;
 use positions::{NAMES, N_POS};
@@ -50,7 +52,7 @@ const _: () = assert!(N_POS <= 64 && sh::NCH <= 64, "channels must fit the u64 m
 const FADE_S: f32 = 0.020;
 /// Blocks are rendered in chunks of at most this many samples (crossfades,
 /// delayed gain-path inputs).
-const CHUNK: usize = 1024;
+pub(crate) const CHUNK: usize = 1024;
 
 impl Kind {
     fn from_data(data: *mut c_void) -> Kind {
@@ -344,6 +346,7 @@ unsafe fn render_one(
     hist: &History,
     delayed: &mut [f32],
 ) {
+    let active_in = active; // inputs with signal (not delayed): the feeds use these
     let d = set.design.gain_delay;
     let mut gin = [ptr::null::<f32>(); 64];
     let active = if d == 0 {
@@ -362,8 +365,30 @@ unsafe fn render_one(
         kernel::clear_dead(outs, &set.plan, len);
         render(tile, &set.plan, &gin[..n_in], outs, len);
     }
-    if let (Some(fir), Some(st)) = (set.design.fir.as_ref(), set.fir.as_mut()) {
-        unsafe { st.process(fir, ins, outs, len, hist, after) };
+    let RenderSet { design, fir: state, feeds, feed_plan, feed_key, mix_scratch, .. } = set;
+    match (design.fir.as_ref(), state.as_mut(), design.feeds.as_ref()) {
+        (Some(fir), Some(st), Some(fd)) => {
+            // Virtual speakers: inputs (not delayed) -> feeds -> filters.
+            let nv = fd.virt.len();
+            if *feed_key != Some(active_in) {
+                feed_plan.rebuild(&fd.gains, n_in, active_in, u64::MAX);
+                *feed_key = Some(active_in);
+            }
+            let mut fo = [ptr::null_mut::<f32>(); 64];
+            let mut fi = [ptr::null::<f32>(); 64];
+            for k in 0..nv {
+                fo[k] = unsafe { feeds.as_mut_ptr().add(k * CHUNK) };
+                fi[k] = fo[k];
+            }
+            unsafe {
+                kernel::clear_dead(&fo[..nv], feed_plan, len);
+                render(tile, feed_plan, ins, &fo[..nv], len);
+            }
+            let mixed = Mixed { hist, gains: &fd.gains, n_in, scratch: mix_scratch };
+            unsafe { st.process(fir, &fi[..nv], outs, len, &mixed, after) };
+        }
+        (Some(fir), Some(st), None) => unsafe { st.process(fir, ins, outs, len, hist, after) },
+        _ => {}
     }
     if set.design.sum_diff {
         // Mirror-symmetric headphone filters: FL, FR hold A, B.

@@ -1,17 +1,22 @@
-//! Headphones mode through the plugin's C interface (M4). One test: the
-//! configuration files are process-wide.
+//! Headphones (M4) and speakers (M5) modes through the plugin's C interface.
+//! One test: the configuration files are process-wide.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::config::Config;
 use crate::ffi;
 use crate::hrtf;
+use crate::{ctc, design, virt};
 use crate::positions::{AZ, EL, N_POS};
 use crate::sh::NCH;
 
 const KEMAR: &str = "/usr/share/libmysofa/default.sofa";
 const RATE: u32 = 48000;
 const MARGIN: usize = hrtf::ONSET_MARGIN_SAMPLES as usize;
+/// Test impulses stay below the limiter's threshold (-0.5 dBFS); `render`
+/// scales the outputs back by 1 / AMP.
+const AMP: f32 = 0.5;
 
 struct Plugin {
     desc: &'static ffi::Descriptor,
@@ -72,7 +77,7 @@ impl Plugin {
             }
             unsafe { (self.desc.run.unwrap())(self.handle, n as _) };
             for (e, o) in out.iter_mut().enumerate() {
-                o.extend_from_slice(&self.audio[self.n_in + e][..n]);
+                o.extend(self.audio[self.n_in + e][..n].iter().map(|&y| y / AMP));
             }
             pos += n;
         }
@@ -98,8 +103,16 @@ fn dir() -> PathBuf {
 }
 
 fn configure(d: &PathBuf, serial: u32, extra: &str) {
-    std::fs::write(d.join("settings.ini"), format!("[global]\nmode = headphones\n{extra}")).unwrap();
-    std::fs::write(d.join("active"), format!("[spatial-audio-active]\nserial={serial}\ndevice=test\npositions=FL,FR\ntype=headphones\n")).unwrap();
+    configure_as(d, serial, "headphones", extra);
+}
+
+/// Returns the configuration as the plugin will read it.
+fn configure_as(d: &PathBuf, serial: u32, mode: &str, extra: &str) -> Config {
+    let settings = format!("[global]\nmode = {mode}\n{extra}");
+    let active = format!("[spatial-audio-active]\nserial={serial}\ndevice=test\npositions=FL,FR\ntype=speakers\n");
+    std::fs::write(d.join("settings.ini"), &settings).unwrap();
+    std::fs::write(d.join("active"), &active).unwrap();
+    Config::from_text(&active, &settings)
 }
 
 fn status(d: &PathBuf, label: &str) -> String {
@@ -119,7 +132,7 @@ fn wait_for(p: &mut Plugin, d: &PathBuf, label: &str, want: &str) {
 
 fn impulse(n: usize) -> Vec<f32> {
     let mut v = vec![0.0; n];
-    v[0] = 1.0;
+    v[0] = AMP;
     v
 }
 
@@ -128,7 +141,12 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
-fn headphones_through_the_plugin() {
+fn modes_through_the_plugin() {
+    if cfg!(debug_assertions) {
+        // Unoptimised, building the HRTF tables takes minutes; `cargo test --release` runs this.
+        eprintln!("skipped in debug builds");
+        return;
+    }
     if !std::path::Path::new(KEMAR).exists() {
         eprintln!("skipped: {KEMAR} missing");
         return;
@@ -218,5 +236,94 @@ fn headphones_through_the_plugin() {
         assert!(e < 2e-6, "latency 10 ms, ear {ear}: off by {e}");
     }
     eprintln!("latency_ms = 10: output {dl} samples later, latency port {}", MARGIN + dl);
+    drop(m);
+    drop(dec);
+    speakers(&d);
     let _ = N_POS;
+}
+
+/// Speakers mode on desk stereo (FL/FR at +-30): direct paths tau late,
+/// virtual speakers through crosstalk cancellation on FL/FR.
+fn speakers(d: &PathBuf) {
+    let cfg = configure_as(d, 3, "speakers", "");
+    let set = hrtf::set(KEMAR).unwrap();
+    let rate = RATE as f64;
+    let tau = ctc::tau_samples(rate);
+    let v = virt::choose(&cfg).unwrap();
+    assert_eq!(virt::names(&v.virt), "SL,SR,RL,RR,TFL,TFR,TRL,TRR");
+    let mut m = Plugin::new("master");
+    assert_eq!(m.latency(), tau as f32);
+    wait_for(&mut m, d, "master", "crosstalk cancellation");
+    let pos = |n: &str| crate::config::position_index(n).unwrap();
+    let (fl, fr) = (pos("FL"), pos("FR"));
+    let len = ctc::taps(&set, rate) + 128;
+    let unit_at = |t0: usize, g: f32| {
+        let mut w = vec![0.0f32; len];
+        w[t0] = g;
+        w
+    };
+    // FL: 1:1, tau late. FC: phantom centre, tau late.
+    let y = m.render(&[(fl, impulse(len))], len, &[256]);
+    m.flush();
+    let nz = |v: &[f32]| v.iter().enumerate().filter(|(_, x)| x.abs() > 1e-9).map(|(i, x)| format!("{i}:{x:.4}")).take(8).collect::<Vec<_>>().join(" ");
+    assert!(max_diff(&y[0], &unit_at(tau, 1.0)) == 0.0 && y[1].iter().all(|&x| x == 0.0), "FL not 1:1 at tau {tau}: FL [{}] FR [{}]\n{}", nz(&y[0]), nz(&y[1]), status(d, "master"));
+    let y = m.render(&[(pos("FC"), impulse(len))], len, &[256]);
+    m.flush();
+    for e in 0..2 {
+        assert!(max_diff(&y[e], &unit_at(tau, std::f32::consts::FRAC_1_SQRT_2)) < 1e-7, "FC ear {e}");
+    }
+    let y = m.render(&[(pos("LFE"), impulse(len))], len, &[256]);
+    m.flush();
+    for e in 0..2 {
+        assert!(max_diff(&y[e], &unit_at(tau, 0.5)) < 1e-7, "LFE {e}");
+    }
+    // Virtual speakers: exactly their crosstalk filters on FL/FR.
+    let mut sl = [vec![], vec![]];
+    for name in ["SL", "SR", "RL", "TFL", "TRR"] {
+        let t = pos(name);
+        let w = ctc::filters(&set, rate, [cfg.angles[fl], cfg.angles[fr]], cfg.angles[t]);
+        let y = m.render(&[(t, impulse(len))], len, &[64, 1000, 256]);
+        m.flush();
+        for e in 0..2 {
+            let mut want = vec![0.0f32; len];
+            want[..w[e].len()].copy_from_slice(&w[e]);
+            let err = max_diff(&y[e], &want);
+            assert!(err < 2e-6, "{name} -> {}: off by {err}", ["FL", "FR"][e]);
+        }
+        if name == "SL" {
+            sl = y;
+        } else if name == "SR" {
+            let err = max_diff(&y[0], &sl[1]).max(max_diff(&y[1], &sl[0]));
+            assert!(err < 4e-6, "SR is not the mirror of SL: {err}");
+        }
+    }
+    eprintln!("speakers (stereo desk): FL 1:1 and FC at -3 dB {tau} samples late, LFE -6 dB; SL/SR/RL/TFL/TRR = crosstalk filters ({} taps), SR mirrors SL", ctc::taps(&set, rate));
+
+    // The scene: W = real gains (tau late) + virtual feeds through their filters.
+    let mut dec = Plugin::new("master_decoder");
+    assert_eq!(dec.latency(), tau as f32);
+    wait_for(&mut dec, d, "master_decoder", "crosstalk cancellation");
+    let (g, gv, _) = design::scene_matrix_v(&cfg, &v);
+    for c in [0usize, 1, 4] {
+        let mut want = [vec![0.0f64; len], vec![0.0f64; len]];
+        for (e, o) in [fl, fr].into_iter().enumerate() {
+            want[e][tau] += g[o * NCH + c];
+        }
+        for (k, (&t, &(a, b))) in v.virt.iter().zip(&v.pairs).enumerate() {
+            let w = ctc::filters(&set, rate, [cfg.angles[a], cfg.angles[b]], cfg.angles[t]);
+            for e in 0..2 {
+                for (i, &x) in w[e].iter().enumerate() {
+                    want[e][i] += gv[k * NCH + c] * x as f64;
+                }
+            }
+        }
+        let y = dec.render(&[(c, impulse(len))], len, &[512]);
+        dec.flush();
+        for e in 0..2 {
+            let want: Vec<f32> = want[e].iter().map(|&x| x as f32).collect();
+            let err = max_diff(&y[e], &want);
+            assert!(err < 4e-6, "scene ACN {c} ear {e}: off by {err}");
+        }
+    }
+    eprintln!("speakers scene: ACN impulses = AllRAD over real + virtual, virtual feeds through crosstalk filters");
 }

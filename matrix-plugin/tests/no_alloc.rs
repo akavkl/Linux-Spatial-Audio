@@ -152,9 +152,9 @@ impl Drop for Instance {
 const LENGTHS: [usize; 9] = [32, 64, 1024, 8192, 1, 63, 1000, 4097, 256];
 const LAYOUTS: [&str; 5] = ["FL,FR", "FL,FR,FC,LFE,SL,SR", "FL,FR,FC,LFE,RL,RR,SL,SR,TFL,TFR,TRL,TRR", "MONO", "FL,FR,FC,LFE,RL,RR,SL,SR"];
 
-/// Settings variants: plain; the convolution engine via the hidden `test_fir`
-/// setting at zero latency and at two fixed latencies; headphones, without
-/// and with a latency.
+/// Settings variants: pass-through; the convolution engine via the hidden
+/// `test_fir` setting at zero latency and at two fixed latencies; headphones
+/// and speakers (virtual speakers), without and with a latency.
 fn write_settings(dir: &std::path::Path, variant: usize) {
     let fir = dir.join("fir.txt");
     if !fir.exists() {
@@ -169,7 +169,8 @@ fn write_settings(dir: &std::path::Path, variant: usize) {
         }
         std::fs::write(&fir, s).unwrap();
     }
-    let kemar = std::path::Path::new("/usr/share/libmysofa/default.sofa").exists();
+    // HRTF variants only in optimised builds (unoptimised, the tables take minutes).
+    let kemar = !cfg!(debug_assertions) && std::path::Path::new("/usr/share/libmysofa/default.sofa").exists();
     let extra = match variant {
         0 => String::new(),
         1 => format!("test_fir = {}\n", fir.display()),
@@ -178,9 +179,12 @@ fn write_settings(dir: &std::path::Path, variant: usize) {
         // headphones: HRTF pairs / SH filters (cold build, stand-in, crossfades)
         4 if kemar => "mode = headphones\n".to_string(),
         5 if kemar => "mode = headphones\nlatency_ms = 3\n".to_string(),
-        _ => String::new(),
+        // speakers: virtual speakers through crosstalk cancellation where the layout has gaps
+        6 if kemar => "mode = speakers\n".to_string(),
+        7 if kemar => "mode = speakers\nlatency_ms = 3\ntarget = 9.1.6\n".to_string(),
+        _ => "mode = passthrough\n".to_string(),
     };
-    std::fs::write(dir.join("settings.ini"), format!("[global]\nmode = auto\n{extra}")).unwrap();
+    std::fs::write(dir.join("settings.ini"), format!("[global]\n{extra}")).unwrap();
 }
 
 fn exercise(label: &str) {
@@ -191,10 +195,10 @@ fn exercise(label: &str) {
 
     let mut events = 0;
     let mut serial = 100 + if label == "master" { 0 } else { 1000 };
-    for (k, layout) in LAYOUTS.iter().chain(LAYOUTS.iter()).chain(LAYOUTS.iter()).enumerate() {
+    for (k, layout) in LAYOUTS.iter().cycle().take(4 * LAYOUTS.len()).enumerate() {
         // A new configuration: the worker builds it, run() crossfades to it.
         serial += 1;
-        write_settings(&dir, k % 6);
+        write_settings(&dir, k % 8);
         write_active(&dir, serial, layout);
         *inst.controls[0] = serial as f32;
         let start = Instant::now();
@@ -213,7 +217,7 @@ fn exercise(label: &str) {
             eprintln!("{label}: rendered a headphones stand-in, then crossfaded to the HRTF design");
         }
         let rendering = std::fs::read_to_string(&status).unwrap_or_default();
-        if let Some(r) = rendering.lines().find(|l| l.starts_with("rendering=headphones")) {
+        if let Some(r) = rendering.lines().find(|l| l.starts_with("rendering=headphones") || l.starts_with("rendering=speakers")) {
             eprintln!("{label} serial {serial}: {}", &r[..r.len().min(90)]);
         }
         for &active in &patterns {

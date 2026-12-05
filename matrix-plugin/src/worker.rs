@@ -38,12 +38,31 @@ pub struct RenderSet {
     /// The convolution engine's state for the design's filters (primed from
     /// the instance's input history when the set starts rendering).
     pub fir: Option<engine::State>,
+    /// Virtual speaker feeds (speakers mode): V x CHUNK samples, their gain
+    /// plan and its active-input key, and the scratch for priming from mixed
+    /// history.
+    pub feeds: Vec<f32>,
+    pub feed_plan: Plan,
+    pub feed_key: Option<u64>,
+    pub mix_scratch: std::cell::RefCell<Vec<f32>>,
 }
 
 impl RenderSet {
     pub fn boxed(design: Arc<Design>, serial: u32, n_in: usize) -> *mut RenderSet {
         let fir = design.fir.as_ref().map(engine::State::new);
-        Box::into_raw(Box::new(RenderSet { design, serial, plan: Plan::with_capacity(n_in, N_POS), plan_key: None, fir }))
+        let nv = design.feeds.as_ref().map_or(0, |f| f.virt.len());
+        let scratch = if nv > 0 { 2 * engine::MAX_B } else { 0 };
+        Box::into_raw(Box::new(RenderSet {
+            design,
+            serial,
+            plan: Plan::with_capacity(n_in, N_POS),
+            plan_key: None,
+            fir,
+            feeds: vec![0.0; nv * crate::CHUNK],
+            feed_plan: Plan::with_capacity(n_in, nv.max(1)),
+            feed_key: None,
+            mix_scratch: std::cell::RefCell::new(vec![0.0; scratch]),
+        }))
     }
 }
 

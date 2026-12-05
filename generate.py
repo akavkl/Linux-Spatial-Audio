@@ -483,9 +483,13 @@ class Hull:
     speakers. Every pan is renormalised to unit power, since handed-on shares
     can add up on a speaker that is already playing."""
 
-    def __init__(self, real_dirs):
+    def __init__(self, real_dirs, extra_imag=()):
         self.n_real = len(real_dirs)
         self.imag = imaginary_speakers(real_dirs)
+        for e in extra_imag:              # virtual speakers without a pair (M5)
+            u = unit(*e)
+            if not any(dot(u, unit(*d)) > 1.0 - 1e-12 for d in list(real_dirs) + self.imag):
+                self.imag.append(tuple(e))
         self.members = group_directions([unit(*d) for d in real_dirs])
         nu = len(self.members)
         vecs = [unit(*real_dirs[m[0]]) for m in self.members] + [unit(*d) for d in self.imag]
@@ -523,10 +527,10 @@ class Hull:
         return [x / p for x in out] if p > 0.0 else out
 
 
-def allrad_decoder(real_dirs):
+def allrad_decoder(real_dirs, extra_imag=()):
     """AllRAD (max-rE) decoder: rows = real speakers, cols = 64 ACN channels,
     energy-normalised so the mean output energy over the sphere is 1."""
-    hull = Hull(real_dirs)
+    hull = Hull(real_dirs, extra_imag)
     grid = sphere_grid(2 * N + 7)          # degree 21, as recommended for AllRAD
     a = max_re_weights(N)
     D = [[0.0] * NCH for _ in real_dirs]
@@ -555,24 +559,107 @@ def clean(x):
     return x if abs(x) > ZERO else 0.0
 
 
-def scene_matrix(device_positions, angles):
-    """Master Ambisonics: gains [35 outputs][64 ACN]; LFE outputs stay silent."""
+# ---------------------------------------------------------------- speakers mode (M5)
+TARGET_LAYOUTS = {
+    "5.1": "FL,FR,FC,LFE,SL,SR",
+    "7.1": "FL,FR,FC,LFE,SL,SR,RL,RR",
+    "5.1.2": "FL,FR,FC,LFE,SL,SR,TFL,TFR",
+    "5.1.4": "FL,FR,FC,LFE,SL,SR,TFL,TFR,TRL,TRR",
+    "7.1.2": "FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR",
+    "7.1.4": "FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR,TRL,TRR",
+    "9.1.6": "FL,FR,FC,LFE,SL,SR,RL,RR,FLW,FRW,TFL,TFR,TSL,TSR,TRL,TRR",
+}
+ELEVATED_REACH = 60.0
+PAIR_TOL = 0.5
+
+
+def _in_wide_gap(ring, az):
+    if not ring:
+        return True
+    r = sorted(a % 360.0 for a in ring)
+    a = az % 360.0
+    for k in range(len(r)):
+        lo, hi = r[k], (r[k + 1] if k + 1 < len(r) else r[0] + 360.0)
+        x = a + 360.0 if a < lo else a
+        if lo <= x <= hi:
+            return hi - lo > MAX_GAP
+    return False
+
+
+def virtual_speakers(device_positions, angles, target="7.1.4", virtual="auto"):
+    """Speakers mode: (virtual position names in enum order, their (left, right)
+    real pair, targets dropped for want of a pair). As virt.rs."""
+    real = [n for n, _ in speaker_set(device_positions, angles)]
+    d = lambda p: tuple(angles.get(p, POS[p]))
+    names = [x.strip() for x in TARGET_LAYOUTS.get(target.strip(), target).split(",") if x.strip()]
+    if virtual.strip() == "auto":
+        ring = [d(r)[0] for r in real if abs(d(r)[1]) < RING_EL]
+        virt = []
+        for t in names:
+            if t in LFE_POSITIONS or t in device_positions or t in real:
+                continue
+            az, el = d(t)
+            if abs(el) <= FLAT_EL:
+                if _in_wide_gap(ring, az):
+                    virt.append(t)
+            elif not any(abs(d(r)[1]) > FLAT_EL and math.copysign(1, d(r)[1]) == math.copysign(1, el)
+                         and math.degrees(math.acos(max(-1.0, min(1.0, dot(unit(*d(r)), unit(az, el))))))
+                         <= ELEVATED_REACH for r in real):
+                virt.append(t)
+    elif virtual.strip() in ("none", ""):
+        virt = []
+    else:
+        virt = [t for t in (x.strip() for x in virtual.split(",")) if t
+                and t not in LFE_POSITIONS and t not in device_positions and t not in real]
+    virt = sorted(set(virt), key=lambda n: IDX[n])
+    pairs = [(a, b) for a in real for b in real
+             if d(a)[0] > PAIR_TOL and abs(wrap180(d(a)[0] + d(b)[0])) <= PAIR_TOL and abs(d(a)[1] - d(b)[1]) <= PAIR_TOL]
+    if any(abs(d(a)[1]) <= FLAT_EL for a, _ in pairs):
+        pairs = [p for p in pairs if abs(d(p[0])[1]) <= FLAT_EL]
+    front = rear = None
+    for p in pairs:                      # first minimum, last maximum (as Rust's min_by / max_by)
+        if front is None or abs(d(p[0])[0]) < abs(d(front[0])[0]):
+            front = p
+        if rear is None or abs(d(p[0])[0]) >= abs(d(rear[0])[0]):
+            rear = p
+    kept, out_pairs, dropped = [], [], []
+    for v in virt:
+        p = front if abs(wrap180(d(v)[0])) <= 90.0 else rear
+        if p is None:
+            dropped.append(v)
+        else:
+            kept.append(v)
+            out_pairs.append(p)
+    return kept, out_pairs, dropped
+
+
+def scene_matrix(device_positions, angles, v=None):
+    """Master Ambisonics: gains [35 outputs][64 ACN]; LFE outputs stay silent.
+    With v = virtual_speakers(...): AllRAD over real + virtual speakers, and
+    returns (G, gains [V][64] to the virtual feeds)."""
     real = speaker_set(device_positions, angles)
-    D = allrad_decoder([d for _, d in real])
+    virt, _, dropped = v if v else ([], [], [])
+    dirs = [d for _, d in real] + [tuple(angles.get(p, POS[p])) for p in virt]
+    D = allrad_decoder(dirs, [tuple(angles.get(p, POS[p])) for p in dropped])
     G = [[0.0] * NCH for _ in range(NPOS)]
     for (name, _), row in zip(real, D):
         G[IDX[name]] = [clean(x) for x in row]
-    return G
+    if v is None:
+        return G
+    return G, [[clean(x) for x in row] for row in D[len(real):]]
 
 
-def bed_matrix(device_positions, angles, lfe_gain_db=0.0):
+def bed_matrix(device_positions, angles, lfe_gain_db=0.0, v=None):
     """Master (channel beds), speakers / pass-through: gains [35 outputs][35 inputs].
     A channel the device has goes 1:1 to it; any other is panned with VBAP over
     the device's speakers; LFE-type channels go to an LFE output, else to the
     front pair at -6 dB each (else equally to all speakers)."""
     real = speaker_set(device_positions, angles)
     names = [n for n, _ in real]
-    hull = Hull([d for _, d in real])
+    virt, _, dropped = v if v else ([], [], [])
+    hull = Hull([d for _, d in real] + [tuple(angles.get(p, POS[p])) for p in virt],
+                [tuple(angles.get(p, POS[p])) for p in dropped])
+    GV = [[0.0] * NPOS for _ in virt]
     lfe_outs = [p for p in NAMES if p in device_positions and p in LFE_POSITIONS]
     lfe_g = 10.0 ** (lfe_gain_db / 20.0)
     G = [[0.0] * NPOS for _ in range(NPOS)]
@@ -589,10 +676,15 @@ def bed_matrix(device_positions, angles, lfe_gain_db=0.0):
                     G[IDX[n]][i] = lfe_g / len(names)
         elif p in names:
             G[IDX[p]][i] = 1.0
+        elif p in virt:
+            GV[virt.index(p)][i] = 1.0
         else:
-            for n, g in zip(names, hull.pan(*POS[p])):
+            gs = hull.pan(*POS[p])
+            for n, g in zip(names, gs):
                 G[IDX[n]][i] = clean(g)
-    return G
+            for k in range(len(virt)):
+                GV[k][i] = clean(gs[len(names) + k])
+    return G if v is None else (G, GV)
 
 
 # ---------------------------------------------------------------- checks

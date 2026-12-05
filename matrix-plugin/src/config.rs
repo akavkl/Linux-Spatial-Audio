@@ -53,6 +53,9 @@ pub struct Config {
     /// Hidden, for tests: a file of filters (`input output tap0 tap1 ...` per
     /// line, channel indices) run through the convolution engine.
     pub test_fir: String,
+    /// Hidden, for tests: speakers mode plays each virtual speaker's feed as
+    /// plain gains on a spare output instead of through crosstalk cancellation.
+    pub test_virtual_out: bool,
     /// Problems found while reading (unknown keys or values), for the status file.
     pub warnings: Vec<String>,
 }
@@ -127,6 +130,7 @@ impl Config {
             virtual_: "auto".to_string(),
             target: "7.1.4".to_string(),
             test_fir: String::new(),
+            test_virtual_out: false,
             warnings: Vec::new(),
         };
         let mut device_type = "speakers".to_string();
@@ -177,6 +181,7 @@ impl Config {
                     "virtual" => c.virtual_ = v.clone(),
                     "target" => c.target = v.clone(),
                     "test_fir" => c.test_fir = v.clone(),
+                    "test_virtual_out" => c.test_virtual_out = v == "1" || v == "true",
                     _ => c.warnings.push(format!("unknown setting {k:?}")),
                 }
             }
