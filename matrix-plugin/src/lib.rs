@@ -50,6 +50,11 @@ const _: () = assert!(N_POS <= 64 && sh::NCH <= 64, "channels must fit the u64 m
 
 /// Crossfade between designs.
 const FADE_S: f32 = 0.020;
+/// Headroom (beds): an input counts as carrying signal for this long after
+/// its last non-zero sample, and the gain glides over GLIDE_S to a new target.
+const HOLD_S: f32 = 2.0;
+const GLIDE_S: f32 = 0.5;
+
 /// Blocks are rendered in chunks of at most this many samples (crossfades,
 /// delayed gain-path inputs).
 pub(crate) const CHUNK: usize = 1024;
@@ -198,6 +203,18 @@ struct Instance {
     hist_on: bool,
     last_serial: f32,
     limiter: Limiter,
+    /// Beds' headroom: on for `master` only (its inputs are independent
+    /// channels; the scene's are not). Samples since each input last carried
+    /// signal, the current gain, its target and per-sample step, and what the
+    /// target was computed for (design, inputs carrying signal).
+    headroom: bool,
+    quiet: [u32; 64],
+    hold: u32,
+    glide: f32,
+    hr_gain: f32,
+    hr_target: f32,
+    hr_step: f32,
+    hr_key: (usize, u64),
 }
 
 impl Instance {
@@ -248,6 +265,14 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         hist_on: false,
         last_serial: cfg.serial as f32,
         limiter: Limiter::new(rate),
+        headroom: kind == Kind::Master,
+        quiet: [u32::MAX; 64],
+        hold: (HOLD_S * rate) as u32,
+        glide: (GLIDE_S * rate).max(1.0),
+        hr_gain: 1.0,
+        hr_target: 1.0,
+        hr_step: 0.0,
+        hr_key: (0, 0),
     };
     Box::into_raw(Box::new(inst)) as ffi::Handle
 }
@@ -456,6 +481,9 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
             ins_sub[i] = unsafe { s.ins[i].add(done) };
         }
         let active = unsafe { kernel::active_mask(&ins_sub[..n_in], sub) };
+        for (i, q) in s.quiet.iter_mut().enumerate().take(n_in) {
+            *q = if active >> i & 1 != 0 { 0 } else { q.saturating_add(sub as u32) };
+        }
         if s.hist_on {
             unsafe { s.hist.push(&ins_sub[..n_in], active, sub) };
         }
@@ -508,11 +536,65 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
             n_live += 1;
         }
     }
+    if s.headroom {
+        unsafe { apply_headroom(s, n_in, &live[..n_live], n) };
+    }
     unsafe { s.limiter.process(&s.outs, &live[..n_live], n) };
 
     unsafe {
         *s.ports[n_in + N_POS + 1] = cur.serial as f32;
         *s.ports[n_in + N_POS + 2] = cur.design.latency as f32;
+    }
+}
+
+/// Beds folded onto fewer speakers add up: one gain for all outputs,
+/// 1 / sqrt(max over outputs of the energy summed over the inputs that carried
+/// signal in the last HOLD_S), never above 1, gliding over GLIDE_S. Exactly
+/// 1.0 (outputs untouched) when nothing folds.
+///
+/// # Safety
+/// `s.outs[o]` valid for `n` samples for every `o` in `live`.
+unsafe fn apply_headroom(s: &mut Instance, n_in: usize, live: &[u8], n: usize) {
+    let mut mask = 0u64;
+    for (i, &q) in s.quiet.iter().enumerate().take(n_in) {
+        if q < s.hold {
+            mask |= 1 << i;
+        }
+    }
+    let key = (s.current as usize, mask);
+    if key != s.hr_key {
+        s.hr_key = key;
+        let d = &unsafe { &*s.current }.design;
+        let mut worst = 0.0f32;
+        for &o in live {
+            let row = &d.energy[o as usize * n_in..(o as usize + 1) * n_in];
+            let p: f32 = row.iter().enumerate().filter(|(i, _)| mask >> i & 1 != 0).map(|(_, e)| e).sum();
+            worst = worst.max(p);
+        }
+        let target = if worst > 1.0 && !d.no_headroom { 1.0 / worst.sqrt() } else { 1.0 };
+        s.hr_target = target;
+        s.hr_step = (target - s.hr_gain) / s.glide;
+        s.shared.headroom_centi_db.store((2000.0 * target.log10()).round() as i32, Ordering::Relaxed);
+        if let Some(t) = &s.worker_thread {
+            t.unpark();
+        }
+    }
+    if s.hr_gain == 1.0 && s.hr_target == 1.0 {
+        return;
+    }
+    for k in 0..n {
+        if s.hr_gain != s.hr_target {
+            s.hr_gain += s.hr_step;
+            if (s.hr_step > 0.0 && s.hr_gain >= s.hr_target) || (s.hr_step < 0.0 && s.hr_gain <= s.hr_target) || s.hr_step == 0.0 {
+                s.hr_gain = s.hr_target;
+            }
+        }
+        let g = s.hr_gain;
+        if g != 1.0 {
+            for &o in live {
+                unsafe { *s.outs[o as usize].add(k) *= g };
+            }
+        }
     }
 }
 

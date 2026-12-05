@@ -108,7 +108,8 @@ fn configure(d: &PathBuf, serial: u32, extra: &str) {
 
 /// Returns the configuration as the plugin will read it.
 fn configure_as(d: &PathBuf, serial: u32, mode: &str, extra: &str) -> Config {
-    let settings = format!("[global]\nmode = {mode}\n{extra}");
+    // Mechanism checks: the beds' headroom (checked in check_plugin.py) bypassed.
+    let settings = format!("[global]\nmode = {mode}\ntest_no_headroom = 1\n{extra}");
     let active = format!("[spatial-audio-active]\nserial={serial}\ndevice=test\npositions=FL,FR\ntype=speakers\n");
     std::fs::write(d.join("settings.ini"), &settings).unwrap();
     std::fs::write(d.join("active"), &active).unwrap();

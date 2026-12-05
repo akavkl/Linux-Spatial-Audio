@@ -68,6 +68,12 @@ pub struct Design {
     /// per virtual speaker (`gains`, `[V][n_in]`), and the filters run on the
     /// feeds (filter input k = feed k).
     pub feeds: Option<Feeds>,
+    /// The hidden `test_no_headroom` setting.
+    pub no_headroom: bool,
+    /// `[N_POS][n_in]`: energy of input i's whole response at output o (gain
+    /// path plus filters, added in time). The headroom gain of the beds is
+    /// 1 / sqrt(max over outputs of the sum over inputs carrying signal).
+    pub energy: Vec<f32>,
     /// What is actually rendered, for the status file.
     pub rendering: String,
     pub imaginary: Vec<(f64, f64)>,
@@ -220,6 +226,57 @@ pub fn scene_matrix_v(cfg: &Config, v: &Virtualization) -> (Vec<f64>, Vec<f64>, 
     (g, gv, imag)
 }
 
+/// Energy of every input's response at every output, `[N_POS][n_in]`: the
+/// gain (a delta `delay` samples late) plus the filters from that input,
+/// summed in time, so a gain and a filter of the same input add coherently.
+/// `direct`: filters from plugin inputs (with `sum_diff`, outputs 0 / 1 are
+/// A / B and the result is L = A + B, R = A - B). `feeds`: per-feed gains
+/// `[V][n_in]` and filters from feeds.
+fn path_energy(n_in: usize, gains: &[f32], delay: usize, direct: &[Pair], feeds: Option<(&[f32], &[Pair])>, sum_diff: bool) -> Vec<f32> {
+    let mut resp: std::collections::BTreeMap<(usize, usize), Vec<f64>> = std::collections::BTreeMap::new();
+    let mut add = |o: usize, i: usize, taps: &[f32], g: f64| {
+        let r = resp.entry((o, i)).or_default();
+        if r.len() < taps.len().max(delay + 1) {
+            r.resize(taps.len().max(delay + 1), 0.0);
+        }
+        for (d, &x) in r.iter_mut().zip(taps) {
+            *d += g * x as f64;
+        }
+    };
+    for p in direct {
+        if sum_diff {
+            add(0, p.input, &p.taps, 1.0);
+            add(1, p.input, &p.taps, if p.output == 0 { 1.0 } else { -1.0 });
+        } else {
+            add(p.output, p.input, &p.taps, 1.0);
+        }
+    }
+    if let Some((gv, pairs)) = feeds {
+        for p in pairs {
+            for i in 0..n_in {
+                let g = gv[p.input * n_in + i] as f64;
+                if g != 0.0 {
+                    add(p.output, i, &p.taps, g);
+                }
+            }
+        }
+    }
+    let mut e = vec![0f32; N_POS * n_in];
+    for o in 0..N_POS {
+        for i in 0..n_in {
+            let g = gains[o * n_in + i] as f64;
+            e[o * n_in + i] = match resp.get_mut(&(o, i)) {
+                Some(r) => {
+                    r[delay] += g;
+                    r.iter().map(|x| x * x).sum::<f64>() as f32
+                }
+                None => (g * g) as f32,
+            };
+        }
+    }
+    e
+}
+
 /// The block size with the least work per sample for these filters: FFT work
 /// (about 5 log2(2B) per input and output channel) against complex
 /// multiply-adds (8 per partition and pair).
@@ -353,12 +410,14 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
             );
         }
     }
+    let energy = path_energy(kind.n_in(), &gains, MARGIN, &pairs, None, sum_diff);
     let (pairs, timing, d) = with_latency(pairs, cfg.latency_ms, rate)?;
     let taps = pairs.iter().map(|p| p.taps.len()).max().unwrap_or(1);
     let n_in = pairs.iter().map(|p| p.input).collect::<std::collections::BTreeSet<_>>().len();
     let b_max = best_block(n_in, 2, pairs.len(), taps);
     let fir = Fir::new(pairs, timing, b_max)?;
     Ok(Design {
+        energy,
         gains,
         live: 0b11,
         fir: Some(fir),
@@ -366,6 +425,7 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
         latency: (MARGIN + d) as u32,
         sum_diff,
         pending: false,
+        no_headroom: false,
         feeds: None,
         rendering: format!("headphones: {what} from {} ({:?}, blocks up to {b_max})", cfg.hrtf, timing),
         imaginary: Vec::new(),
@@ -382,14 +442,17 @@ fn stand_in(kind: Kind, cfg: &Config, rate: u32) -> Design {
         Kind::Decoder => scene_matrix(&stereo),
     };
     let d = MARGIN + latency_samples(cfg.latency_ms, rate).min(engine::RING - engine::MAX_N - MAX_GAIN_EXTRA);
+    let gains: Vec<f32> = g.iter().map(|&x| x as f32).collect();
     Design {
-        gains: g.iter().map(|&x| x as f32).collect(),
+        energy: path_energy(kind.n_in(), &gains, 0, &[], None, false),
+        gains,
         live: 0b11,
         fir: None,
         gain_delay: d,
         latency: d as u32,
         sum_diff: false,
         pending: true,
+        no_headroom: false,
         feeds: None,
         rendering: "headphones: panning while the HRTF tables are built".to_string(),
         imaginary,
@@ -413,8 +476,11 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
     }
     let mut rendering = "panning (pass-through)".to_string();
     let (mut fir, mut gain_delay) = (None, 0);
+    let gains: Vec<f32> = g.iter().map(|&x| x as f32).collect();
+    let mut energy = path_energy(kind.n_in(), &gains, 0, &[], None, false);
     if !cfg.test_fir.is_empty() {
         let pairs = load_test_fir(&cfg.test_fir, kind.n_in())?;
+        energy = path_energy(kind.n_in(), &gains, 0, &pairs, None, false);
         let (pairs, timing, d) = with_latency(pairs, cfg.latency_ms, rate)?;
         let n_in = pairs.iter().map(|p| p.input).collect::<std::collections::BTreeSet<_>>().len();
         let n_out = pairs.iter().map(|p| p.output).collect::<std::collections::BTreeSet<_>>().len();
@@ -429,13 +495,15 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
         gain_delay = d;
     }
     Ok(Design {
-        gains: g.iter().map(|&x| x as f32).collect(),
+        energy,
+        gains,
         live,
         fir,
         gain_delay,
         latency: gain_delay as u32,
         sum_diff: false,
         pending: false,
+        no_headroom: false,
         feeds: None,
         rendering,
         imaginary,
@@ -461,6 +529,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
     let mut gains: Vec<f32> = g.iter().map(|&x| x as f32).collect();
     if v.virt.is_empty() {
         return Ok(Design {
+            energy: path_energy(n_in, &gains, 0, &[], None, false),
             gains,
             live,
             fir: None,
@@ -468,6 +537,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             latency: 0,
             sum_diff: false,
             pending: false,
+            no_headroom: false,
             feeds: None,
             rendering: format!("speakers: panning, no virtual speaker needed{dropped}"),
             imaginary,
@@ -484,6 +554,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             live |= 1 << o;
         }
         return Ok(Design {
+            energy: path_energy(n_in, &gains, 0, &[], None, false),
             gains,
             live,
             fir: None,
@@ -491,6 +562,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             latency: 0,
             sum_diff: false,
             pending: false,
+            no_headroom: false,
             feeds: None,
             rendering: format!("speakers (test): virtual {} on spare outputs", virt::names(&v.virt)),
             imaginary,
@@ -505,14 +577,17 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             Kind::Decoder => scene_matrix(cfg),
         };
         let d = tau + latency_samples(cfg.latency_ms, rate).min(engine::RING - engine::MAX_N - MAX_GAIN_EXTRA);
+        let g0: Vec<f32> = g0.iter().map(|&x| x as f32).collect();
         return Ok(Design {
-            gains: g0.iter().map(|&x| x as f32).collect(),
+            energy: path_energy(n_in, &g0, 0, &[], None, false),
+            gains: g0,
             live,
             fir: None,
             gain_delay: d,
             latency: d as u32,
             sum_diff: false,
             pending: true,
+            no_headroom: false,
             feeds: None,
             rendering: "speakers: panning while the HRTF tables are built".to_string(),
             imaginary: imag0,
@@ -527,12 +602,15 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
         pairs.push(Pair { input: k, output: a, taps: wa });
         pairs.push(Pair { input: k, output: b, taps: wb });
     }
+    let gvf: Vec<f32> = gv.iter().map(|&x| x as f32).collect();
+    let energy = path_energy(n_in, &gains, tau, &[], Some((&gvf, &pairs)), false);
     let (pairs, timing, d) = with_latency(pairs, cfg.latency_ms, rate)?;
     let n_pairs = pairs.len();
     let b_max = best_block(v.virt.len(), 2, n_pairs, taps + d);
     let fir = Fir::new(pairs, timing, b_max)?;
     let pair_names: Vec<String> = v.pairs.iter().map(|&(a, b)| format!("{}/{}", NAMES[a], NAMES[b])).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     Ok(Design {
+        energy,
         gains,
         live,
         fir: Some(fir),
@@ -540,7 +618,8 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
         latency: (tau + d) as u32,
         sum_diff: false,
         pending: false,
-        feeds: Some(Feeds { virt: v.virt.clone(), gains: gv.iter().map(|&x| x as f32).collect() }),
+        no_headroom: false,
+        feeds: Some(Feeds { virt: v.virt.clone(), gains: gvf }),
         rendering: format!(
             "speakers: virtual {} by crosstalk cancellation on {} ({taps} taps, {:.1} ms modelling delay, {:?}){dropped}",
             virt::names(&v.virt),
@@ -577,7 +656,9 @@ pub fn get(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Arc<
             return Ok(d);
         }
     }
-    let d = Arc::new(compute(kind, &key, rate, allow_slow)?);
+    let mut d = compute(kind, &key, rate, allow_slow)?;
+    d.no_headroom = key.test_no_headroom;
+    let d = Arc::new(d);
     if d.pending {
         return Ok(d);
     }

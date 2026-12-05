@@ -17,7 +17,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -86,6 +86,8 @@ pub struct Shared {
     pub requested: AtomicU32,
     /// The latency `activate()` last wrote to the `latency` port (u32::MAX: none yet).
     pub reported_latency: AtomicU32,
+    /// The beds' headroom target in hundredths of a dB (0 = unity), for the status.
+    pub headroom_centi_db: AtomicI32,
     pub shutdown: AtomicBool,
 }
 
@@ -99,6 +101,7 @@ impl Shared {
             retired: AtomicPtr::new(ptr::null_mut()),
             requested: AtomicU32::new(serial),
             reported_latency: AtomicU32::new(u32::MAX),
+            headroom_centi_db: AtomicI32::new(0),
             shutdown: AtomicBool::new(false),
         }
     }
@@ -121,6 +124,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::
         let mut pending = design.pending;
         let mut shown = (cfg, design);
         let mut shown_latency = shared.reported_latency.load(Ordering::Acquire);
+        let mut shown_headroom = shared.headroom_centi_db.load(Ordering::Relaxed);
         loop {
             if !pending {
                 thread::park_timeout(Duration::from_secs(1));
@@ -130,8 +134,10 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::
             }
             unsafe { free(shared.retired.swap(ptr::null_mut(), Ordering::AcqRel)) };
             let reported = shared.reported_latency.load(Ordering::Acquire);
-            if reported != shown_latency {
+            let headroom = shared.headroom_centi_db.load(Ordering::Relaxed);
+            if reported != shown_latency || headroom != shown_headroom {
                 shown_latency = reported;
+                shown_headroom = headroom;
                 write_status(&shared, &shown.0, Some(&shown.1), None);
             }
             let serial = shared.requested.load(Ordering::Acquire);
@@ -175,6 +181,9 @@ pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Op
         let r = shared.reported_latency.load(Ordering::Acquire);
         if r != u32::MAX {
             s += &format!("reported_latency={r}\n");
+        }
+        if shared.label == "master" {
+            s += &format!("headroom_db={:.2}\n", shared.headroom_centi_db.load(Ordering::Relaxed) as f64 / 100.0);
         }
         let imag: Vec<String> = d.imaginary.iter().map(|(a, e)| format!("{a}:{e}")).collect();
         s += &format!("imaginary={}\n", imag.join(","));

@@ -94,7 +94,7 @@ def f32(x):
 SERIAL = [0]
 
 
-def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra=()):
+def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra=(), headroom=False):
     """Write both config files with a fresh serial; returns the serial."""
     SERIAL[0] += 1
     with open(ACTIVE + ".tmp", "w") as f:
@@ -105,6 +105,9 @@ def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra
     if angles:
         lines.append("angles = " + ", ".join("%s:%r:%r" % (n, a, e) for n, (a, e) in angles.items()))
     lines += list(extra)
+    if not headroom:
+        # Mechanism checks measure the designs; the beds' headroom has its own check.
+        lines.append("test_no_headroom = 1")
     with open(SETTINGS + ".tmp", "w") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(SETTINGS + ".tmp", SETTINGS)
@@ -418,6 +421,54 @@ if os.path.exists(KEMAR):
           "scene parity per ACN channel; latency port %d" % (MARGIN, MARGIN))
 else:
     print("headphones: skipped (%s missing)" % KEMAR)
+
+# Headroom (beds): 7.1 content folded onto a stereo device adds up; one gain
+# for all outputs, 1 / sqrt(max over outputs of the summed path energies of
+# the inputs carrying signal), keeps the limiter from pumping. After the
+# 0.5 s glide the output must be exactly that gain x the folded input; with
+# only stereo content again (after the 2 s hold and the glide) bit-exact.
+def headroom_check():
+    rr = random.Random(11)
+    stereo, seven = g.STANDARD_LAYOUTS["stereo"], g.STANDARD_LAYOUTS["7.1"]
+    inst = Inst("master")
+    inst.apply(configure(stereo, headroom=True))
+    G = g.bed_matrix(set(stereo), {})
+    outs = (g.IDX["FL"], g.IDX["FR"])
+    B = 1024
+    rms = 10 ** (-20 / 20)
+
+    def play(chans, seconds, check_from):
+        worst, exact = 0.0, True
+        for b in range(int(seconds * RATE / B)):
+            x = {i: [f32(rr.gauss(0, rms)) for _ in range(B)] for i in chans}
+            inst.silence(B)
+            for i in chans:
+                for k in range(B):
+                    inst.ins[i][k] = x[i][k]
+            inst.run(B)
+            if b * B >= check_from * RATE:
+                for o in outs:
+                    for k in range(B):
+                        y = sum(G[o][i] * x[i][k] for i in chans)
+                        worst = max(worst, abs(inst.outs[o][k] - gh * y))
+                        exact &= inst.outs[o][k] == f32(y) if gh == 1.0 else True
+        return worst, exact
+
+    chans = [g.IDX[n] for n in seven]
+    P = max(sum(G[o][i] ** 2 for i in chans) for o in outs)
+    gh = 1.0 / math.sqrt(P)
+    worst, _ = play(chans, 2.0, 0.6)
+    assert worst < 1e-5, "7.1 on stereo: output differs from %.3f x the fold-down by %g (limiter pumping?)" % (gh, worst)
+    gh7 = gh
+    gh = 1.0
+    worst, exact = play([g.IDX["FL"], g.IDX["FR"]], 3.0, 2.6)
+    assert worst < 1e-6, "stereo content after 7.1: off by %g" % worst
+    inst.free()
+    print("headroom: 7.1 on stereo plays at %.2f dB (power sum %.2f), no limiting; stereo content back to unity"
+          % (20 * math.log10(gh7), P))
+
+
+headroom_check()
 
 # Limiter: everything at full scale on a 7.1 device.
 inst = Inst("master")

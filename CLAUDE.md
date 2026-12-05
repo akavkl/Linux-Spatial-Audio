@@ -142,6 +142,12 @@ Decisions and facts from M5:
 - Laptop speakers (`...HiFi__Speaker__sink`, reached with a temporary `target.object` on `master_position.output`, removed afterwards; the default output was not changed): virtual SL, SR, RL, RR and 4 heights on FL/FR; 7.1.4 noise bit-exact; swapped control +2.3 dB.
 - `master_ambisonics.output` keeps a `target.object` set by the script (it follows the Master's device): expected.
 
+## Fix: volume dips (2026-12-05)
+
+- Symptom (user): the volume randomly dipped. Cider sends 7.1 (8 channels); spatial tracks fill the surrounds. On a device with fewer speakers (the X4 on its stereo profile, speakers mode) the fold-down (FL + 0.707 FC + 0.5 LFE + 4 virtual surrounds through crosstalk filters onto FL/FR) raised peaks ~6 dB (offline: 7.1 noise at -20 dBFS per channel peaked at -0.1 dBFS), and the linked limiter pulled all sound down for ~80 ms each time. Stereo tracks never triggered it; a 60 s live watch showed the renderer itself exact (output = input, 48 samples late).
+- Fix (user's choice: headroom by active channels): every design carries `energy[o][i]`, the energy of input i's whole response at output o (gain path plus filters, added in time). For the beds (`master` only: the scene's channels are encodings of the same sources, not independent), one gain for all outputs = 1 / sqrt(max over outputs of the sum over inputs that carried signal in the last 2 s), never above 1, gliding over 0.5 s; exactly 1.0 when nothing folds (stereo on stereo, any 1:1 layout stays bit-exact). The limiter stays as the last resort. Status: `headroom_db`. 7.1 on stereo pass-through: -5.74 dB (power sum 3.75); speakers mode: peaks -2.4 dBFS, limiter never engages.
+- Hidden test setting `test_no_headroom = 1` (`check_plugin.py`'s `configure` sets it by default; `headroom_check` and the user's settings don't): gain matrices measured one input at a time would otherwise see all recently fed inputs as playing.
+
 ## Open items
 
 - Layout switching was tested live on 2026-12-04 (v1.0.1). With the built-in stereo output (`alsa_output.pci-0000_80_1f.3.analog-stereo`, volume 150%) as the default, the Master and Master Ambisonics moved to it and switched to stereo. `tests/check_recording.py` matched the stereo mix (FL = 0.8450·L + 0.1594·R) to -136 dB. Switching back to `master_position` returned both to 7.1 on the Sound Blaster. Changing the default output interrupts the user's listening; ask first.
