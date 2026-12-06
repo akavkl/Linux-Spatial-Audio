@@ -68,6 +68,12 @@ const DROP_S: f32 = 0.005;
 /// delayed gain-path inputs).
 pub(crate) const CHUNK: usize = 1024;
 
+/// `master_objects`: distance between two channels of the encoded scene, one
+/// cache line more than MAX_N, so a tile of every channel falls in a different
+/// cache set when the gain kernel mixes them (at exactly MAX_N, a power of
+/// two, 64 channels onto a 7.1 device measured 15.3 us instead of 8.4).
+const SCENE_STRIDE: usize = engine::MAX_N + 16;
+
 /// The three plugins in this library. `master_objects` renders its scene
 /// with the scene's designs (`Kind::Decoder`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -271,7 +277,7 @@ struct Instance {
     hist_on: bool,
     last_serial: f32,
     limiter: Limiter,
-    /// `master_objects`: the objects' state, the encoded scene (NCH x MAX_N),
+    /// `master_objects`: the objects' state, the encoded scene (NCH x SCENE_STRIDE),
     /// and the latency the encoder adds (half the interpolator).
     objects: Option<Box<objects::Objects>>,
     scene: Vec<f32>,
@@ -347,7 +353,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         hist_on: false,
         last_serial: cfg.serial as f32,
         limiter: Limiter::new(rate),
-        scene: if objs.is_some() { vec![0.0; sh::NCH * engine::MAX_N] } else { Vec::new() },
+        scene: if objs.is_some() { vec![0.0; sh::NCH * SCENE_STRIDE] } else { Vec::new() },
         objects: objs,
         extra_latency,
         headroom: plugin == PluginKind::Master,
@@ -695,7 +701,7 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         if let Some(o) = s.objects.as_mut() {
             let mut sc = [ptr::null_mut::<f32>(); 64];
             for (c, p) in sc.iter_mut().enumerate().take(sh::NCH) {
-                *p = unsafe { s.scene.as_mut_ptr().add(c * engine::MAX_N) };
+                *p = unsafe { s.scene.as_mut_ptr().add(c * SCENE_STRIDE) };
             }
             unsafe { o.encode(&ins_sub[..n_in], &sc[..sh::NCH], sub) };
             for c in 0..sh::NCH {

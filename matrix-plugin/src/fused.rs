@@ -10,7 +10,8 @@
 //!   granule carries signal (`Bits`), and with `HIST` writes the history ring
 //!   in the same pass; it also gives the active mask and the quiet counters.
 //!   Later stages read the bits instead of the samples (`Silence`): the
-//!   engine skips silent segments without copying or scanning them.
+//!   engine skips silent segments without copying or scanning them, and so
+//!   never has to shift a silent input's window at a block end.
 //! - Output pass (`out_pass::<N_OUT, SD, FADE, SDO, HR>`, 36 x 18 variants):
 //!   per `TILE`-sample tile of a chunk, over the live outputs, in this order
 //!   per sample: sum_diff of the current (SD) and the old (SDO) set, the
@@ -669,7 +670,7 @@ mod tests {
     // ------------------------------------------------------------ output pass
 
     /// Today's order, per sample: sum_diff of each set, crossfade, headroom
-    /// (as `apply_headroom`), limiter (`Limiter::process`).
+    /// (as `apply_headroom` did before the output pass), limiter (`Limiter::process`).
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     fn reference(
         outs: &mut [Vec<f32>],

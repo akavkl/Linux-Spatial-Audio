@@ -38,7 +38,8 @@
 //!
 //! - Silence: `render` takes the input pass's granule bits (`fused::Silence`);
 //!   at zero latency the new samples of a segment those bits mark silent are
-//!   neither copied nor scanned (the window there already holds zeros).
+//!   neither copied nor scanned (the window there already holds zeros), and a
+//!   window known silent is not shifted at its block's end (`shift_window`).
 //!
 //! Data layout (SoA): filter spectra [pair][partition][bin] in separate re/im
 //! planes; lanes [input][slot][bin]; nonzero flags per window and slot, so
@@ -532,6 +533,24 @@ impl Lane {
     }
 }
 
+/// A window `w[..2b]` at its block's end: the second half becomes the first,
+/// the second is zeroed. `nz` (bit 0: first half may carry signal, bit 1: the
+/// second) is never clear for a half that holds signal, so a window known
+/// silent is left alone, and one whose second half is silent only has its
+/// first half zeroed: silent inputs cost no copies at block ends.
+#[inline(always)]
+fn shift_window(w: &mut [f32], b: usize, nz: &mut u8) {
+    match *nz {
+        0 => {}
+        1 => w[..b].iter_mut().for_each(|x| *x = 0.0),
+        _ => {
+            w.copy_within(b..2 * b, 0);
+            w[b..2 * b].iter_mut().for_each(|x| *x = 0.0);
+        }
+    }
+    *nz >>= 1;
+}
+
 /// Transform buffers.
 struct Fft {
     time: Vec<f32>,
@@ -972,10 +991,7 @@ impl State {
                     self.push_cur(fir, &mut lane, seg_end);
                 }
                 for i in 0..ni {
-                    let w0 = i * 2 * self.bm;
-                    self.win.copy_within(w0 + b..w0 + 2 * b, w0);
-                    self.win[w0 + b..w0 + 2 * b].iter_mut().for_each(|x| *x = 0.0);
-                    self.win_nz[i] >>= 1;
+                    shift_window(&mut self.win[i * 2 * self.bm..], b, &mut self.win_nz[i]);
                 }
                 self.fill = 0;
             }
@@ -1070,9 +1086,7 @@ impl State {
                             self.work += work_fft(b);
                         }
                     }
-                    self.swin.copy_within(w0 + b..w0 + 2 * b, w0);
-                    self.swin[w0 + b..w0 + 2 * b].iter_mut().for_each(|x| *x = 0.0);
-                    self.swin_nz[i] >>= 1;
+                    shift_window(&mut self.swin[w0..], b, &mut self.swin_nz[i]);
                 }
                 self.sfill = 0;
             }
