@@ -20,6 +20,7 @@ mod config;
 mod ctc;
 mod design;
 mod engine;
+mod fused;
 #[doc(hidden)]
 pub mod ffi; // public only so the Rust tests can call the plugin through its C ABI
 mod geometry;
@@ -45,6 +46,7 @@ use std::thread::{JoinHandle, Thread};
 use config::Config;
 use design::Kind;
 use engine::{History, Mixed};
+use fused::{Bits, GRAN, GWORDS, Headroom, InputPass, OutPass, Silence};
 use kernel::{Plan, TILE};
 use limiter::Limiter;
 use positions::{NAMES, N_POS};
@@ -282,11 +284,11 @@ struct Instance {
     quiet: [u32; 64],
     hold: u32,
     glide: f32,
-    hr_gain: f32,
-    hr_target: f32,
-    hr_step: f32,
+    hr: Headroom,
     hr_key: (usize, u64),
     drop: f32,
+    /// The input pass's granule bits of the sub-block being rendered.
+    bits: [Bits; 64],
 }
 
 impl Instance {
@@ -352,11 +354,10 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         quiet: [u32::MAX; 64],
         hold: (HOLD_S * rate) as u32,
         glide: (GLIDE_S * rate).max(1.0),
-        hr_gain: 1.0,
-        hr_target: 1.0,
-        hr_step: 0.0,
+        hr: Headroom { gain: 1.0, target: 1.0, step: 0.0 },
         hr_key: (0, 0),
         drop: (DROP_S * rate).max(1.0),
+        bits: [[0; GWORDS]; 64],
     };
     let mut inst = inst;
     // Touch the large buffers here (PipeWire's main thread), not in the first run().
@@ -439,85 +440,145 @@ fn rebuild_plan(set: &mut RenderSet, n_in: usize, active: u64) {
     }
 }
 
+/// One chunk for one set (see `render_set`).
+struct SetCall<'a> {
+    tile: kernel::TileFn,
+    /// The inputs at the chunk's start (n_in valid) and the 35 outputs.
+    ins: &'a [*const f32],
+    outs: &'a [*mut f32],
+    len: usize,
+    /// Samples in the history after this chunk.
+    after: usize,
+    /// Inputs with signal in the enclosing sub-block (a superset of this
+    /// chunk's, which is still exact: a silent input in the plan adds zeros).
+    active: u64,
+    /// The input pass's granule bits for the sub-block; the chunk starts
+    /// `g0` granules into them.
+    bits: &'a [Bits; 64],
+    g0: usize,
+    hist: &'a History,
+    /// Gain-path inputs read late, where the history can't lend them in place.
+    delayed: &'a mut [f32],
+    now: u64,
+    /// The caller's block size.
+    want_n: usize,
+    /// The set this one was prepared beside, rendered for the same samples
+    /// just before.
+    donor: Option<&'a engine::State>,
+}
+
+const FILT_NONE: u8 = 0;
+const FILT_DIRECT: u8 = 1;
+const FILT_FEEDS: u8 = 2;
+
 /// One set's contribution for `len` samples starting at time `now`: gains
-/// (from inputs read `gain_delay` samples late when the design has one) into
-/// `outs`, then the filters added on top. `after`: samples in the history
-/// after this chunk. `active`: inputs with signal in the enclosing sub-block
-/// (a superset of this chunk's, which is still exact: a silent input in the
-/// plan adds zeros). `want_n`: the caller's block size; `donor`: the set
-/// this one was prepared beside, rendered for the same samples just before.
+/// into `outs` (with DELAYED, from inputs read `gain_delay` samples late:
+/// only inputs the gains use and the history doesn't know to be silent, in
+/// place where it can), then the filters added on top (FILT: none, on the
+/// inputs, on virtual-speaker feeds), which skip what the granule bits mark
+/// silent. A precompiled variant per input count and flags (`set_fn`).
 ///
 /// # Safety
 /// `ins` / `outs` valid for `len` samples; `delayed` holds n_in x CHUNK.
-#[allow(clippy::too_many_arguments)]
-unsafe fn render_one(
-    tile: kernel::TileFn,
-    n_in: usize,
-    set: &mut RenderSet,
-    ins: &[*const f32],
-    outs: &[*mut f32],
-    len: usize,
-    after: usize,
-    active: u64,
-    hist: &History,
-    delayed: &mut [f32],
-    now: u64,
-    want_n: usize,
-    donor: Option<&engine::State>,
-) {
-    let active_in = active; // inputs with signal (not delayed): the feeds use these
-    let d = set.design.gain_delay;
+unsafe fn render_set<const N_IN: usize, const DELAYED: bool, const FILT: u8>(c: &mut SetCall, set: &mut RenderSet) {
     let mut gin = [ptr::null::<f32>(); 64];
-    let active = if d == 0 {
-        gin[..n_in].copy_from_slice(ins);
-        active
-    } else {
-        for (i, g) in gin.iter_mut().enumerate().take(n_in) {
-            let dst = &mut delayed[i * CHUNK..i * CHUNK + len];
-            hist.copy_window(i, after + d, dst);
-            *g = dst.as_ptr();
+    let active = if DELAYED {
+        let back = c.after + set.design.gain_delay;
+        let mut act = 0u64;
+        let mut m = set.gain_inputs;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if c.hist.is_zero(i, back, c.len) {
+                continue;
+            }
+            act |= 1 << i;
+            gin[i] = match c.hist.window(i, back, c.len) {
+                Some(w) => w.as_ptr(),
+                None => {
+                    let dst = &mut c.delayed[i * CHUNK..i * CHUNK + c.len];
+                    c.hist.copy_window(i, back, dst);
+                    dst.as_ptr()
+                }
+            };
         }
-        unsafe { kernel::active_mask(&gin[..n_in], len) }
+        act
+    } else {
+        gin[..N_IN].copy_from_slice(&c.ins[..N_IN]);
+        c.active
     };
-    rebuild_plan(set, n_in, active);
+    rebuild_plan(set, N_IN, active);
     unsafe {
-        kernel::clear_dead(outs, &set.plan, len);
-        render(tile, &set.plan, &gin[..n_in], outs, len);
+        kernel::clear_dead(c.outs, &set.plan, c.len);
+        render(c.tile, &set.plan, &gin[..N_IN], c.outs, c.len);
+    }
+    if FILT == FILT_NONE {
+        return;
     }
     let RenderSet { design, fir: state, feeds, feed_plan, feed_key, mix_scratch, .. } = set;
-    match (design.fir.as_ref(), state.as_mut(), design.feeds.as_ref()) {
-        (Some(fir), Some(st), Some(fd)) => {
-            // Virtual speakers: inputs (not delayed) -> feeds -> filters.
-            let nv = fd.virt.len();
-            if *feed_key != Some(active_in) {
-                feed_plan.rebuild(&fd.gains, n_in, active_in, u64::MAX);
-                *feed_key = Some(active_in);
-            }
-            let mut fo = [ptr::null_mut::<f32>(); 64];
-            let mut fi = [ptr::null::<f32>(); 64];
-            for k in 0..nv {
-                fo[k] = unsafe { feeds.as_mut_ptr().add(k * CHUNK) };
-                fi[k] = fo[k];
-            }
-            unsafe {
-                kernel::clear_dead(&fo[..nv], feed_plan, len);
-                render(tile, feed_plan, ins, &fo[..nv], len);
-            }
-            let mixed = Mixed { hist, gains: &fd.gains, n_in, scratch: mix_scratch };
-            unsafe { st.render(fir, &fi[..nv], outs, len, &mixed, after, now, want_n, None) };
-        }
-        (Some(fir), Some(st), None) => unsafe { st.render(fir, ins, outs, len, hist, after, now, want_n, donor) },
-        _ => {}
+    let (Some(fir), Some(st)) = (design.fir.as_ref(), state.as_mut()) else { return };
+    if FILT == FILT_DIRECT {
+        let silence = Silence { bits: c.bits, g0: c.g0 };
+        unsafe { st.render(fir, c.ins, c.outs, c.len, &silence, c.hist, c.after, c.now, c.want_n, c.donor) };
+        return;
     }
-    if set.design.sum_diff {
-        // Mirror-symmetric headphone filters: FL, FR hold A, B.
-        let (l, r) = unsafe { (std::slice::from_raw_parts_mut(outs[0], len), std::slice::from_raw_parts_mut(outs[1], len)) };
-        for (a, b) in l.iter_mut().zip(r.iter_mut()) {
-            let (x, y) = (*a, *b);
-            *a = x + y;
-            *b = x - y;
-        }
+    // Virtual speakers: inputs (not delayed) -> feeds -> filters.
+    let Some(fd) = design.feeds.as_ref() else { return };
+    let nv = fd.virt.len();
+    if *feed_key != Some(c.active) {
+        feed_plan.rebuild(&fd.gains, N_IN, c.active, u64::MAX);
+        *feed_key = Some(c.active);
     }
+    let mut fo = [ptr::null_mut::<f32>(); 64];
+    let mut fi = [ptr::null::<f32>(); 64];
+    for k in 0..nv {
+        fo[k] = unsafe { feeds.as_mut_ptr().add(k * CHUNK) };
+        fi[k] = fo[k];
+    }
+    unsafe {
+        kernel::clear_dead(&fo[..nv], feed_plan, c.len);
+        render(c.tile, feed_plan, c.ins, &fo[..nv], c.len);
+    }
+    // A feed may carry signal where any input it mixes does.
+    let mut fbits = [[0u64; GWORDS]; 64];
+    let mut start = 0;
+    for (&k, &end) in feed_plan.live_out.iter().zip(&feed_plan.live_end) {
+        let end = end as usize;
+        let b = &mut fbits[k as usize];
+        for &i in &feed_plan.term_in[start..end] {
+            for (w, &x) in b.iter_mut().zip(&c.bits[i as usize]) {
+                *w |= x;
+            }
+        }
+        start = end;
+    }
+    let mixed = Mixed { hist: c.hist, gains: &fd.gains, n_in: N_IN, scratch: mix_scratch };
+    let silence = Silence { bits: &fbits[..nv], g0: c.g0 };
+    unsafe { st.render(fir, &fi[..nv], c.outs, c.len, &silence, &mixed, c.after, c.now, c.want_n, None) };
+}
+
+type SetFn = unsafe fn(&mut SetCall, &mut RenderSet);
+
+macro_rules! set_rows {
+    ($n:expr) => {
+        [
+            [render_set::<$n, false, FILT_NONE>, render_set::<$n, false, FILT_DIRECT>, render_set::<$n, false, FILT_FEEDS>],
+            [render_set::<$n, true, FILT_NONE>, render_set::<$n, true, FILT_DIRECT>, render_set::<$n, true, FILT_FEEDS>],
+        ]
+    };
+}
+
+/// `[n_in is NCH][DELAYED][FILT]`: every variant, compiled ahead of time.
+static RENDER_SET: [[[SetFn; 3]; 2]; 2] = [set_rows!({ N_POS }), set_rows!({ sh::NCH })];
+
+/// The set render for `n_in` inputs (N_POS or NCH) and this design.
+fn set_fn(n_in: usize, d: &design::Design) -> SetFn {
+    let filt = match (&d.fir, &d.feeds) {
+        (None, _) => FILT_NONE,
+        (Some(_), None) => FILT_DIRECT,
+        (Some(_), Some(_)) => FILT_FEEDS,
+    };
+    RENDER_SET[(n_in == sh::NCH) as usize][(d.gain_delay > 0) as usize][filt as usize]
 }
 
 /// Prepares `set` (not rendering yet) for the `len` samples starting at
@@ -608,6 +669,19 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         s.hist.restart();
     }
     s.hist_on = need_hist;
+    let mut live = [0u8; N_POS];
+    let mut n_live = 0;
+    for o in 0..N_POS {
+        if live_mask >> o & 1 != 0 {
+            live[n_live] = o as u8;
+            n_live += 1;
+        }
+    }
+    // The precompiled variants for this call.
+    let input = fused::input_fn(n_in, s.hist_on);
+    let render_cur = set_fn(n_in, &cur.design);
+    let render_old = if s.fading.is_null() { None } else { Some(set_fn(n_in, &unsafe { &*s.fading }.design)) };
+    let sd_old = !s.fading.is_null() && unsafe { &*s.fading }.design.sum_diff;
     let step = 1.0 / s.fade_len as f32;
     let mut done = 0;
     while done < n {
@@ -628,12 +702,13 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                 ins_sub[c] = sc[c];
             }
         }
-        let active = unsafe { kernel::active_mask(&ins_sub[..n_in], sub) };
-        for (i, q) in s.quiet.iter_mut().enumerate().take(n_in) {
-            *q = if active >> i & 1 != 0 { 0 } else { q.saturating_add(sub as u32) };
-        }
-        if s.hist_on {
-            unsafe { s.hist.push(&ins_sub[..n_in], active, sub) };
+        // One pass over the inputs: granule bits, history, quiet counters.
+        let active = {
+            let mut p = InputPass { ins: &ins_sub[..n_in], n: sub, hist: &mut s.hist, bits: &mut s.bits, quiet: &mut s.quiet };
+            unsafe { input(&mut p) }
+        };
+        if s.headroom {
+            update_headroom(s, n_in, &live[..n_live]);
         }
         let mut t = 0;
         while t < sub {
@@ -649,34 +724,55 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                 outs_at[o] = unsafe { s.outs[o].add(at) };
             }
             let now = s.clock + at as u64;
+            let mut call = SetCall {
+                tile: s.tile,
+                ins: &ins_at[..n_in],
+                outs: &outs_at,
+                len,
+                after,
+                active,
+                bits: &s.bits,
+                g0: t / GRAN,
+                hist: &s.hist,
+                delayed: &mut s.delayed,
+                now,
+                want_n,
+                donor: None,
+            };
             // The old set first: the new one reuses its spectra of shared inputs.
             let mut old_at = [ptr::null_mut::<f32>(); N_POS];
-            if !s.fading.is_null() {
+            if let Some(render_old) = render_old {
                 let old = unsafe { &mut *s.fading };
                 for (o, p) in old_at.iter_mut().enumerate() {
                     *p = unsafe { s.scratch.as_mut_ptr().add(o * CHUNK) };
                 }
-                unsafe {
-                    render_one(s.tile, n_in, old, &ins_at[..n_in], &old_at, len, after, active, &s.hist, &mut s.delayed, now, want_n, None)
-                };
+                call.outs = &old_at;
+                unsafe { render_old(&mut call, old) };
+                call.outs = &outs_at;
+                call.donor = lender(old);
             }
-            let donor = if s.fading.is_null() { None } else { lender(unsafe { &*s.fading }) };
-            unsafe { render_one(s.tile, n_in, cur, &ins_at[..n_in], &outs_at, len, after, active, &s.hist, &mut s.delayed, now, want_n, donor) };
+            unsafe { render_cur(&mut call, cur) };
             if !s.preparing.is_null() {
                 let new = unsafe { &mut *s.preparing };
                 if !new.ready || new.fir.is_some() {
                     prepare_one(new, n_in, len, after, &s.hist, now, lender(cur));
                 }
             }
-            if !s.fading.is_null() {
-                for o in (0..N_POS).filter(|o| live_mask >> o & 1 != 0) {
-                    let new = unsafe { std::slice::from_raw_parts_mut(outs_at[o], len) };
-                    let prev = unsafe { std::slice::from_raw_parts(old_at[o], len) };
-                    for (k, (y, &x)) in new.iter_mut().zip(prev).enumerate() {
-                        let w = ((s.fade_pos + k) as f32 * step).min(1.0);
-                        *y = *y * w + x * (1.0 - w);
-                    }
-                }
+            // One pass over the outputs: sum_diff, crossfade, headroom, limiter.
+            let fading = render_old.is_some();
+            let out = fused::out_fn(n_live, cur.design.sum_diff, fading, sd_old, fused::hr_mode(&s.hr));
+            let mut p = OutPass {
+                outs: &outs_at,
+                old: &old_at,
+                live: &live[..n_live],
+                len,
+                fade_pos: s.fade_pos,
+                fade_step: step,
+                hr: &mut s.hr,
+                lim: &mut s.limiter,
+            };
+            unsafe { out(&mut p) };
+            if fading {
                 s.fade_pos += len;
             }
             t += len;
@@ -690,19 +786,6 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
     }
     s.clock += n as u64;
 
-    let mut live = [0u8; N_POS];
-    let mut n_live = 0;
-    for o in 0..N_POS {
-        if live_mask >> o & 1 != 0 {
-            live[n_live] = o as u8;
-            n_live += 1;
-        }
-    }
-    if s.headroom {
-        unsafe { apply_headroom(s, n_in, &live[..n_live], n) };
-    }
-    unsafe { s.limiter.process(&s.outs, &live[..n_live], n) };
-
     unsafe {
         *s.ports[n_in + N_POS + 1] = cur.serial as f32;
         *s.ports[n_in + N_POS + 2] = (cur.design.latency + s.extra_latency) as f32;
@@ -715,11 +798,9 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
 /// DROP_S, up to a higher one over GLIDE_S, and straight at the target when
 /// nothing carried signal before (silence, the instance's start), so playback
 /// never starts louder than it settles. Exactly 1.0 (outputs untouched) when
-/// nothing folds.
-///
-/// # Safety
-/// `s.outs[o]` valid for `n` samples for every `o` in `live`.
-unsafe fn apply_headroom(s: &mut Instance, n_in: usize, live: &[u8], n: usize) {
+/// nothing folds. Sets the target once per sub-block, after the input pass
+/// updated the quiet counters; the output pass glides and applies it.
+fn update_headroom(s: &mut Instance, n_in: usize, live: &[u8]) {
     let mut mask = 0u64;
     for (i, &q) in s.quiet.iter().enumerate().take(n_in) {
         if q < s.hold {
@@ -727,48 +808,32 @@ unsafe fn apply_headroom(s: &mut Instance, n_in: usize, live: &[u8], n: usize) {
         }
     }
     let key = (s.current as usize, mask);
-    if key != s.hr_key {
-        let d = &unsafe { &*s.current }.design;
-        let mut worst = 0.0f32;
-        for &o in live {
-            let row = &d.energy[o as usize * n_in..(o as usize + 1) * n_in];
-            let p: f32 = row.iter().enumerate().filter(|(i, _)| mask >> i & 1 != 0).map(|(_, e)| e).sum();
-            worst = worst.max(p);
-        }
-        let target = if worst > 1.0 && !d.no_headroom { 1.0 / worst.sqrt() } else { 1.0 };
-        // Nothing carried signal before (silence, or the instance's start):
-        // start at the target. Otherwise down over DROP_S, up over GLIDE_S.
-        let was_silent = s.hr_key.1 == 0;
-        s.hr_key = key;
-        s.hr_target = target;
-        if was_silent {
-            s.hr_gain = target;
-            s.hr_step = 0.0;
-        } else {
-            let over = if target < s.hr_gain { s.drop } else { s.glide };
-            s.hr_step = (target - s.hr_gain) / over;
-        }
-        s.shared.headroom_centi_db.store((2000.0 * target.log10()).round() as i32, Ordering::Relaxed);
-        if let Some(t) = &s.worker_thread {
-            t.unpark();
-        }
-    }
-    if s.hr_gain == 1.0 && s.hr_target == 1.0 {
+    if key == s.hr_key {
         return;
     }
-    for k in 0..n {
-        if s.hr_gain != s.hr_target {
-            s.hr_gain += s.hr_step;
-            if (s.hr_step > 0.0 && s.hr_gain >= s.hr_target) || (s.hr_step < 0.0 && s.hr_gain <= s.hr_target) || s.hr_step == 0.0 {
-                s.hr_gain = s.hr_target;
-            }
-        }
-        let g = s.hr_gain;
-        if g != 1.0 {
-            for &o in live {
-                unsafe { *s.outs[o as usize].add(k) *= g };
-            }
-        }
+    let d = &unsafe { &*s.current }.design;
+    let mut worst = 0.0f32;
+    for &o in live {
+        let row = &d.energy[o as usize * n_in..(o as usize + 1) * n_in];
+        let p: f32 = row.iter().enumerate().filter(|(i, _)| mask >> i & 1 != 0).map(|(_, e)| e).sum();
+        worst = worst.max(p);
+    }
+    let target = if worst > 1.0 && !d.no_headroom { 1.0 / worst.sqrt() } else { 1.0 };
+    // Nothing carried signal before (silence, or the instance's start):
+    // start at the target. Otherwise down over DROP_S, up over GLIDE_S.
+    let was_silent = s.hr_key.1 == 0;
+    s.hr_key = key;
+    s.hr.target = target;
+    if was_silent {
+        s.hr.gain = target;
+        s.hr.step = 0.0;
+    } else {
+        let over = if target < s.hr.gain { s.drop } else { s.glide };
+        s.hr.step = (target - s.hr.gain) / over;
+    }
+    s.shared.headroom_centi_db.store((2000.0 * target.log10()).round() as i32, Ordering::Relaxed);
+    if let Some(t) = &s.worker_thread {
+        t.unpark();
     }
 }
 

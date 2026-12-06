@@ -6,8 +6,9 @@
 //!   (instant attack), then recovers with an 80 ms time constant (release).
 //! - Below the threshold (-0.5 dBFS, a margin for inter-sample peaks) the gain
 //!   is exactly 1.0, so quiet content stays bit-exact.
-//! - Fast path: with the gain at 1.0, one peak scan per block; if nothing is
-//!   above the threshold, no sample is touched.
+//! - Runs inside the fused output pass (`fused::out_pass`), one tile at a
+//!   time (`tile_gains`): with the gain at 1.0 and no peak above the
+//!   threshold, no sample of the tile is touched.
 
 pub struct Limiter {
     /// Attenuation 1 - gain (0 = unity). Kept as attenuation so the release can
@@ -31,8 +32,46 @@ impl Limiter {
         self.att = 0.0;
     }
 
+    /// The gain is exactly 1.0: a tile with no |x| above the threshold
+    /// passes untouched (the fused output pass's fast path).
+    pub fn at_unity(&self) -> bool {
+        self.att == 0.0
+    }
+
+    /// The threshold as the bits of a positive f32: for |x| bits (sign
+    /// cleared) the integer order is the order of magnitudes.
+    pub fn threshold_bits(&self) -> u32 {
+        self.thr.to_bits()
+    }
+
+    /// One tile of the fused output pass: `peak[k]` is sample k's largest
+    /// |x| over the live outputs; fills `g` with the gains to apply and
+    /// returns false when they are all exactly 1.0 (nothing to apply). The
+    /// same per-sample steps as `process`, whose block-wide fast path becomes
+    /// per tile: at unity with no peak above the threshold, nothing changes.
+    pub fn tile_gains(&mut self, peak: &[f32], g: &mut [f32]) -> bool {
+        if self.att == 0.0 && peak.iter().all(|&p| p <= self.thr) {
+            return false;
+        }
+        let mut any = false;
+        for (&p, gk) in peak.iter().zip(g.iter_mut()) {
+            let need = if p > self.thr { 1.0 - self.thr / p } else { 0.0 };
+            self.att = (self.att * self.decay).max(need);
+            if need == 0.0 && self.att < 1e-6 {
+                self.att = 0.0;
+            }
+            *gk = 1.0 - self.att;
+            any |= self.att != 0.0;
+        }
+        any
+    }
+
+    /// The whole limiter over `n` samples of the live outputs: the reference
+    /// for `tile_gains` (the fused output pass's tests).
+    ///
     /// # Safety
     /// Every `outs[o]` for `o` in `live` must be valid for `n` samples.
+    #[cfg(test)]
     pub unsafe fn process(&mut self, outs: &[*mut f32], live: &[u8], n: usize) {
         if self.att == 0.0 {
             // |x| as bits: for finite floats the integer order is the magnitude order.

@@ -36,9 +36,14 @@
 //!   window transforms per input per block of the call's length; nothing
 //!   rebuilds a lane in one call.
 //!
+//! - Silence: `render` takes the input pass's granule bits (`fused::Silence`);
+//!   at zero latency the new samples of a segment those bits mark silent are
+//!   neither copied nor scanned (the window there already holds zeros).
+//!
 //! Data layout (SoA): filter spectra [pair][partition][bin] in separate re/im
 //! planes; lanes [input][slot][bin]; nonzero flags per window and slot, so
-//! silent inputs skip transforms and multiplies. Filter spectra are pre-scaled
+//! silent inputs skip transforms and multiplies. The input history keeps each
+//! channel's ring one cache line further than a power of two (`STRIDE`). Filter spectra are pre-scaled
 //! by 1/(2B), the factor the inverse FFT leaves out. `Fir::new` and
 //! `State::new` allocate (worker thread); `render` and `prepare` never do.
 
@@ -46,6 +51,8 @@ use std::sync::Arc;
 
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+
+use crate::fused::{self, Bits, Silence};
 
 pub const MIN_B: usize = 32;
 pub const MAX_B: usize = 2048;
@@ -274,6 +281,13 @@ impl Windows for Mixed<'_> {
     }
 }
 
+/// Distance between two channels' rings in `History::data`: one cache line
+/// more than RING, so the same position of every channel falls in a different
+/// cache set. (At exactly RING, a power of two, a tile of every input mapped to
+/// the same few sets: the gain kernel reading delayed inputs in place lost them
+/// to conflict misses, measured +30 % on 64 inputs.)
+const STRIDE: usize = RING + 16;
+
 /// Input history of an instance: the last RING samples of every input. Silent
 /// channels stop being written once their history is all zeros.
 pub struct History {
@@ -287,7 +301,7 @@ pub struct History {
 
 impl History {
     pub fn new(n_ch: usize) -> History {
-        let mut data = vec![0.0; n_ch * RING];
+        let mut data = vec![0.0; n_ch * STRIDE];
         prefault(&mut data);
         History { data, zero_run: vec![RING; n_ch], pos: 0, filled: RING }
     }
@@ -311,17 +325,18 @@ impl History {
     }
 
     /// Appends n samples of every input (`active`: bit c set when input c has
-    /// signal this block).
+    /// signal this block): the reference for `push_scan` (`fused` tests).
     ///
     /// # Safety
     /// Every `ins[c]` must be valid for `n` samples.
+    #[cfg(test)]
     pub unsafe fn push(&mut self, ins: &[*const f32], active: u64, n: usize) {
         for (c, &src) in ins.iter().enumerate() {
             let silent = active >> c & 1 == 0;
             if silent && self.zero_run[c] >= RING {
                 continue;
             }
-            let base = c * RING;
+            let base = c * STRIDE;
             let mut p = self.pos;
             let mut k = 0;
             while k < n {
@@ -341,6 +356,71 @@ impl History {
         self.filled = (self.filled + n).min(RING);
     }
 
+    /// The fused input pass's history write (`fused::input_pass`): the
+    /// granule bits of channel `c`'s next `x.len()` samples (bit g: samples
+    /// [g GRAN, (g + 1) GRAN) of `x`), then, while they are in L1, the samples
+    /// into the ring with one bulk copy per contiguous run (a cold ring is
+    /// written in whole lines, never read first). A silent block is stored as
+    /// zeros, or not at all when the channel's whole ring is already silent.
+    /// True when any sample carries signal. Call for every channel, then
+    /// `advance`.
+    pub fn push_scan(&mut self, c: usize, x: &[f32], bits: &mut Bits) -> bool {
+        let n = x.len();
+        debug_assert!(n <= MAX_N);
+        let any = fused::scan_channel(x, bits);
+        let ring_silent = self.zero_run[c] >= RING;
+        if any || !ring_silent {
+            let ring = &mut self.data[c * STRIDE..c * STRIDE + RING];
+            // At most two contiguous runs: up to the ring's end, then from its start.
+            let first = (RING - self.pos).min(n);
+            let (a, b) = (&mut ring[self.pos..self.pos + first], 0..n - first);
+            if any {
+                a.copy_from_slice(&x[..first]);
+                ring[b].copy_from_slice(&x[first..]);
+            } else {
+                a.fill(0.0);
+                ring[b].fill(0.0);
+            }
+        }
+        self.zero_run[c] = if any { 0 } else { (self.zero_run[c] + n).min(RING) };
+        any
+    }
+
+    /// After `push_scan` of every channel: the ring position moves on by `n`.
+    pub fn advance(&mut self, n: usize) {
+        self.pos = (self.pos + n) & (RING - 1);
+        self.filled = (self.filled + n).min(RING);
+    }
+
+    /// The `len` samples of channel `c` that end `back` samples before now, in
+    /// place: None when they wrap around the ring's end or reach back before
+    /// the valid samples (use `copy_window`).
+    pub fn window(&self, c: usize, back: usize, len: usize) -> Option<&[f32]> {
+        if back + len > self.filled {
+            return None;
+        }
+        let start = (self.pos + 2 * RING - back - len) & (RING - 1);
+        if start + len > RING {
+            return None;
+        }
+        Some(&self.data[c * STRIDE + start..c * STRIDE + start + len])
+    }
+
+    /// Same samples (by value: -0.0 equals 0.0), runs, position and fill.
+    #[cfg(test)]
+    pub fn same_as(&self, o: &History) -> Result<(), String> {
+        if (self.pos, self.filled) != (o.pos, o.filled) {
+            return Err(format!("pos/filled {:?} vs {:?}", (self.pos, self.filled), (o.pos, o.filled)));
+        }
+        if self.zero_run != o.zero_run {
+            return Err(format!("zero runs {:?} vs {:?}", self.zero_run, o.zero_run));
+        }
+        match self.data.iter().zip(&o.data).position(|(a, b)| a != b) {
+            Some(k) => Err(format!("sample {} of channel {}: {} vs {}", k % STRIDE, k / STRIDE, self.data[k], o.data[k])),
+            None => Ok(()),
+        }
+    }
+
     /// Copies the `dst.len()` samples of channel `c` that end `back` samples
     /// before now into `dst`.
     pub fn copy_window(&self, c: usize, back: usize, dst: &mut [f32]) {
@@ -351,7 +431,7 @@ impl History {
         dst[..stale].iter_mut().for_each(|x| *x = 0.0);
         let (len, dst) = (len - stale, &mut dst[stale..]);
         let start = (self.pos + 2 * RING - back - len) & (RING - 1);
-        let base = c * RING;
+        let base = c * STRIDE;
         let first = (RING - start).min(len);
         dst[..first].copy_from_slice(&self.data[base + start..base + start + first]);
         dst[first..].copy_from_slice(&self.data[base..base + len - first]);
@@ -693,10 +773,13 @@ impl State {
     }
 
     /// Adds the filter outputs for the `n` samples starting at time `now` to
-    /// `outs`. `hist` already holds these samples plus `after` later ones (the
-    /// caller's later chunks); `want_n`: the caller's block size (picks the
-    /// block size used). `donor`: the design this one was prepared beside,
-    /// rendered for the same samples just before (its spectra are reused).
+    /// `outs`. `silence`: which samples of each input may carry signal (the
+    /// input pass's granule bits; zero latency skips the segments they mark
+    /// silent without reading them). `hist` already holds these samples plus
+    /// `after` later ones (the caller's later chunks); `want_n`: the caller's
+    /// block size (picks the block size used). `donor`: the design this one
+    /// was prepared beside, rendered for the same samples just before (its
+    /// spectra are reused).
     /// A state that was never prepared starts at once, as for an instance's
     /// first design: its history before `now` must be silent.
     ///
@@ -709,6 +792,7 @@ impl State {
         ins: &[*const f32],
         outs: &[*mut f32],
         n: usize,
+        silence: &Silence,
         hist: &W,
         after: usize,
         now: u64,
@@ -717,7 +801,7 @@ impl State {
     ) {
         self.work = 0.0;
         match fir.timing {
-            Timing::ZeroLatency => unsafe { self.render_zl(fir, ins, outs, n, hist, after, now, want_n, donor) },
+            Timing::ZeroLatency => unsafe { self.render_zl(fir, ins, outs, n, silence, hist, after, now, want_n, donor) },
             Timing::Fixed(_) => unsafe { self.run_fixed(fir, Some(outs), n, hist, after, now) },
         }
     }
@@ -771,6 +855,7 @@ impl State {
         ins: &[*const f32],
         outs: &[*mut f32],
         n: usize,
+        silence: &Silence,
         hist: &W,
         after: usize,
         now: u64,
@@ -846,14 +931,17 @@ impl State {
                 }
             }
             let len = (n - t).min(b - self.fill);
-            // The new samples go into the second half of each window.
+            // The new samples go into the second half of each window. Where
+            // the granule bits say silence the window already holds zeros
+            // (zeroed at every block end and activation): nothing to read.
             for (i, &c) in fir.inputs.iter().enumerate() {
+                if !silence.any(c, t, len) {
+                    continue;
+                }
                 let src = unsafe { std::slice::from_raw_parts(ins[c].add(t), len) };
                 let w0 = i * 2 * self.bm + b + self.fill;
                 self.win[w0..w0 + len].copy_from_slice(src);
-                if src.iter().any(|&x| x != 0.0) {
-                    self.win_nz[i] |= 2;
-                }
+                self.win_nz[i] |= 2;
             }
             let seg_end = now + (t + len) as u64;
             let block_end = self.fill + len == b;
@@ -901,7 +989,7 @@ impl State {
         let t_end = now + n as u64;
         if self.on_big {
             // Keep the small lane complete: a smaller block size can come any time.
-            unsafe { self.follow_small(fir, ins, n, now) };
+            unsafe { self.follow_small(fir, ins, n, silence, now) };
             debug_assert!(self.small.has(boundary(self.small.phase, self.small.b, t_end), self.small.r));
         }
         if self.rise.level != NONE && !self.rise_ready {
@@ -948,19 +1036,20 @@ impl State {
     /// While a larger lane plays: the small lane takes the `n` new samples
     /// into its own windows and, at each of its block ends, every input's
     /// window spectrum into its ring.
-    unsafe fn follow_small(&mut self, fir: &Fir, ins: &[*const f32], n: usize, now: u64) {
+    unsafe fn follow_small(&mut self, fir: &Fir, ins: &[*const f32], n: usize, silence: &Silence, now: u64) {
         let lv = &fir.levels[self.small.level];
         let (b, bins) = (lv.b, lv.b + 1);
         let mut t = 0;
         while t < n {
             let len = (n - t).min(b - self.sfill);
             for (i, &c) in fir.inputs.iter().enumerate() {
+                if !silence.any(c, t, len) {
+                    continue;
+                }
                 let src = unsafe { std::slice::from_raw_parts(ins[c].add(t), len) };
                 let w0 = i * 2 * b + b + self.sfill;
                 self.swin[w0..w0 + len].copy_from_slice(src);
-                if src.iter().any(|&x| x != 0.0) {
-                    self.swin_nz[i] |= 2;
-                }
+                self.swin_nz[i] |= 2;
             }
             self.sfill += len;
             t += len;
@@ -1320,6 +1409,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fused::{GRAN, GWORDS};
 
     struct Rng(u64);
     impl Rng {
@@ -1361,7 +1451,8 @@ mod tests {
         }
 
         /// One call at `pos` (absolute `now`); `prep_first`: prepare from the start (no unprepared start).
-        fn call(&mut self, ins: &[*const f32], hist: &History, pos: usize, n: usize, now: u64, donor: Option<&State>, prepare: bool) {
+        #[allow(clippy::too_many_arguments)]
+        fn call(&mut self, ins: &[*const f32], bits: &[Bits], hist: &History, pos: usize, n: usize, now: u64, donor: Option<&State>, prepare: bool) {
             if pos < self.start {
                 return;
             }
@@ -1371,7 +1462,7 @@ mod tests {
             }
             if self.rendering {
                 let outs: Vec<*mut f32> = self.y.iter_mut().map(|c| c[pos..].as_mut_ptr()).collect();
-                unsafe { self.st.render(&self.fir, ins, &outs, n, hist, 0, now, n, donor) };
+                unsafe { self.st.render(&self.fir, ins, &outs, n, &Silence { bits, g0: 0 }, hist, 0, now, n, donor) };
             } else {
                 self.st.prepare(&self.fir, hist, n, 0, now, donor);
             }
@@ -1382,15 +1473,46 @@ mod tests {
     /// Feeds the calls to one design (from `start`, prepared if `prepare`).
     #[allow(clippy::too_many_arguments)]
     fn run(pairs: &Pairs, timing: Timing, b_max: usize, small_b: usize, calls: &[usize], x: &[Vec<f32>], n_out: usize, start: usize, prepare: bool) -> Run {
+        run_bits(pairs, timing, b_max, small_b, calls, x, n_out, start, prepare, false)
+    }
+
+    /// The input pass's history write (`push_scan`) for one call: each input's
+    /// granule bits, or all ones with `conservative`.
+    fn push(hist: &mut History, x: &[Vec<f32>], pos: usize, n: usize, conservative: bool) -> Vec<Bits> {
+        let mut bits = vec![[0u64; GWORDS]; x.len()];
+        for (c, v) in x.iter().enumerate() {
+            hist.push_scan(c, &v[pos..pos + n], &mut bits[c]);
+            if conservative {
+                bits[c] = [u64::MAX; GWORDS];
+            }
+        }
+        hist.advance(n);
+        bits
+    }
+
+    /// `run` with the granule bits all ones (`conservative`): every segment
+    /// counts as possibly busy.
+    #[allow(clippy::too_many_arguments)]
+    fn run_bits(
+        pairs: &Pairs,
+        timing: Timing,
+        b_max: usize,
+        small_b: usize,
+        calls: &[usize],
+        x: &[Vec<f32>],
+        n_out: usize,
+        start: usize,
+        prepare: bool,
+        conservative: bool,
+    ) -> Run {
         let total: usize = calls.iter().sum();
         let mut r = Run::new(pairs, timing, b_max, small_b, n_out, total, start);
         let mut hist = History::new(x.len());
         let mut pos = 0;
         for &n in calls {
             let ins: Vec<*const f32> = x.iter().map(|c| c[pos..].as_ptr()).collect();
-            let active = x.iter().enumerate().fold(0u64, |m, (c, v)| if v[pos..pos + n].iter().any(|&s| s != 0.0) { m | 1 << c } else { m });
-            unsafe { hist.push(&ins, active, n) };
-            r.call(&ins, &hist, pos, n, CLOCK_START + pos as u64, None, prepare);
+            let bits = push(&mut hist, x, pos, n, conservative);
+            r.call(&ins, &bits, &hist, pos, n, CLOCK_START + pos as u64, None, prepare);
             pos += n;
         }
         assert!(r.rendering, "never rendered");
@@ -1463,6 +1585,40 @@ mod tests {
                 let want = direct(&pairs, &x, 3, total, 0);
                 check(&got.y, &want, 0, &format!("zero latency, small lane {small_b}, seed {seed}"));
             }
+        }
+    }
+
+    /// Silent stretches aligned to granules and not (a lone sample, a gap
+    /// shorter than a granule, one starting mid-granule): segments the
+    /// granule bits mark silent are skipped without copying, and the output
+    /// stays exact. All-ones bits (every segment possibly busy) give the same.
+    #[test]
+    fn silent_gaps_skip_segments_and_stay_exact() {
+        let calls: Vec<usize> = [1024, 37, 1, 2048, 64, 64, 256, 1000, 1024, 32, 33, 512, 1024].into_iter().collect();
+        let total: usize = calls.iter().sum();
+        for small_b in [32, 128] {
+            let (pairs, mut x) = setup(7, 4, 3, 700, total);
+            // Input 1: an aligned gap, a gap inside one granule, a lone sample in a silent stretch.
+            x[1][6400..9600].iter_mut().for_each(|v| *v = 0.0);
+            x[1][1000..1020].iter_mut().for_each(|v| *v = 0.0);
+            x[1][2000..2900].iter_mut().for_each(|v| *v = 0.0);
+            x[1][2450] = 0.75;
+            // Input 3: silent but for every third granule.
+            for (k, v) in x[3].iter_mut().enumerate() {
+                if !(k / GRAN).is_multiple_of(3) {
+                    *v = 0.0;
+                }
+            }
+            let want = direct(&pairs, &x, 3, total, 0);
+            let exact = run_bits(&pairs, Timing::ZeroLatency, 1024, small_b, &calls, &x, 3, 0, false, false);
+            check(&exact.y, &want, 0, &format!("granule bits, small lane {small_b}"));
+            let all = run_bits(&pairs, Timing::ZeroLatency, 1024, small_b, &calls, &x, 3, 0, false, true);
+            check(&all.y, &want, 0, &format!("all-ones bits, small lane {small_b}"));
+            for (a, b) in exact.y.iter().zip(&all.y) {
+                assert!(a.iter().zip(b).all(|(p, q)| p == q), "all-ones bits changed the output");
+            }
+            let (w_exact, w_all): (f32, f32) = (exact.work.iter().map(|w| w.1).sum(), all.work.iter().map(|w| w.1).sum());
+            assert!(w_exact < w_all, "silent segments cost transforms: {w_exact} vs {w_all}");
         }
     }
 
@@ -1549,12 +1705,11 @@ mod tests {
         let mut pos = 0;
         for &n in &calls {
             let ins: Vec<*const f32> = x.iter().map(|c| c[pos..].as_ptr()).collect();
-            let active = x.iter().enumerate().fold(0u64, |m, (c, v)| if v[pos..pos + n].iter().any(|&s| s != 0.0) { m | 1 << c } else { m });
-            unsafe { hist.push(&ins, active, n) };
+            let bits = push(&mut hist, &x, pos, n, false);
             let now = CLOCK_START + pos as u64;
-            a.call(&ins, &hist, pos, n, now, None, false);
-            b.call(&ins, &hist, pos, n, now, Some(&a.st), true);
-            alone.call(&ins, &hist, pos, n, now, None, true);
+            a.call(&ins, &bits, &hist, pos, n, now, None, false);
+            b.call(&ins, &bits, &hist, pos, n, now, Some(&a.st), true);
+            alone.call(&ins, &bits, &hist, pos, n, now, None, true);
             pos += n;
         }
         check(&a.y, &direct(&pa, &x, 2, total, 0), 0, "donor");
@@ -1639,8 +1794,8 @@ mod tests {
                         let outs: Vec<*mut f32> = y.iter_mut().map(|v| v.as_mut_ptr()).collect();
                         let t0 = std::time::Instant::now();
                         unsafe {
-                            hist.push(&ins, u64::MAX, n);
-                            st.render(&fir, &ins, &outs, n, &hist, 0, now, n.min(1024), None);
+                            let bits = push(&mut hist, &x, 0, n, false);
+                            st.render(&fir, &ins, &outs, n, &Silence { bits: &bits, g0: 0 }, &hist, 0, now, n.min(1024), None);
                         }
                         now += n as u64;
                         if k >= 20 {
@@ -1672,5 +1827,54 @@ mod tests {
         h.copy_window(0, 20, &mut w);
         assert_eq!(&w[..], &new[30..80]);
         assert!(h.is_zero(0, 100, 50) && !h.is_zero(0, 50, 100));
+    }
+
+    #[test]
+    fn window_reads_in_place_unless_it_wraps_or_reaches_stale_samples() {
+        let mut h = History::new(2);
+        let mut r = Rng(11);
+        // A new history's zeros are valid silence; after restart only what was pushed since.
+        let mut filled = RING;
+        let mut in_place = 0;
+        let mut copied = 0;
+        let mut wrapped = 0;
+        // Odd lengths, so windows land everywhere, across the ring's end too.
+        for (call, n) in [8192usize, 777, 8192, 5000, 8192, 8191, 3, 8192, 6000].into_iter().enumerate() {
+            if call == 5 {
+                h.restart();
+                filled = 0;
+            }
+            let x: Vec<Vec<f32>> = (0..2).map(|_| (0..n).map(|_| r.next()).collect()).collect();
+            let ins: Vec<*const f32> = x.iter().map(|c| c.as_ptr()).collect();
+            unsafe { h.push(&ins, 0b11, n) };
+            filled = (filled + n).min(RING);
+            // The last two straddle the ring's end whenever its position is past 10 / 1000.
+            let at_end = [(h.pos.saturating_sub(10), 64), (h.pos.saturating_sub(1000), 1024)];
+            for (back, len) in [(0, 1024), (5, 1024), (n / 2, 777), (n, 64), (20000, 1024), (RING - 1024, 1024), (filled.saturating_sub(10), 64)].into_iter().chain(at_end) {
+                if back + len > RING {
+                    continue;
+                }
+                for c in 0..2 {
+                    let mut want = vec![0.0f32; len];
+                    h.copy_window(c, back, &mut want);
+                    let stale = back + len > filled;
+                    let start = (h.pos + 2 * RING - back - len) & (RING - 1);
+                    let wraps = start + len > RING;
+                    match h.window(c, back, len) {
+                        Some(w) => {
+                            assert!(!stale && !wraps, "call {call}: window back {back} len {len} must not be in place");
+                            assert_eq!(w, &want[..], "call {call}: back {back} len {len}");
+                            in_place += 1;
+                        }
+                        None => {
+                            assert!(stale || wraps, "call {call}: window back {back} len {len} should be in place");
+                            copied += 1;
+                            wrapped += usize::from(wraps && !stale);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(in_place > 0 && copied > 0 && wrapped > 0, "every case: {in_place} in place, {copied} copied, {wrapped} wrapping");
     }
 }

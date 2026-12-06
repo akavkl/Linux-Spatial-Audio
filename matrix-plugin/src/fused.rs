@@ -1,0 +1,811 @@
+//! Precompiled fused kernels: one function per combination of the flags and
+//! channel counts that change a kernel's work, as a game precompiles its
+//! shader permutations. Each kernel is generic over const parameters, every
+//! combination is instantiated into a table at compile time, and `run()`
+//! picks one per sub-block or chunk by table lookup: nothing is compiled
+//! while audio plays.
+//!
+//! - Input pass (`input_pass::<N_IN, HIST>`, 4 variants): one pass over every
+//!   input of a sub-block. Per `GRAN`-sample granule it records whether the
+//!   granule carries signal (`Bits`), and with `HIST` writes the history ring
+//!   in the same pass; it also gives the active mask and the quiet counters.
+//!   Later stages read the bits instead of the samples (`Silence`): the
+//!   engine skips silent segments without copying or scanning them.
+//! - Output pass (`out_pass::<N_OUT, SD, FADE, SDO, HR>`, 36 x 18 variants):
+//!   per `TILE`-sample tile of a chunk, over the live outputs, in this order
+//!   per sample: sum_diff of the current (SD) and the old (SDO) set, the
+//!   crossfade (FADE), the beds' headroom (HR: unity, steady, gliding) and
+//!   the limiter (its peak over all live outputs as one 64-wide maximum).
+//!
+//! Data layout: granule bits are `[u64; GWORDS]` per channel (bit g: samples
+//! [g GRAN, (g + 1) GRAN) of the sub-block); the output pass works tile-major
+//! (every live output's tile, then the next tile), so a tile's samples stay in
+//! L1 across all its steps.
+
+use std::ptr;
+
+use crate::engine::{History, MAX_N};
+use crate::kernel::TILE;
+use crate::limiter::Limiter;
+use crate::positions::N_POS;
+use crate::sh::NCH;
+
+/// Samples per granule: the engine's smallest block (`engine::MIN_B`), so a
+/// segment of any block size tests whole granules.
+pub const GRAN: usize = 32;
+/// Words of granule bits per channel: a whole sub-block (`MAX_N`).
+pub const GWORDS: usize = MAX_N / GRAN / 64;
+const _: () = assert!(GRAN == crate::engine::MIN_B && GWORDS * 64 * GRAN == MAX_N);
+
+/// Granule bits of one channel over a sub-block.
+pub type Bits = [u64; GWORDS];
+
+#[inline(always)]
+fn or_bits(x: &[f32]) -> u32 {
+    let mut a = 0u32;
+    for &v in x {
+        a |= v.to_bits();
+    }
+    a & 0x7fff_ffff
+}
+
+/// Whether a whole granule carries signal: eight lanes ORed, then tested
+/// lane-wise (one vector test, no horizontal reduction).
+#[inline(always)]
+fn gran_busy(x: &[f32; GRAN]) -> bool {
+    let mut a = [0u32; 8];
+    for (k, &v) in x.iter().enumerate() {
+        a[k % 8] |= v.to_bits();
+    }
+    a.iter().fold(0u32, |m, &v| m | (v & 0x7fff_ffff)) != 0
+}
+
+/// Whether any sample of `x` carries signal (not +-0), stopping at the first
+/// busy tile.
+#[inline(always)]
+fn busy_at_all(x: &[f32]) -> bool {
+    let (tiles, rest) = x.as_chunks::<TILE>();
+    for t in tiles {
+        let mut a = 0u32;
+        for &v in t {
+            a |= v.to_bits();
+        }
+        if a & 0x7fff_ffff != 0 {
+            return true;
+        }
+    }
+    or_bits(rest) != 0
+}
+
+/// Granule bits of `x` (at most MAX_N samples, granules from its start); true
+/// when any granule carries signal.
+// `chunks_exact` + `take`, not `as_chunks`: over a slice of known length LLVM
+// vectorises across granules (a shuffle-heavy reduction, 4x slower measured);
+// here each granule is one vector OR and test, and its bit stays in a register.
+#[allow(clippy::chunks_exact_to_as_chunks)]
+pub fn scan_channel(x: &[f32], bits: &mut Bits) -> bool {
+    debug_assert!(x.len() <= MAX_N);
+    *bits = [0; GWORDS];
+    let mut chunks = x.chunks_exact(GRAN);
+    let mut any = 0u64;
+    for (w, word) in bits.iter_mut().enumerate() {
+        let mut m = 0u64;
+        for (gi, s) in (&mut chunks).take(64).enumerate() {
+            m |= (gran_busy(s.try_into().unwrap()) as u64) << gi;
+        }
+        *word = m;
+        any |= m;
+        if (w + 1) * 64 * GRAN >= x.len() {
+            break;
+        }
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() && or_bits(rest) != 0 {
+        let g = x.len() / GRAN;
+        bits[g >> 6] |= 1 << (g & 63);
+        any = 1;
+    }
+    any != 0
+}
+
+/// One sub-block's inputs: `n` samples of each of the first N_IN `ins`.
+pub struct InputPass<'a> {
+    pub ins: &'a [*const f32],
+    pub n: usize,
+    pub hist: &'a mut History,
+    pub bits: &'a mut [Bits; 64],
+    /// Samples since each input last carried signal (the beds' headroom).
+    pub quiet: &'a mut [u32; 64],
+}
+
+/// The input pass: with HIST, granule bits of every input and the history
+/// ring written while each input is in L1; the quiet counters; returns the
+/// active mask (bit i: input i carries signal in this sub-block). Without a
+/// history nothing reads granule bits (no filters, no delayed gain path), so
+/// that variant only finds which inputs carry signal, stopping at the first
+/// busy tile of each, and leaves `bits` as they were.
+///
+/// # Safety
+/// `ins[i]` valid for `n` samples for i < N_IN; `n <= MAX_N`.
+pub unsafe fn input_pass<const N_IN: usize, const HIST: bool>(p: &mut InputPass) -> u64 {
+    debug_assert!(p.ins.len() >= N_IN && p.n <= MAX_N);
+    let n = p.n;
+    let mut active = 0u64;
+    for c in 0..N_IN {
+        let x = unsafe { std::slice::from_raw_parts(p.ins[c], n) };
+        let busy = if HIST { p.hist.push_scan(c, x, &mut p.bits[c]) } else { busy_at_all(x) };
+        active |= (busy as u64) << c;
+        p.quiet[c] = if busy { 0 } else { p.quiet[c].saturating_add(n as u32) };
+    }
+    if HIST {
+        p.hist.advance(n);
+    }
+    active
+}
+
+pub type InputFn = unsafe fn(&mut InputPass) -> u64;
+
+/// `[N_IN is NCH][HIST]`.
+static INPUT_PASS: [[InputFn; 2]; 2] = [
+    [input_pass::<N_POS, false>, input_pass::<N_POS, true>],
+    [input_pass::<NCH, false>, input_pass::<NCH, true>],
+];
+
+/// The input pass for `n_in` inputs (N_POS: beds; NCH: scenes) and whether
+/// the history is kept.
+pub fn input_fn(n_in: usize, hist: bool) -> InputFn {
+    debug_assert!(n_in == N_POS || n_in == NCH);
+    INPUT_PASS[(n_in == NCH) as usize][hist as usize]
+}
+
+/// Which samples of a call may carry signal, per channel: `bits` from the
+/// input pass (or derived from it), the call starting `g0` granules into
+/// them. Conservative at granule edges: a granule with any signal counts as
+/// busy throughout.
+pub struct Silence<'a> {
+    pub bits: &'a [Bits],
+    pub g0: usize,
+}
+
+impl Silence<'_> {
+    /// True when channel `c` may carry signal in samples [t, t + len) of the call.
+    #[inline]
+    pub fn any(&self, c: usize, t: usize, len: usize) -> bool {
+        debug_assert!(len > 0);
+        let b = &self.bits[c];
+        let (g0, g1) = (self.g0 + t / GRAN, self.g0 + (t + len - 1) / GRAN);
+        let (w0, w1) = (g0 >> 6, g1 >> 6);
+        let lo = u64::MAX << (g0 & 63);
+        let hi = u64::MAX >> (63 - (g1 & 63));
+        if w0 == w1 {
+            b[w0] & lo & hi != 0
+        } else {
+            b[w0] & lo != 0 || b[w0 + 1..w1].iter().any(|&w| w != 0) || b[w1] & hi != 0
+        }
+    }
+}
+
+// ------------------------------------------------------------- output pass
+
+pub const HR_UNITY: u8 = 0;
+pub const HR_STEADY: u8 = 1;
+pub const HR_GLIDE: u8 = 2;
+
+/// The beds' headroom gain: current, target, per-sample step while gliding.
+#[derive(Clone, Copy, Debug)]
+pub struct Headroom {
+    pub gain: f32,
+    pub target: f32,
+    pub step: f32,
+}
+
+/// The output pass's headroom variant: unity (outputs untouched), steady
+/// (one gain, not 1) or gliding towards the target.
+pub fn hr_mode(h: &Headroom) -> u8 {
+    if h.gain != h.target {
+        HR_GLIDE
+    } else if h.gain == 1.0 {
+        HR_UNITY
+    } else {
+        HR_STEADY
+    }
+}
+
+/// One chunk's outputs after both sets rendered: `outs` (current set) and
+/// `old` (the fading set's, used with FADE / SDO) at the chunk's start, the
+/// live outputs (N_OUT of them), the crossfade position and step.
+pub struct OutPass<'a> {
+    pub outs: &'a [*mut f32],
+    pub old: &'a [*mut f32],
+    pub live: &'a [u8],
+    pub len: usize,
+    pub fade_pos: usize,
+    pub fade_step: f32,
+    pub hr: &'a mut Headroom,
+    pub lim: &'a mut Limiter,
+}
+
+/// FL, FR hold A, B: replace them with A + B, A - B.
+#[inline(always)]
+unsafe fn sum_diff(l: *mut f32, r: *mut f32, n: usize) {
+    let (l, r) = unsafe { (std::slice::from_raw_parts_mut(l, n), std::slice::from_raw_parts_mut(r, n)) };
+    for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+        let (x, y) = (*a, *b);
+        *a = x + y;
+        *b = x - y;
+    }
+}
+
+/// One tile of `tl` samples at `t` (`tl == TILE` except a chunk's last).
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn out_tile<const N_OUT: usize, const SD: bool, const FADE: bool, const SDO: bool, const HR: u8>(
+    p: &mut OutPass,
+    y: &[*mut f32; N_OUT],
+    x: &[*const f32; N_OUT],
+    t: usize,
+    tl: usize,
+) {
+    if SD {
+        unsafe { sum_diff(p.outs[0].add(t), p.outs[1].add(t), tl) };
+    }
+    if FADE && SDO {
+        unsafe { sum_diff(p.old[0].add(t), p.old[1].add(t), tl) };
+    }
+    if FADE {
+        let mut w = [0.0f32; TILE];
+        for k in 0..tl {
+            w[k] = ((p.fade_pos + t + k) as f32 * p.fade_step).min(1.0);
+        }
+        for j in 0..N_OUT {
+            let (yy, xx) = unsafe { (std::slice::from_raw_parts_mut(y[j].add(t), tl), std::slice::from_raw_parts(x[j].add(t), tl)) };
+            for k in 0..tl {
+                yy[k] = yy[k] * w[k] + xx[k] * (1.0 - w[k]);
+            }
+        }
+    }
+    if HR == HR_STEADY {
+        let g = p.hr.gain;
+        for j in 0..N_OUT {
+            let yy = unsafe { std::slice::from_raw_parts_mut(y[j].add(t), tl) };
+            for v in yy.iter_mut() {
+                *v *= g;
+            }
+        }
+    } else if HR == HR_GLIDE {
+        let h = &mut *p.hr;
+        let mut gs = [0.0f32; TILE];
+        for gk in gs[..tl].iter_mut() {
+            if h.gain != h.target {
+                h.gain += h.step;
+                if (h.step > 0.0 && h.gain >= h.target) || (h.step < 0.0 && h.gain <= h.target) || h.step == 0.0 {
+                    h.gain = h.target;
+                }
+            }
+            *gk = h.gain;
+        }
+        for j in 0..N_OUT {
+            let yy = unsafe { std::slice::from_raw_parts_mut(y[j].add(t), tl) };
+            for k in 0..tl {
+                yy[k] *= gs[k];
+            }
+        }
+    }
+    // Limiter. At unity, one integer max of |x| over the tile decides that
+    // nothing exceeds the threshold (the order of |x| bits is that of |x|);
+    // only otherwise the per-sample peaks over the live outputs, then gains.
+    if p.lim.at_unity() {
+        let mut m = 0u32;
+        for j in 0..N_OUT {
+            let yy = unsafe { std::slice::from_raw_parts(y[j].add(t), tl) };
+            for &v in yy {
+                m = m.max(v.to_bits() & 0x7fff_ffff);
+            }
+        }
+        if m <= p.lim.threshold_bits() {
+            return;
+        }
+    }
+    let mut peak = [0.0f32; TILE];
+    for j in 0..N_OUT {
+        let yy = unsafe { std::slice::from_raw_parts(y[j].add(t), tl) };
+        for k in 0..tl {
+            peak[k] = peak[k].max(yy[k].abs());
+        }
+    }
+    let mut g = [1.0f32; TILE];
+    if p.lim.tile_gains(&peak[..tl], &mut g[..tl]) {
+        for j in 0..N_OUT {
+            let yy = unsafe { std::slice::from_raw_parts_mut(y[j].add(t), tl) };
+            for k in 0..tl {
+                yy[k] *= g[k];
+            }
+        }
+    }
+}
+
+/// The output pass for one chunk (see the module doc).
+///
+/// # Safety
+/// `outs[o]` valid for `len` samples for every live o, and for FL, FR with SD;
+/// `old` likewise with FADE / SDO; `live` holds N_OUT distinct outputs.
+pub unsafe fn out_pass<const N_OUT: usize, const SD: bool, const FADE: bool, const SDO: bool, const HR: u8>(p: &mut OutPass) {
+    debug_assert_eq!(p.live.len(), N_OUT);
+    let mut y = [ptr::null_mut::<f32>(); N_OUT];
+    let mut x = [ptr::null::<f32>(); N_OUT];
+    for j in 0..N_OUT {
+        let o = p.live[j] as usize;
+        y[j] = p.outs[o];
+        if FADE {
+            x[j] = p.old[o];
+        }
+    }
+    let len = p.len;
+    let mut t = 0;
+    while t + TILE <= len {
+        unsafe { out_tile::<N_OUT, SD, FADE, SDO, HR>(p, &y, &x, t, TILE) };
+        t += TILE;
+    }
+    if t < len {
+        unsafe { out_tile::<N_OUT, SD, FADE, SDO, HR>(p, &y, &x, t, len - t) };
+    }
+}
+
+pub type OutFn = unsafe fn(&mut OutPass);
+
+/// The 18 flag combinations of one N_OUT, in `out_index` order.
+macro_rules! out_row {
+    ($n:literal) => {
+        [
+            out_pass::<$n, false, false, false, 0>,
+            out_pass::<$n, false, false, false, 1>,
+            out_pass::<$n, false, false, false, 2>,
+            out_pass::<$n, true, false, false, 0>,
+            out_pass::<$n, true, false, false, 1>,
+            out_pass::<$n, true, false, false, 2>,
+            out_pass::<$n, false, true, false, 0>,
+            out_pass::<$n, false, true, false, 1>,
+            out_pass::<$n, false, true, false, 2>,
+            out_pass::<$n, true, true, false, 0>,
+            out_pass::<$n, true, true, false, 1>,
+            out_pass::<$n, true, true, false, 2>,
+            out_pass::<$n, false, true, true, 0>,
+            out_pass::<$n, false, true, true, 1>,
+            out_pass::<$n, false, true, true, 2>,
+            out_pass::<$n, true, true, true, 0>,
+            out_pass::<$n, true, true, true, 1>,
+            out_pass::<$n, true, true, true, 2>,
+        ]
+    };
+}
+
+/// `[N_OUT][out_index]`: every variant, compiled ahead of time.
+static OUT_PASS: [[OutFn; 18]; N_POS + 1] = [
+    out_row!(0),
+    out_row!(1),
+    out_row!(2),
+    out_row!(3),
+    out_row!(4),
+    out_row!(5),
+    out_row!(6),
+    out_row!(7),
+    out_row!(8),
+    out_row!(9),
+    out_row!(10),
+    out_row!(11),
+    out_row!(12),
+    out_row!(13),
+    out_row!(14),
+    out_row!(15),
+    out_row!(16),
+    out_row!(17),
+    out_row!(18),
+    out_row!(19),
+    out_row!(20),
+    out_row!(21),
+    out_row!(22),
+    out_row!(23),
+    out_row!(24),
+    out_row!(25),
+    out_row!(26),
+    out_row!(27),
+    out_row!(28),
+    out_row!(29),
+    out_row!(30),
+    out_row!(31),
+    out_row!(32),
+    out_row!(33),
+    out_row!(34),
+    out_row!(35)
+];
+
+fn out_index(sd: bool, fade: bool, sdo: bool, hr: u8) -> usize {
+    let h = hr as usize;
+    if fade { 6 + ((sdo as usize) * 2 + sd as usize) * 3 + h } else { (sd as usize) * 3 + h }
+}
+
+/// The output pass for `n_live` live outputs and these flags (`sdo` only
+/// matters with `fade`).
+pub fn out_fn(n_live: usize, sd: bool, fade: bool, sdo: bool, hr: u8) -> OutFn {
+    debug_assert!(hr <= HR_GLIDE);
+    OUT_PASS[n_live][out_index(sd, fade, sdo && fade, hr)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{History, RING};
+    use crate::limiter::Limiter;
+    use crate::positions::N_POS;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32
+        }
+        fn below(&mut self, n: usize) -> usize {
+            ((self.next() * 0.5 + 0.5) * n as f32) as usize % n
+        }
+    }
+
+    /// Granule bits by definition: granule g is set when any sample in it is
+    /// not +-0.
+    fn ref_bits(x: &[f32]) -> Bits {
+        let mut b = [0u64; GWORDS];
+        for (g, gr) in x.chunks(GRAN).enumerate() {
+            if gr.iter().any(|v| v.to_bits() & 0x7fff_ffff != 0) {
+                b[g / 64] |= 1 << (g % 64);
+            }
+        }
+        b
+    }
+
+    /// One sub-block of `n` samples per channel: some always silent, some
+    /// always busy, some with silent stretches aligned and unaligned to
+    /// granules, -0.0, and lone samples at granule edges.
+    fn signal(r: &mut Rng, ch: usize, n: usize, call: usize) -> Vec<f32> {
+        let mut x: Vec<f32> = (0..n).map(|_| r.next()).collect();
+        match ch % 7 {
+            0 => x.iter_mut().for_each(|v| *v = 0.0),
+            1 => {}
+            2 => {
+                let a = r.below(n);
+                let b = (a + r.below(n)).min(n);
+                x[a..b].iter_mut().for_each(|v| *v = 0.0);
+            }
+            3 => {
+                for (k, v) in x.iter_mut().enumerate() {
+                    if (k / GRAN) % 3 != 1 {
+                        *v = 0.0;
+                    }
+                }
+            }
+            4 => {
+                x.iter_mut().for_each(|v| *v = -0.0);
+                if call % 3 == 1 {
+                    let k = r.below(n);
+                    x[k] = 1e-30;
+                }
+            }
+            5 => {
+                x.iter_mut().for_each(|v| *v = 0.0);
+                if call.is_multiple_of(2) {
+                    x[n - 1] = 0.5;
+                    x[(n / 2 / GRAN) * GRAN] = -0.25;
+                }
+            }
+            _ => {
+                if call % 4 == 3 {
+                    x.iter_mut().for_each(|v| *v = 0.0);
+                }
+            }
+        }
+        x
+    }
+
+    fn input_pass_case<const N: usize, const HIST: bool>() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15 ^ N as u64 ^ (HIST as u64) << 9);
+        let mut hist = History::new(N);
+        let mut want_hist = History::new(N);
+        let mut bits = [[0u64; GWORDS]; 64];
+        let mut quiet = [u32::MAX; 64];
+        let mut want_quiet = [u32::MAX; 64];
+        // Wraps the ring several times; lengths 1, odd, partial and full granules, MAX_N.
+        let lens = [1024, 1, 31, 32, 33, 100, 8192, 5000, 8192, 8192, 777, 8192, 8192, 64, 4096, 8192, 8192];
+        for (call, &n) in lens.iter().enumerate() {
+            if call == 9 {
+                hist.restart();
+                want_hist.restart();
+            }
+            let x: Vec<Vec<f32>> = (0..N).map(|c| signal(&mut r, c, n, call)).collect();
+            let ins: Vec<*const f32> = x.iter().map(|c| c.as_ptr()).collect();
+            let mut want_active = 0u64;
+            for (c, xc) in x.iter().enumerate() {
+                let b = ref_bits(xc);
+                if b.iter().any(|&w| w != 0) {
+                    want_active |= 1 << c;
+                }
+            }
+            for (c, q) in want_quiet.iter_mut().enumerate().take(N) {
+                *q = if want_active >> c & 1 != 0 { 0 } else { q.saturating_add(n as u32) };
+            }
+            if HIST {
+                unsafe { want_hist.push(&ins, want_active, n) };
+            }
+            let active = {
+                let mut p = InputPass { ins: &ins, n, hist: &mut hist, bits: &mut bits, quiet: &mut quiet };
+                unsafe { input_pass::<N, HIST>(&mut p) }
+            };
+            assert_eq!(active, want_active, "N={N} HIST={HIST} call {call}: active mask");
+            // Without a history nothing reads the granule bits (no filters, no
+            // delayed gain path): that variant computes only the active mask.
+            for (c, xc) in x.iter().enumerate().filter(|_| HIST) {
+                assert_eq!(bits[c], ref_bits(xc), "N={N} call {call} channel {c}: granule bits");
+            }
+            assert_eq!(&quiet[..N], &want_quiet[..N], "N={N} HIST={HIST} call {call}: quiet counters");
+            if HIST && let Err(e) = hist.same_as(&want_hist) {
+                panic!("N={N} call {call}: history differs: {e}");
+            }
+        }
+        assert!(lens.iter().sum::<usize>() > 2 * RING, "the test must wrap the ring");
+    }
+
+    #[test]
+    fn input_pass_matches_scan_and_push() {
+        input_pass_case::<35, false>();
+        input_pass_case::<35, true>();
+        input_pass_case::<64, false>();
+        input_pass_case::<64, true>();
+    }
+
+    /// The input pass against the old path (an early-exit scan per input,
+    /// then `History::push`), per call: `cargo test --release bench_input_pass -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_input_pass() {
+        fn old_scan(x: &[f32]) -> bool {
+            x.chunks(64).any(|t| t.iter().fold(0u32, |a, v| a | (v.to_bits() & 0x7fff_ffff)) != 0)
+        }
+        fn case<const N: usize>(name: &str, busy: usize, n: usize) {
+            let mut r = Rng(5);
+            let x: Vec<Vec<f32>> = (0..N).map(|c| (0..n).map(|_| if c < busy { r.next() } else { 0.0 }).collect()).collect();
+            let ins: Vec<*const f32> = x.iter().map(|c| c.as_ptr()).collect();
+            let (mut h_old, mut h_new) = (History::new(N), History::new(N));
+            let mut bits = [[0u64; GWORDS]; 64];
+            let mut quiet = [0u32; 64];
+            let reps = 4_000_000 / (n * N) + 200;
+            let (mut t_old, mut t_new) = (f64::MAX, f64::MAX);
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    let mut active = 0u64;
+                    for (c, v) in x.iter().enumerate() {
+                        if old_scan(v) {
+                            active |= 1 << c;
+                        }
+                    }
+                    unsafe { h_old.push(&ins, std::hint::black_box(active), n) };
+                }
+                t_old = t_old.min(t0.elapsed().as_secs_f64() / reps as f64);
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    let mut p = InputPass { ins: &ins, n, hist: &mut h_new, bits: &mut bits, quiet: &mut quiet };
+                    std::hint::black_box(unsafe { input_pass::<N, true>(&mut p) });
+                }
+                t_new = t_new.min(t0.elapsed().as_secs_f64() / reps as f64);
+            }
+            // Without a history: the old scan alone against the no-history variant.
+            let (mut s_old, mut s_new) = (f64::MAX, f64::MAX);
+            for _ in 0..5 {
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    let mut active = 0u64;
+                    for (c, v) in x.iter().enumerate() {
+                        if old_scan(std::hint::black_box(v)) {
+                            active |= 1 << c;
+                        }
+                    }
+                    std::hint::black_box(active);
+                }
+                s_old = s_old.min(t0.elapsed().as_secs_f64() / reps as f64);
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    let mut p = InputPass { ins: &ins, n, hist: &mut h_new, bits: &mut bits, quiet: &mut quiet };
+                    std::hint::black_box(unsafe { input_pass::<N, false>(&mut p) });
+                }
+                s_new = s_new.min(t0.elapsed().as_secs_f64() / reps as f64);
+            }
+            println!(
+                "{name:<28} n={n:<5} old {:7.2} us   fused {:7.2} us   (no history: old {:5.2} us, fused {:5.2} us)",
+                t_old * 1e6,
+                t_new * 1e6,
+                s_old * 1e6,
+                s_new * 1e6
+            );
+        }
+        for n in [1024, 128] {
+            case::<64>("64 inputs, all busy", 64, n);
+            case::<35>("35 inputs, 8 busy", 8, n);
+            case::<35>("35 inputs, all silent", 0, n);
+        }
+    }
+
+    #[test]
+    fn input_pass_table_holds_every_variant() {
+        for (n_in, hist) in [(35, false), (35, true), (64, false), (64, true)] {
+            let f = input_fn(n_in, hist);
+            let want: InputFn = match (n_in, hist) {
+                (35, false) => input_pass::<35, false>,
+                (35, true) => input_pass::<35, true>,
+                (64, false) => input_pass::<64, false>,
+                _ => input_pass::<64, true>,
+            };
+            assert!(std::ptr::fn_addr_eq(f, want), "n_in {n_in} hist {hist}");
+        }
+    }
+
+    #[test]
+    fn silence_tests_the_granules_a_segment_covers() {
+        let mut bits = [[0u64; GWORDS]; 2];
+        // Channel 0: granules 3 and 64 (the second word) carry signal.
+        bits[0][0] |= 1 << 3;
+        bits[0][1] |= 1;
+        let s = Silence { bits: &bits, g0: 0 };
+        assert!(!s.any(0, 0, 96)); // granules 0..=2
+        assert!(s.any(0, 0, 97)); // reaches granule 3
+        assert!(s.any(0, 127, 1)); // inside granule 3
+        assert!(!s.any(0, 128, 32 * 60)); // granules 4..=63
+        assert!(s.any(0, 128, 32 * 60 + 1)); // reaches granule 64
+        assert!(!s.any(1, 0, 8192));
+        // A chunk 2048 samples into the sub-block: granule 64 is its granule 0.
+        let s = Silence { bits: &bits, g0: 64 };
+        assert!(s.any(0, 0, 1));
+        assert!(!s.any(0, 32, 1000));
+    }
+
+    // ------------------------------------------------------------ output pass
+
+    /// Today's order, per sample: sum_diff of each set, crossfade, headroom
+    /// (as `apply_headroom`), limiter (`Limiter::process`).
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+    fn reference(
+        outs: &mut [Vec<f32>],
+        old: &mut [Vec<f32>],
+        live: &[u8],
+        len: usize,
+        sd: bool,
+        fade: bool,
+        sdo: bool,
+        fade_pos: usize,
+        step: f32,
+        hr: &mut Headroom,
+        lim: &mut Limiter,
+    ) {
+        let sum_diff = |v: &mut [Vec<f32>]| {
+            let (l, r) = v.split_at_mut(1);
+            for (a, b) in l[0][..len].iter_mut().zip(r[0][..len].iter_mut()) {
+                let (x, y) = (*a, *b);
+                *a = x + y;
+                *b = x - y;
+            }
+        };
+        if sd {
+            sum_diff(outs);
+        }
+        if fade {
+            if sdo {
+                sum_diff(old);
+            }
+            for &o in live {
+                for k in 0..len {
+                    let w = ((fade_pos + k) as f32 * step).min(1.0);
+                    let x = old[o as usize][k];
+                    let y = &mut outs[o as usize][k];
+                    *y = *y * w + x * (1.0 - w);
+                }
+            }
+        }
+        if !(hr.gain == 1.0 && hr.target == 1.0) {
+            for k in 0..len {
+                if hr.gain != hr.target {
+                    hr.gain += hr.step;
+                    if (hr.step > 0.0 && hr.gain >= hr.target) || (hr.step < 0.0 && hr.gain <= hr.target) || hr.step == 0.0 {
+                        hr.gain = hr.target;
+                    }
+                }
+                let g = hr.gain;
+                if g != 1.0 {
+                    for &o in live {
+                        outs[o as usize][k] *= g;
+                    }
+                }
+            }
+        }
+        let ptrs: Vec<*mut f32> = outs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        unsafe { lim.process(&ptrs, live, len) };
+    }
+
+    fn out_case(r: &mut Rng, n_live: usize, sd: bool, fade: bool, sdo: bool, hr0: Headroom) {
+        let mut idx: Vec<u8> = (0..N_POS as u8).collect();
+        for k in (1..idx.len()).rev() {
+            idx.swap(k, r.below(k + 1));
+        }
+        let mut live: Vec<u8> = idx[..n_live].to_vec();
+        live.sort_unstable();
+        let lens = [700usize, 64, 37, 1024, 1, 63, 129];
+        let (mut hr_a, mut hr_b) = (hr0, hr0);
+        let (mut lim_a, mut lim_b) = (Limiter::new(48000.0), Limiter::new(48000.0));
+        let step = 1.0 / 960.0;
+        let mut fade_pos = 100;
+        for (call, &len) in lens.iter().enumerate() {
+            // Loud enough that the limiter engages on some tiles.
+            let loud = if call % 2 == 0 { 2.5 } else { 0.6 };
+            let outs: Vec<Vec<f32>> = (0..N_POS).map(|_| (0..len).map(|_| r.next() * loud).collect()).collect();
+            let old: Vec<Vec<f32>> = (0..N_POS).map(|_| (0..len).map(|_| r.next() * loud).collect()).collect();
+            let (mut oa, mut ola) = (outs.clone(), old.clone());
+            let (mut ob, mut olb) = (outs, old);
+            let mode = hr_mode(&hr_a);
+            reference(&mut oa, &mut ola, &live, len, sd, fade, sdo, fade_pos, step, &mut hr_a, &mut lim_a);
+            let pb: Vec<*mut f32> = ob.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            let pob: Vec<*mut f32> = olb.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            let f = out_fn(n_live, sd, fade, sdo, mode);
+            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, hr: &mut hr_b, lim: &mut lim_b };
+            unsafe { f(&mut p) };
+            for o in 0..N_POS {
+                for k in 0..len {
+                    assert_eq!(
+                        oa[o][k].to_bits(),
+                        ob[o][k].to_bits(),
+                        "n_live {n_live} sd {sd} fade {fade} sdo {sdo} hr {mode} call {call}: output {o} sample {k}: {} vs {}",
+                        oa[o][k],
+                        ob[o][k]
+                    );
+                }
+            }
+            assert_eq!(hr_a.gain.to_bits(), hr_b.gain.to_bits(), "headroom gain after call {call}");
+            fade_pos += len;
+        }
+    }
+
+    #[test]
+    fn output_pass_matches_reference_for_every_variant() {
+        let mut r = Rng(0x2545_f491_4f6c_dd1d);
+        let glide_down = Headroom { gain: 1.0, target: 0.4, step: -0.6 / 300.0 };
+        let glide_up = Headroom { gain: 0.5, target: 1.0, step: 0.5 / 1500.0 };
+        let steady = Headroom { gain: 0.6, target: 0.6, step: 0.0 };
+        let unity = Headroom { gain: 1.0, target: 1.0, step: 0.0 };
+        for n_live in 0..=N_POS {
+            for sd in [false, true] {
+                for (fade, sdo) in [(false, false), (true, false), (true, true)] {
+                    for hr in [unity, steady, glide_down, glide_up] {
+                        out_case(&mut r, n_live, sd, fade, sdo, hr);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn output_pass_table_picks_the_variant() {
+        // (Identical machine code may be merged, so slots are compared, not
+        // counted; `output_pass_matches_reference_for_every_variant` runs them all.)
+        let eq = |f: OutFn, g: OutFn| std::ptr::fn_addr_eq(f, g);
+        assert!(eq(out_fn(0, false, false, false, HR_UNITY), out_pass::<0, false, false, false, HR_UNITY>));
+        assert!(eq(out_fn(2, true, false, false, HR_UNITY), out_pass::<2, true, false, false, HR_UNITY>));
+        assert!(eq(out_fn(8, false, true, false, HR_GLIDE), out_pass::<8, false, true, false, HR_GLIDE>));
+        assert!(eq(out_fn(2, true, true, true, HR_STEADY), out_pass::<2, true, true, true, HR_STEADY>));
+        assert!(eq(out_fn(35, false, true, true, HR_GLIDE), out_pass::<35, false, true, true, HR_GLIDE>));
+        assert!(eq(out_fn(17, true, false, false, HR_STEADY), out_pass::<17, true, false, false, HR_STEADY>));
+    }
+
+    #[test]
+    fn headroom_mode_from_gain_and_target() {
+        assert_eq!(hr_mode(&Headroom { gain: 1.0, target: 1.0, step: 0.0 }), HR_UNITY);
+        assert_eq!(hr_mode(&Headroom { gain: 0.5, target: 0.5, step: 0.0 }), HR_STEADY);
+        assert_eq!(hr_mode(&Headroom { gain: 1.0, target: 0.5, step: -0.1 }), HR_GLIDE);
+        assert_eq!(hr_mode(&Headroom { gain: 0.5, target: 1.0, step: 0.1 }), HR_GLIDE);
+    }
+}

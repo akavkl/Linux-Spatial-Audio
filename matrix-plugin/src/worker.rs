@@ -44,6 +44,9 @@ pub struct RenderSet {
     pub plan: Plan,
     /// The active-input mask `plan` was built for.
     pub plan_key: Option<u64>,
+    /// Inputs with a non-zero gain at a live output: the only ones a delayed
+    /// gain path reads from the history.
+    pub gain_inputs: u64,
     /// The convolution engine's state for the design's filters (prepared
     /// from the instance's input history before the set starts rendering).
     pub fir: Option<engine::State>,
@@ -67,11 +70,22 @@ impl RenderSet {
         let mut mix = vec![0.0; scratch];
         engine::prefault(&mut feeds);
         engine::prefault(&mut mix);
+        let mut gain_inputs = 0u64;
+        for (o, row) in design.gains.chunks_exact(n_in).enumerate() {
+            if design.live >> o & 1 != 0 {
+                for (i, &g) in row.iter().enumerate() {
+                    if g != 0.0 {
+                        gain_inputs |= 1 << i;
+                    }
+                }
+            }
+        }
         Box::into_raw(Box::new(RenderSet {
             design,
             serial,
             plan: Plan::with_capacity(n_in, N_POS),
             plan_key: None,
+            gain_inputs,
             ready: fir.is_none(),
             fir,
             feeds,

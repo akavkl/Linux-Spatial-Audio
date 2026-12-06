@@ -70,37 +70,6 @@ impl Plan {
     }
 }
 
-/// Bit `i` is set when input `i` has a nonzero sample in this block.
-/// Only exact silence (+0.0 / -0.0) counts, so skipping it changes nothing.
-///
-/// # Safety
-/// Every pointer must be valid for `n` samples.
-pub unsafe fn active_mask(ins: &[*const f32], n: usize) -> u64 {
-    let mut mask = 0u64;
-    for (i, &p) in ins.iter().enumerate() {
-        let x = unsafe { std::slice::from_raw_parts(p, n) };
-        if !is_silent(x) {
-            mask |= 1 << i;
-        }
-    }
-    mask
-}
-
-#[inline]
-fn is_silent(x: &[f32]) -> bool {
-    let mut tiles = x.chunks_exact(TILE);
-    for t in &mut tiles {
-        let mut bits = 0u32;
-        for &v in t {
-            bits |= v.to_bits() & 0x7fff_ffff;
-        }
-        if bits != 0 {
-            return false;
-        }
-    }
-    tiles.remainder().iter().all(|v| v.to_bits() & 0x7fff_ffff == 0)
-}
-
 /// Writes zeros to the plan's dead outputs for `n` samples.
 ///
 /// # Safety
