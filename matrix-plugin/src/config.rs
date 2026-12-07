@@ -13,7 +13,11 @@
 //!   section and `[device "<node.name>"]` sections with keys `mode`
 //!   (`auto|headphones|speakers|passthrough`), `angles` (`FL:25:0, FR:-25`, i.e.
 //!   name:azimuth[:elevation] in degrees), `lfe_gain_db`, `latency_ms`, `hrtf`,
-//!   `virtual`, `target`. A device section overrides `[global]`.
+//!   `virtual`, `target`. A device section overrides `[global]`. Only in a
+//!   device section (ignored in `[global]`, with a warning): `distances`
+//!   (`FL:2.4, FR:2.6`: each speaker's distance from the listener in metres,
+//!   at least 0.2) and `levels` (`FL:-1.5`: a trim in dB, 0 to -20), speakers
+//!   mode's distance compensation and level trim.
 //!
 //! `SPATIAL_AUDIO_CONFIG` and `SPATIAL_AUDIO_SETTINGS` override the two paths (tests).
 
@@ -21,6 +25,10 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use crate::positions::{AZ, EL, NAMES, N_POS};
+
+/// The nearest a speaker's distance may be set (m), and the lowest level trim (dB).
+pub const MIN_DISTANCE_M: f64 = 0.2;
+pub const MIN_LEVEL_DB: f64 = -20.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -54,6 +62,11 @@ pub struct Config {
     pub hrtf: String,
     pub virtual_: String,
     pub target: String,
+    /// Speakers mode, per position: the speaker's distance from the listener
+    /// (m; `None`: not set, as far as the farthest one set) and its level
+    /// trim (dB, 0 to `MIN_LEVEL_DB`). Only from the device's own section.
+    pub distances: [Option<f64>; N_POS],
+    pub levels: [f64; N_POS],
     /// Hidden, for tests: a file of filters (`input output tap0 tap1 ...` per
     /// line, channel indices) run through the convolution engine.
     pub test_fir: String,
@@ -157,6 +170,8 @@ impl Config {
             hrtf: "/usr/share/libmysofa/default.sofa".to_string(),
             virtual_: "auto".to_string(),
             target: "7.1.4".to_string(),
+            distances: [None; N_POS],
+            levels: [0.0; N_POS],
             test_fir: String::new(),
             test_virtual_out: false,
             test_no_headroom: false,
@@ -221,6 +236,22 @@ impl Config {
                     "hrtf" => c.hrtf = v.clone(),
                     "virtual" => c.virtual_ = v.clone(),
                     "target" => c.target = v.clone(),
+                    "distances" | "levels" if pass == 0 => c.warnings.push(format!("{k}: only in a device section")),
+                    "distances" | "levels" => {
+                        for item in v.split(',').filter(|s| !s.trim().is_empty()) {
+                            let parts: Vec<&str> = item.split(':').map(str::trim).collect();
+                            // `inf` and `nan` parse as numbers: only finite values count.
+                            let value = if parts.len() == 2 { parts[1].parse::<f64>().ok().filter(|x| x.is_finite()) } else { None };
+                            match (position_index(parts[0]), value) {
+                                (Some(i), Some(x)) if k == "distances" && x >= MIN_DISTANCE_M => c.distances[i] = Some(x),
+                                (Some(i), Some(x)) if k == "levels" && (MIN_LEVEL_DB..=0.0).contains(&x) => c.levels[i] = x,
+                                _ if k == "distances" => {
+                                    c.warnings.push(format!("distances: ignored {:?} (NAME:METRES, at least {MIN_DISTANCE_M})", item.trim()))
+                                }
+                                _ => c.warnings.push(format!("levels: ignored {:?} (NAME:DB, from 0 to {MIN_LEVEL_DB})", item.trim())),
+                            }
+                        }
+                    }
                     "test_fir" => c.test_fir = v.clone(),
                     "test_virtual_out" => c.test_virtual_out = v == "1" || v == "true",
                     "test_no_headroom" => c.test_no_headroom = v == "1" || v == "true",
@@ -242,6 +273,15 @@ impl Config {
             }
         };
         c
+    }
+
+    /// This configuration without its speaker distances and levels, if it has
+    /// any: what a new instance renders when a design with them is rejected.
+    pub fn without_correction(&self) -> Option<Config> {
+        if self.distances.iter().all(Option::is_none) && self.levels.iter().all(|&l| l == 0.0) {
+            return None;
+        }
+        Some(Config { distances: [None; N_POS], levels: [0.0; N_POS], ..self.clone() })
     }
 
     /// The device's positions as names, for the status file.
@@ -280,6 +320,60 @@ mod tests {
         assert_eq!(c.angles[0], (25.0, 0.0));
         assert_eq!(c.angles[1], (-25.0, 5.0));
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn distances_and_levels_from_the_device_section() {
+        let s = "[device \"alsa_output.x\"]\ndistances = FL:2.4, FR:2.6, LFE:3.1\nlevels = SL:-3, FL:-1.5\n";
+        let c = Config::from_text(ACTIVE, s);
+        assert_eq!(c.distances[0], Some(2.4));
+        assert_eq!(c.distances[1], Some(2.6));
+        assert_eq!(c.distances[position_index("LFE").unwrap()], Some(3.1));
+        assert_eq!(c.distances[position_index("FC").unwrap()], None);
+        assert_eq!(c.levels[0], -1.5);
+        assert_eq!(c.levels[position_index("SL").unwrap()], -3.0);
+        assert_eq!(c.levels[1], 0.0);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn distances_and_levels_ignored_in_global() {
+        let c = Config::from_text(ACTIVE, "[global]\ndistances = FL:2\nlevels = FL:-2\n");
+        assert_eq!(c.distances[0], None);
+        assert_eq!(c.levels[0], 0.0);
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn out_of_range_items_are_ignored_with_a_warning() {
+        let s = "[device \"alsa_output.x\"]\ndistances = FL:0.1, FR:x, FC:3\nlevels = FL:1, FR:-21, FC:-20\n";
+        let c = Config::from_text(ACTIVE, s);
+        assert_eq!((c.distances[0], c.distances[1], c.distances[2]), (None, None, Some(3.0)));
+        assert_eq!((c.levels[0], c.levels[1], c.levels[2]), (0.0, 0.0, -20.0));
+        assert_eq!(c.warnings.len(), 4, "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn non_finite_values_are_ignored_with_a_warning() {
+        // `inf`, `nan` and an overflowing number all parse as f64.
+        let s = "[device \"alsa_output.x\"]\ndistances = FL:inf, FR:nan, FC:1e999, SL:2\nlevels = FL:nan, FR:-inf, FC:-3\n";
+        let c = Config::from_text(ACTIVE, s);
+        assert_eq!((c.distances[0], c.distances[1], c.distances[2]), (None, None, None));
+        assert_eq!(c.distances[position_index("SL").unwrap()], Some(2.0));
+        assert_eq!((c.levels[0], c.levels[1], c.levels[2]), (0.0, 0.0, -3.0));
+        assert_eq!(c.warnings.len(), 5, "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn without_correction_drops_distances_and_levels_only() {
+        let s = "[global]\nmode = speakers\n[device \"alsa_output.x\"]\ndistances = FL:2\nlevels = FR:-3\nangles = FL:25\n";
+        let c = Config::from_text(ACTIVE, s);
+        let u = c.without_correction().unwrap();
+        assert!(u.distances.iter().all(Option::is_none) && u.levels.iter().all(|&l| l == 0.0));
+        assert_eq!((u.angles[0], u.mode, u.positions, u.serial), (c.angles[0], c.mode, c.positions, c.serial));
+        // Nothing to drop: no second configuration to try.
+        assert!(u.without_correction().is_none());
+        assert!(Config::from_text(ACTIVE, "").without_correction().is_none());
     }
 
     #[test]

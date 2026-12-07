@@ -177,7 +177,11 @@ const LAYOUTS: [&str; 5] = ["FL,FR", "FL,FR,FC,LFE,SL,SR", "FL,FR,FC,LFE,RL,RR,S
 
 /// Settings variants: pass-through; the convolution engine via the hidden
 /// `test_fir` setting at zero latency and at two fixed latencies; headphones
-/// and speakers (virtual speakers), without and with a latency.
+/// and speakers (virtual speakers), without and with a latency; speakers with
+/// distances and levels set, without virtual speakers on any layout (the
+/// gain path grouped by delay) and with them (delayed crosstalk filters).
+const VARIANTS: usize = 10;
+
 fn write_settings(dir: &std::path::Path, variant: usize) {
     let fir = dir.join("fir.txt");
     if !fir.exists() {
@@ -205,10 +209,16 @@ fn write_settings(dir: &std::path::Path, variant: usize) {
         // speakers: virtual speakers through crosstalk cancellation where the layout has gaps
         6 if kemar => "mode = speakers\n".to_string(),
         7 if kemar => "mode = speakers\nlatency_ms = 3\ntarget = 9.1.6\n".to_string(),
+        // speakers with distances and levels (the device's own section)
+        8 => format!("mode = speakers\nvirtual = none\n{DISTANCES}"),
+        9 if kemar => format!("mode = speakers\nlatency_ms = 3\n{DISTANCES}"),
         _ => "mode = passthrough\n".to_string(),
     };
     std::fs::write(dir.join("settings.ini"), format!("[global]\n{extra}")).unwrap();
 }
+
+/// Three distances (three delay groups where the layout has the speakers) and a level.
+const DISTANCES: &str = "[device \"test\"]\ndistances = FL:1.5, FR:3, FC:2\nlevels = SL:-3\n";
 
 fn exercise(label: &str) {
     let dir = config_dir();
@@ -218,10 +228,13 @@ fn exercise(label: &str) {
 
     let mut events = 0;
     let mut serial = 100 + if label == "master" { 0 } else { 1000 };
-    for (k, layout) in LAYOUTS.iter().cycle().take(4 * LAYOUTS.len()).enumerate() {
+    for k in 0..4 * LAYOUTS.len() {
         // A new configuration: the worker builds it, run() crossfades to it.
+        // Each variant meets two layouts (with `k % LAYOUTS.len()` alone, ten
+        // variants and five layouts would pair each variant with one layout).
+        let layout = LAYOUTS[(k + k / VARIANTS) % LAYOUTS.len()];
         serial += 1;
-        write_settings(&dir, k % 8);
+        write_settings(&dir, k % VARIANTS);
         write_active(&dir, serial, layout);
         *inst.controls[0] = serial as f32;
         let start = Instant::now();
@@ -242,6 +255,9 @@ fn exercise(label: &str) {
         let rendering = std::fs::read_to_string(&status).unwrap_or_default();
         if let Some(r) = rendering.lines().find(|l| l.starts_with("rendering=headphones") || l.starts_with("rendering=speakers")) {
             eprintln!("{label} serial {serial}: {}", &r[..r.len().min(90)]);
+        }
+        if let Some(c) = rendering.lines().find(|l| l.starts_with("speaker_correction=")) {
+            eprintln!("{label} serial {serial}: {c}");
         }
         for (p, &active) in patterns.iter().enumerate() {
             for (q, &n) in LENGTHS.iter().enumerate() {

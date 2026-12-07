@@ -43,6 +43,17 @@ impl Plan {
     /// `gains` is row-major `[n_out][n_in]`. Only inputs in `active_in` and
     /// outputs in `wanted_out` get terms; every other output is dead.
     pub fn rebuild(&mut self, gains: &[f32], n_in: usize, active_in: u64, wanted_out: u64) {
+        self.fill(gains, n_in, active_in, wanted_out, true);
+    }
+
+    /// As `rebuild`, for a plan that owns only the outputs in `wanted_out`
+    /// (one delay group's): those without terms are its dead outputs, every
+    /// other output is left alone (another plan's, or cleared by the caller).
+    pub fn rebuild_within(&mut self, gains: &[f32], n_in: usize, active_in: u64, wanted_out: u64) {
+        self.fill(gains, n_in, active_in, wanted_out, false);
+    }
+
+    fn fill(&mut self, gains: &[f32], n_in: usize, active_in: u64, wanted_out: u64, others_dead: bool) {
         self.live_out.clear();
         self.live_end.clear();
         self.dead_out.clear();
@@ -51,7 +62,8 @@ impl Plan {
         self.live_mask = 0;
         for (o, row) in gains.chunks_exact(n_in).enumerate() {
             let start = self.term_in.len();
-            if (wanted_out >> o) & 1 != 0 {
+            let wanted = (wanted_out >> o) & 1 != 0;
+            if wanted {
                 for (i, &g) in row.iter().enumerate() {
                     if g != 0.0 && (active_in >> i) & 1 != 0 {
                         self.term_in.push(i as u8);
@@ -63,7 +75,7 @@ impl Plan {
                 self.live_out.push(o as u8);
                 self.live_end.push(self.term_in.len() as u32);
                 self.live_mask |= 1 << o;
-            } else {
+            } else if wanted || others_dead {
                 self.dead_out.push(o as u8);
             }
         }
@@ -175,5 +187,19 @@ pub unsafe fn tile_avx2(ins: &[*const f32], io: usize, outs: &[*mut f32], oo: us
             unsafe { _mm256_storeu_ps(q.add(8 * j), *a) };
         }
         start = end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_within_lists_dead_only_inside_wanted() {
+        // gains 3 outputs x 2 inputs: output 0 has terms, outputs 1 and 2 none.
+        let mut p = Plan::with_capacity(2, 3);
+        p.rebuild_within(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 2, 0b11, 0b011);
+        assert_eq!(p.live_out, [0]);
+        assert_eq!(p.dead_out, [1]);
     }
 }

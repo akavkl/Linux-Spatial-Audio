@@ -317,19 +317,30 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
     let shared = Arc::new(sh);
     // Never builds HRTF tables here (a pending stand-in instead): instantiate
     // runs on PipeWire's main thread.
+    let mut error = None;
     let design = match worker::build(kind, &cfg, rate_hz, false) {
         Ok(d) => d,
         Err(e) => {
-            worker::write_status(&shared, &cfg, None, Some(&e), "");
-            // Fall back to plain stereo so the Master still plays.
-            match worker::build(kind, &Config::from_text("", ""), rate_hz, false) {
-                Ok(d) => d,
-                Err(_) => return ptr::null_mut(),
-            }
+            // A new instance has no previous design to keep. If the device's
+            // speaker distances or levels are what was rejected: its design
+            // without them. Else plain stereo, so the Master still plays.
+            // Either way the status keeps the error until the setting is fixed.
+            let uncorrected = cfg.without_correction().and_then(|c| worker::build(kind, &c, rate_hz, false).ok());
+            let (fallback, what) = match uncorrected {
+                Some(d) => (Some(d), "rendering without the speaker distances and levels"),
+                None => (worker::build(kind, &Config::from_text("", ""), rate_hz, false).ok(), "rendering the stereo fallback"),
+            };
+            let e = format!("{e}; {what}");
+            let Some(d) = fallback else {
+                worker::write_status(&shared, &cfg, None, Some(&e), "");
+                return ptr::null_mut();
+            };
+            error = Some(e);
+            d
         }
     };
-    worker::write_status(&shared, &cfg, Some(&design), None, "");
-    let worker = worker::spawn(shared.clone(), cfg.clone(), design.clone()).ok();
+    worker::write_status(&shared, &cfg, Some(&design), error.as_deref(), "");
+    let worker = worker::spawn(shared.clone(), cfg.clone(), design.clone(), error).ok();
     let worker_thread = worker.as_ref().map(|h| h.thread().clone());
     let rate = rate_hz as f32;
     let inst = Instance {
@@ -477,46 +488,150 @@ const FILT_NONE: u8 = 0;
 const FILT_DIRECT: u8 = 1;
 const FILT_FEEDS: u8 = 2;
 
+/// How a set's gain path (the direct sound) is delayed: not at all, by one
+/// delay for every live output, or by groups of outputs with their own
+/// delays (speaker distance compensation).
+const DELAY_NONE: u8 = 0;
+const DELAY_UNIFORM: u8 = 1;
+const DELAY_GROUPED: u8 = 2;
+
+/// The gain path of a set whose live outputs have two or more distinct
+/// delays (`RenderSet::groups`): every group reads its inputs from the
+/// history at its own delay, with its own plan (its outputs, the inputs not
+/// silent in its window).
+///
+/// Tiles are rendered in input-time order: in round r every group renders its
+/// tile r - skew (skew: its delay's distance to the largest one, in whole
+/// tiles), so all tiles of a round read the same band of at most two tiles of
+/// history. Groups whose windows overlap then share them in cache; groups
+/// whose windows don't come out one after the other. (Group after group
+/// reads the history once per group from the outer caches: measured 25 us
+/// against 13 us for 64 inputs to 7 outputs with 7 delays, 1024 samples.)
+///
+/// A window is read in place: one ring start per channel plus the group's
+/// offset. The one tile per lap that crosses the ring's end is copied (TILE
+/// samples per input); a group whose window reaches back before the valid
+/// samples (an instance's first calls) is rendered at once from a zero-filled
+/// copy, as the uniform path does.
+///
+/// # Safety
+/// As `render_set`.
+#[inline(always)]
+unsafe fn render_groups<const N_IN: usize>(c: &mut SetCall, set: &mut RenderSet) {
+    let RenderSet { design, groups, idle_out, .. } = set;
+    let len = c.len;
+    let n_t = len.div_ceil(TILE);
+    // Where a tile's inputs come from: the history's rings, or the rows of `delayed`.
+    let rows = c.delayed.as_mut_ptr();
+    let mut base = [ptr::null::<f32>(); 64];
+    let mut row = [ptr::null::<f32>(); 64];
+    for i in 0..N_IN {
+        base[i] = c.hist.base(i);
+        row[i] = unsafe { rows.add(i * CHUNK) as *const f32 };
+    }
+    for &o in idle_out.iter() {
+        unsafe { ptr::write_bytes(c.outs[o as usize], 0, len) };
+    }
+    // Per group: where its window starts in the rings (NONE: nothing to render in the rounds).
+    const NONE: usize = usize::MAX;
+    let mut start = [NONE; N_POS];
+    for (g, s) in groups.iter_mut().zip(&mut start) {
+        let back = c.after + g.delay;
+        let mut act = 0u64;
+        let mut m = g.inputs;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if !c.hist.is_zero(i, back, len) {
+                act |= 1 << i;
+            }
+        }
+        if g.plan_key != Some(act) {
+            g.plan.rebuild_within(&design.gains, N_IN, act, g.outs);
+            g.plan_key = Some(act);
+        }
+        unsafe { kernel::clear_dead(c.outs, &g.plan, len) };
+        if act == 0 {
+            continue;
+        }
+        match c.hist.span(back, len) {
+            Some(at) => *s = at,
+            None => {
+                let mut m = act;
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    c.hist.copy_window(i, back, unsafe { std::slice::from_raw_parts_mut(rows.add(i * CHUNK), len) });
+                }
+                unsafe { render(c.tile, &g.plan, &row[..N_IN], c.outs, len) };
+            }
+        }
+    }
+    let mut r = 0;
+    loop {
+        let mut rendered = false;
+        let mut next = NONE; // the first later round with a tile, when this one has none
+        for (g, &at) in groups.iter().zip(&start) {
+            if at == NONE {
+                continue;
+            }
+            if g.skew > r {
+                next = g.skew;
+                break;
+            }
+            let k = r - g.skew;
+            if k >= n_t {
+                continue;
+            }
+            rendered = true;
+            let tl = TILE.min(len - k * TILE);
+            let idx = (at + k * TILE) & (engine::RING - 1);
+            let (ins, io) = if idx + tl <= engine::RING {
+                (&base[..N_IN], idx)
+            } else {
+                // This tile crosses the ring's end: from a copy.
+                let back = c.after + g.delay + len - k * TILE - tl;
+                let mut m = g.plan_key.unwrap_or(0);
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    c.hist.copy_window(i, back, unsafe { std::slice::from_raw_parts_mut(rows.add(i * CHUNK), tl) });
+                }
+                (&row[..N_IN], 0)
+            };
+            unsafe {
+                if tl == TILE {
+                    (c.tile)(ins, io, c.outs, k * TILE, &g.plan);
+                } else {
+                    kernel::part(ins, io, c.outs, k * TILE, &g.plan, tl);
+                }
+            }
+        }
+        if rendered {
+            r += 1;
+        } else if next != NONE {
+            r = next;
+        } else {
+            break;
+        }
+    }
+}
+
 /// One set's contribution for `len` samples starting at time `now`: gains
-/// into `outs` (with DELAYED, from inputs read `gain_delay` samples late:
-/// only inputs the gains use and the history doesn't know to be silent, in
-/// place where it can), then the filters added on top (FILT: none, on the
+/// into `outs` (DELAY: from the inputs as they are; from inputs read
+/// `set.delay` samples late, only those the gains use and the history doesn't
+/// know to be silent, in place where it can; or per delay group,
+/// `render_groups`), then the filters added on top (FILT: none, on the
 /// inputs, on virtual-speaker feeds), which skip what the granule bits mark
 /// silent. A precompiled variant per input count and flags (`set_fn`).
 ///
 /// # Safety
 /// `ins` / `outs` valid for `len` samples; `delayed` holds n_in x CHUNK.
-unsafe fn render_set<const N_IN: usize, const DELAYED: bool, const FILT: u8>(c: &mut SetCall, set: &mut RenderSet) {
-    let mut gin = [ptr::null::<f32>(); 64];
-    let active = if DELAYED {
-        let back = c.after + set.design.gain_delay;
-        let mut act = 0u64;
-        let mut m = set.gain_inputs;
-        while m != 0 {
-            let i = m.trailing_zeros() as usize;
-            m &= m - 1;
-            if c.hist.is_zero(i, back, c.len) {
-                continue;
-            }
-            act |= 1 << i;
-            gin[i] = match c.hist.window(i, back, c.len) {
-                Some(w) => w.as_ptr(),
-                None => {
-                    let dst = &mut c.delayed[i * CHUNK..i * CHUNK + c.len];
-                    c.hist.copy_window(i, back, dst);
-                    dst.as_ptr()
-                }
-            };
-        }
-        act
+unsafe fn render_set<const N_IN: usize, const DELAY: u8, const FILT: u8>(c: &mut SetCall, set: &mut RenderSet) {
+    if DELAY == DELAY_GROUPED {
+        unsafe { render_groups::<N_IN>(c, set) };
     } else {
-        gin[..N_IN].copy_from_slice(&c.ins[..N_IN]);
-        c.active
-    };
-    rebuild_plan(set, N_IN, active);
-    unsafe {
-        kernel::clear_dead(c.outs, &set.plan, c.len);
-        render(c.tile, &set.plan, &gin[..N_IN], c.outs, c.len);
+        unsafe { render_gains::<N_IN, DELAY>(c, set) };
     }
     if FILT == FILT_NONE {
         return;
@@ -563,33 +678,94 @@ unsafe fn render_set<const N_IN: usize, const DELAYED: bool, const FILT: u8>(c: 
     unsafe { st.render(fir, &fi[..nv], c.outs, c.len, &silence, &mixed, c.after, c.now, c.want_n, None) };
 }
 
+/// The gain path with no delay or one delay for every live output (see
+/// `render_set`).
+///
+/// # Safety
+/// As `render_set`.
+#[inline(always)]
+unsafe fn render_gains<const N_IN: usize, const DELAY: u8>(c: &mut SetCall, set: &mut RenderSet) {
+    let mut gin = [ptr::null::<f32>(); 64];
+    let active = if DELAY == DELAY_UNIFORM {
+        let back = c.after + set.delay;
+        let mut act = 0u64;
+        let mut m = set.gain_inputs;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if c.hist.is_zero(i, back, c.len) {
+                continue;
+            }
+            act |= 1 << i;
+            gin[i] = match c.hist.window(i, back, c.len) {
+                Some(w) => w.as_ptr(),
+                None => {
+                    let dst = &mut c.delayed[i * CHUNK..i * CHUNK + c.len];
+                    c.hist.copy_window(i, back, dst);
+                    dst.as_ptr()
+                }
+            };
+        }
+        act
+    } else {
+        gin[..N_IN].copy_from_slice(&c.ins[..N_IN]);
+        c.active
+    };
+    rebuild_plan(set, N_IN, active);
+    unsafe {
+        kernel::clear_dead(c.outs, &set.plan, c.len);
+        render(c.tile, &set.plan, &gin[..N_IN], c.outs, c.len);
+    }
+}
+
 type SetFn = unsafe fn(&mut SetCall, &mut RenderSet);
 
 macro_rules! set_rows {
     ($n:expr) => {
         [
-            [render_set::<$n, false, FILT_NONE>, render_set::<$n, false, FILT_DIRECT>, render_set::<$n, false, FILT_FEEDS>],
-            [render_set::<$n, true, FILT_NONE>, render_set::<$n, true, FILT_DIRECT>, render_set::<$n, true, FILT_FEEDS>],
+            [render_set::<$n, DELAY_NONE, FILT_NONE>, render_set::<$n, DELAY_NONE, FILT_DIRECT>, render_set::<$n, DELAY_NONE, FILT_FEEDS>],
+            [render_set::<$n, DELAY_UNIFORM, FILT_NONE>, render_set::<$n, DELAY_UNIFORM, FILT_DIRECT>, render_set::<$n, DELAY_UNIFORM, FILT_FEEDS>],
+            [render_set::<$n, DELAY_GROUPED, FILT_NONE>, render_set::<$n, DELAY_GROUPED, FILT_DIRECT>, render_set::<$n, DELAY_GROUPED, FILT_FEEDS>],
         ]
     };
 }
 
-/// `[n_in is NCH][DELAYED][FILT]`: every variant, compiled ahead of time.
-static RENDER_SET: [[[SetFn; 3]; 2]; 2] = [set_rows!({ N_POS }), set_rows!({ sh::NCH })];
+/// `[n_in is NCH][DELAY][FILT]`: every variant, compiled ahead of time.
+static RENDER_SET: [[[SetFn; 3]; 3]; 2] = [set_rows!({ N_POS }), set_rows!({ sh::NCH })];
 
-/// The set render for `n_in` inputs (N_POS or NCH) and this design.
-fn set_fn(n_in: usize, d: &design::Design) -> SetFn {
+/// The set render for `n_in` inputs (N_POS or NCH) and this set: groups when
+/// its live outputs have two or more distinct delays, the uniform delay when
+/// they share one, else none.
+fn set_fn(n_in: usize, set: &RenderSet) -> SetFn {
+    let d = &set.design;
     let filt = match (&d.fir, &d.feeds) {
         (None, _) => FILT_NONE,
         (Some(_), None) => FILT_DIRECT,
         (Some(_), Some(_)) => FILT_FEEDS,
     };
-    RENDER_SET[(n_in == sh::NCH) as usize][(d.gain_delay > 0) as usize][filt as usize]
+    let delay = if !set.groups.is_empty() {
+        DELAY_GROUPED
+    } else if set.delay > 0 {
+        DELAY_UNIFORM
+    } else {
+        DELAY_NONE
+    };
+    RENDER_SET[(n_in == sh::NCH) as usize][delay as usize][filt as usize]
+}
+
+/// Whether a set reads the input history: its filters' state, or a delayed
+/// gain path.
+fn needs_history(set: &RenderSet) -> bool {
+    set.design.fir.is_some() || set.max_delay > 0
 }
 
 /// Prepares `set` (not rendering yet) for the `len` samples starting at
 /// `now`, beside `donor` (the set rendering now); returns whether it is ready
-/// to take over. Sets without filters are ready at once.
+/// to take over. Sets without filters are ready at once, unless they have
+/// compensation delays among their live outputs: such a set waits until the
+/// history reaches back as far as its most delayed output reads. After a
+/// history restart (coming from a design without history) its delayed
+/// speakers would otherwise play silence while the others already play.
 fn prepare_one(set: &mut RenderSet, n_in: usize, len: usize, after: usize, hist: &History, now: u64, donor: Option<&engine::State>) -> bool {
     let ready = {
         let RenderSet { design, fir: state, mix_scratch, .. } = &mut *set;
@@ -602,8 +778,9 @@ fn prepare_one(set: &mut RenderSet, n_in: usize, len: usize, after: usize, hist:
             _ => true,
         }
     };
-    set.ready = ready;
-    ready
+    let covered = set.max_delay <= set.design.gain_delay || hist.filled() >= after + len + set.max_delay;
+    set.ready = ready && covered;
+    set.ready
 }
 
 /// The filter state a set can lend its spectra from: only a set filtering
@@ -659,15 +836,14 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
 
     let cur = unsafe { &mut *s.current };
     let mut live_mask = cur.design.live;
-    let mut need_hist = cur.design.fir.is_some() || cur.design.gain_delay > 0;
+    let mut need_hist = needs_history(cur);
     if !s.fading.is_null() {
         let old = unsafe { &*s.fading };
         live_mask |= old.design.live;
-        need_hist |= old.design.fir.is_some() || old.design.gain_delay > 0;
+        need_hist |= needs_history(old);
     }
     if !s.preparing.is_null() {
-        let new = unsafe { &*s.preparing };
-        need_hist |= new.design.fir.is_some() || new.design.gain_delay > 0;
+        need_hist |= needs_history(unsafe { &*s.preparing });
     }
     // The engine's block size follows the caller's (chunks are at most CHUNK).
     let want_n = n.min(CHUNK);
@@ -685,8 +861,8 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
     }
     // The precompiled variants for this call.
     let input = fused::input_fn(n_in, s.hist_on);
-    let render_cur = set_fn(n_in, &cur.design);
-    let render_old = if s.fading.is_null() { None } else { Some(set_fn(n_in, &unsafe { &*s.fading }.design)) };
+    let render_cur = set_fn(n_in, cur);
+    let render_old = if s.fading.is_null() { None } else { Some(set_fn(n_in, unsafe { &*s.fading })) };
     let sd_old = !s.fading.is_null() && unsafe { &*s.fading }.design.sum_diff;
     let step = 1.0 / s.fade_len as f32;
     let mut done = 0;

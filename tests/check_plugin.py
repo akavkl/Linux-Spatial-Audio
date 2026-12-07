@@ -7,7 +7,11 @@ is fed on its own and the plugin's effective gain matrix is measured and
 compared with generate.py's bed_matrix (master) or scene_matrix
 (master_decoder). Also checked: matched channels bit-exact, the limiter
 (never above its threshold, one gain for all outputs), the crossfade shape
-when the configuration changes, and the Applied/latency ports. The HRTF disk
+when the configuration changes, and the Applied/latency ports. Speaker
+distances and levels (speakers mode): every output later and lower as the
+formula says, through the input history's end, from a new instance's first
+sample, with virtual speakers, when changed mid-signal, after a design without
+history, and refused beyond the limit. The HRTF disk
 cache (M7) is checked across separate processes (`--cache-child` runs one
 plugin instance for the parent and reports back); every run uses a private
 cache directory (SPATIAL_AUDIO_CACHE). --bench adds
@@ -105,8 +109,9 @@ def f32(x):
 SERIAL = [0]
 
 
-def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra=(), headroom=False, rates=None):
-    """Write both config files with a fresh serial; returns the serial."""
+def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra=(), headroom=False, rates=None, device=()):
+    """Write both config files with a fresh serial; returns the serial.
+    `device`: lines for the device's own section (`[device "check"]`)."""
     SERIAL[0] += 1
     with open(ACTIVE + ".tmp", "w") as f:
         f.write("[spatial-audio-active]\nserial=%d\ndevice=check\npositions=%s\ntype=speakers\n"
@@ -121,6 +126,8 @@ def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra
     if not headroom:
         # Mechanism checks measure the designs; the beds' headroom has its own check.
         lines.append("test_no_headroom = 1")
+    if device:
+        lines += ['[device "check"]'] + list(device)
     with open(SETTINGS + ".tmp", "w") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(SETTINGS + ".tmp", SETTINGS)
@@ -313,6 +320,338 @@ for label in ("master", "master_decoder"):
         compare(label, inst, lay, ang, lfe, what, speakers=True)
     inst.free()
 
+# Speaker distance and level (speakers mode): every real output plays what it
+# played without the correction, delay_o later and gain_o lower: delay_o =
+# round((d_max - d_o) / 343 x rate), gain_o = d_o / d_max x 10^(level_o / 20).
+# Checked with impulses on every input (the gain path, grouped by delay), with
+# a run longer than the input history (the delayed windows cross the ring's
+# end), for a still object of master_objects, and bit-identical output when
+# every distance is equal. Expected values are computed here.
+DIST = {"FL": 1.5, "FR": 2.25, "FC": 3.0, "SL": 2.0, "SR": 2.75, "RL": 3.0, "RR": 2.5, "LFE": 3.0}
+LEVEL = {"RR": -4.0}
+SOUND = 343.0
+
+
+def correction(dist, level, rate=RATE):
+    """{output index: (delay in samples, gain)} for the outputs with a distance or a level."""
+    d_max = max(dist.values())
+    out = {}
+    for n in set(dist) | set(level):
+        d = dist.get(n, d_max)
+        out[g.IDX[n]] = (int(math.floor((d_max - d) / SOUND * rate + 0.5)), 10 ** (level.get(n, 0.0) / 20.0) * (d / d_max))
+    return out
+
+
+def device_lines(dist, level):
+    lines = []
+    if dist:
+        lines.append("distances = " + ", ".join("%s:%r" % kv for kv in dist.items()))
+    if level:
+        lines.append("levels = " + ", ".join("%s:%r" % kv for kv in level.items()))
+    return lines
+
+
+def impulse_all(inst, ch, n, blocks):
+    """All 35 outputs for an impulse on input `ch`, in calls of `blocks`
+    (cycled), per unit of input. The impulse is 0.5 (the scaling back is
+    exact): a 1:1 channel at full scale would engage the limiter, whose
+    release then colours whatever is measured next."""
+    out = [[] for _ in range(g.NPOS)]
+    pos, k = 0, 0
+    while pos < n:
+        b = min(blocks[k % len(blocks)], n - pos)
+        k += 1
+        inst.silence(b)
+        if pos == 0:
+            inst.ins[ch][0] = 0.5
+        inst.run(b)
+        for o in range(g.NPOS):
+            out[o].extend(v * 2.0 for v in inst.outs[o][:b])
+        pos += b
+    return out
+
+
+def distance_check():
+    lay = g.STANDARD_LAYOUTS["7.1"]
+    extra = ["test_virtual_out = 1"]
+    corr = correction(DIST, LEVEL)
+    delays = sorted({d for d, _ in corr.values()})
+    assert delays == [0, 35, 70, 105, 140, 210], delays
+    top = delays[-1]
+    for label in ("master", "master_decoder"):
+        inst = Inst(label)
+        inst.apply(configure(lay, mode="speakers", extra=extra))
+        base = [impulse_all(inst, i, 64, [64]) for i in range(inst.n_in)]
+        G0 = [[base[i][o][0] for i in range(inst.n_in)] for o in range(g.NPOS)]
+        assert all(v == 0.0 for i in range(inst.n_in) for o in range(g.NPOS) for v in base[i][o][1:]), "%s: undelayed gains expected" % label
+        # Every distance equal: nothing changes, bit for bit.
+        noise = [[f32(rng.uniform(-0.1, 0.1)) for _ in range(N)] for _ in range(inst.n_in)]
+
+        def play_noise():
+            for _ in range(2):          # the second call: history and plans settled
+                for i in range(inst.n_in):
+                    for k in range(N):
+                        inst.ins[i][k] = noise[i][k]
+                inst.run(N)
+            return [inst.outs[o][:N] for o in range(g.NPOS)]
+        plain = play_noise()
+        inst.apply(configure(lay, mode="speakers", extra=extra, device=device_lines({n: 2.5 for n in DIST}, {})))
+        assert int(inst.ctrl[2].value) == 0, "%s: equal distances must add no latency" % label
+        assert play_noise() == plain, "%s: equal distances changed the output" % label
+
+        inst.apply(configure(lay, mode="speakers", extra=extra, device=device_lines(DIST, LEVEL)))
+        assert int(inst.ctrl[2].value) == top, "%s: latency port %r, expected %d" % (label, inst.ctrl[2].value, top)
+        st = open(os.path.join(TMP, "spatial-audio", label + ".status")).read()
+        line = next(l for l in st.splitlines() if l.startswith("speaker_correction="))
+        shown = {}
+        for item in line.split("=", 1)[1].split(","):
+            name, ms, db = item.split(":")
+            assert ms.startswith("+") and ms.endswith("ms") and db.endswith("dB"), item
+            shown[g.IDX[name]] = (float(ms[1:-2]), float(db[:-2]))
+        live = set(lay) if label == "master" else set(lay) - set(g.LFE_POSITIONS)
+        want = {o: v for o, v in corr.items() if v != (0, 1.0)}
+        assert set(shown) == set(want), "%s: status shows %s" % (label, line)
+        for o, (d, gain) in want.items():
+            assert abs(shown[o][0] - d * 1000.0 / RATE) < 0.006 and abs(shown[o][1] - 20 * math.log10(gain)) < 0.06, line
+        # Impulses: each output's gain, at its delay, zero elsewhere.
+        worst, n = 0.0, 1280
+        Gd = [[0.0] * inst.n_in for _ in range(g.NPOS)]
+        for blocks in ([256], [37, 1000, 1, 64]):
+            for i in range(inst.n_in):
+                resp = impulse_all(inst, i, n, blocks)
+                for o in range(g.NPOS):
+                    d, gain = corr.get(o, (0, 1.0))
+                    Gd[o][i] = resp[o][d]
+                    worst = max(worst, abs(resp[o][d] - G0[o][i] * gain))
+                    resp[o][d] = 0.0
+                    worst = max(worst, max(abs(v) for v in resp[o]))
+        assert worst < 2e-7, "%s: impulses with distances off by %g" % (label, worst)
+        # Noise on a few inputs: every live output is its inputs, delay_o late and gain_o
+        # lower (the Master's 1:1 channels bit for bit), and silent before its delay.
+        chans = [g.IDX[c] for c in ("FL", "FR", "FC", "SL")] if label == "master" else [0, 1, 2, 3]
+        outs = [g.IDX[c] for c in lay if c in live]
+
+        def noise_run(it, total, calls, what):
+            x = {i: [f32(rng.uniform(-0.1, 0.1)) for _ in range(total)] for i in chans}
+            y = {o: [] for o in outs}
+            pos, k = 0, 0
+            while pos < total:
+                b = min(calls[k % len(calls)], total - pos)
+                k += 1
+                it.silence(b)
+                for i in chans:
+                    buf, xi = it.ins[i], x[i]
+                    for j in range(b):
+                        buf[j] = xi[pos + j]
+                it.run(b)
+                for o in outs:
+                    y[o].extend(it.outs[o][:b])
+                pos += b
+            off = 0.0
+            for o in outs:
+                d, gain = corr.get(o, (0, 1.0))
+                assert all(v == 0.0 for v in y[o][:d]), "%s, %s: %s plays before its delay" % (label, what, g.NAMES[o])
+                if label == "master" and o in chans and g.NAMES[o] not in LEVEL:
+                    gf = f32(gain)
+                    bad = next((t for t in range(d, total) if y[o][t] != f32(gf * x[o][t - d])), None)
+                    assert bad is None, "%s, %s: %s not bit-exact at sample %d" % (label, what, g.NAMES[o], bad)
+                else:
+                    yo = y[o]
+                    for t in range(d, total):
+                        off = max(off, abs(yo[t] - sum(Gd[o][i] * x[i][t - d] for i in chans)))
+            assert off < 2e-6, "%s, %s: off by %g" % (label, what, off)
+            return off
+
+        # The long run, through the ring's end (32768 samples).
+        for _ in range(2):
+            inst.silence(1024)
+            inst.run(1024)
+        total = 36000
+        long_worst = noise_run(inst, total, [8192, 1000, 37, 1024, 256, 1], "long run")
+        # A new instance (as after every suspend) with the same settings: right from its
+        # first sample, while its history does not reach back as far as the delays yet.
+        fresh = Inst(label)
+        fresh.ctrl[0].value = float(SERIAL[0])
+        assert int(fresh.ctrl[2].value) == top, "%s: a new instance's latency port %r" % (label, fresh.ctrl[2].value)
+        first_worst = noise_run(fresh, 3000, [64, 256, 37, 1024, 1], "new instance")
+        fresh.free()
+        print("%-15s distances: 6 delays (0-%d samples) and a level; impulses max error %.1e; %d samples through the "
+              "ring's end and a new instance from its first sample %s; status line; equal distances bit-identical"
+              % (label, top, worst, total, "bit-exact on the 1:1 channels" if label == "master"
+                 else "max error %.1e" % max(long_worst, first_worst)))
+        inst.free()
+
+    # master_objects: a still object's response, later and lower per output.
+    inst = Inst("master_objects")
+    for i, v in enumerate((-1.0, 0.0, 0.0, 0.5, 0.0, 0.0)):
+        inst.ctrl[3 + i].value = v
+    inst.ctrl[3 + 6].value += 1.0
+
+    def object_response(serial):
+        inst.apply(serial)
+        for _ in range(4):
+            inst.silence(1024)
+            inst.run(1024)
+        return impulse_all(inst, 0, 1024, [1024])
+    r0 = object_response(configure(lay, mode="speakers", extra=extra))
+    r1 = object_response(configure(lay, mode="speakers", extra=extra, device=device_lines(DIST, LEVEL)))
+    assert max(abs(v) for v in r0[g.IDX["FL"]]) > 1e-3, "objects: no response"
+    worst = 0.0
+    for o in range(g.NPOS):
+        d, gain = corr.get(o, (0, 1.0))
+        for t in range(1024):
+            worst = max(worst, abs(r1[o][t] - (r0[o][t - d] * gain if t >= d else 0.0)))
+    assert worst < 2e-7, "objects: response with distances off by %g" % worst
+    print("master_objects  distances: a still object arrives later and lower per output, max error %.1e" % worst)
+    inst.free()
+
+
+distance_check()
+
+
+# A design with compensation delays swapped in right after a design without
+# history (the history has just restarted): it must not take over before the
+# history reaches back as far as its delays, or its delayed speakers would
+# play silence while the others already play. Every sample is compared with
+# the expected mix (a search for runs of zeros would not see this: during the
+# 20 ms crossfade the old design's signal hides a silent new one).
+def history_wait_check():
+    rr = random.Random(11)
+    lay = g.STANDARD_LAYOUTS["7.1.4"]
+    extra = ["target = 7.1.4"]           # no virtual speakers: no history
+    inst = Inst("master")
+    inst.apply(configure(lay, mode="speakers", extra=extra))
+    st = open(os.path.join(TMP, "spatial-audio", "master.status")).read()
+    assert "no virtual speaker needed" in st, st
+    fl, blk = g.IDX["FL"], 256
+    x, y = [], []
+
+    def play():
+        inst.silence(blk)
+        for k in range(blk):
+            inst.ins[fl][k] = f32(rr.uniform(-0.1, 0.1))
+        x.extend(inst.ins[fl][:blk])
+        inst.run(blk)
+        y.extend(inst.outs[fl][:blk])
+
+    for _ in range(40):
+        play()
+    serial = configure(lay, mode="speakers", extra=extra, device=["distances = FL:1, FR:3"])
+    inst.ctrl[0].value = float(serial)
+    swapped_at = None
+    start = time.time()
+    while swapped_at is None or len(y) - swapped_at < 2048:
+        assert time.time() - start < 10, "configuration never applied"
+        before = len(y)
+        play()
+        if swapped_at is None and int(inst.ctrl[1].value) == serial:
+            swapped_at = before
+        time.sleep(0.0005)
+    assert y[:swapped_at] == x[:swapped_at], "FL not 1:1 before the swap"
+    delay, gain, fade = int(math.floor(2.0 / SOUND * RATE + 0.5)), f32(1.0 / 3.0), int(0.020 * RATE)
+    assert delay == 280 and int(inst.ctrl[2].value) == delay
+    worst = 0.0
+    for t in range(swapped_at, len(y)):
+        w = min((t - swapped_at) / fade, 1.0)
+        worst = max(worst, abs(y[t] - ((1.0 - w) * x[t] + w * gain * x[t - delay])))
+    assert worst < 1e-5, "a delayed speaker after a design without history: off by %g" % worst
+    print("history wait: a design with distances after one without history crossfades in with its delayed "
+          "speakers playing (FL %d samples late), max error %.1e" % (delay, worst))
+    inst.free()
+
+
+history_wait_check()
+
+
+# A configuration the plugin rejects (speaker distances beyond what it can
+# delay: 2.4 m typed as 2400). A running plugin keeps its design, and its
+# status keeps the error for as long as the setting stands, also when the
+# status is rewritten (the beds' headroom changed). A new instance (there is
+# one every time playback resumes) has no previous design: it renders the
+# device's own design without the distances and levels, with the error in its
+# status. Any other rejected setting still ends in the built-in stereo
+# fallback, with the error in the status too.
+def rejected_check():
+    lay = g.STANDARD_LAYOUTS["7.1.4"]
+    extra = ["target = 7.1.4"]                      # no virtual speakers: no HRTF tables needed
+    bad = ["distances = FL:0.2, FR:2400"]
+    path = os.path.join(TMP, "spatial-audio", "master.status")
+    rr = random.Random(31)
+
+    def status():
+        return open(path).read()
+
+    def field(key):
+        return next((l.split("=", 1)[1] for l in status().splitlines() if l.startswith(key + "=")), None)
+
+    def play(inst, chans, calls=8):
+        peak = [0.0] * g.NPOS
+        for _ in range(calls):
+            inst.silence(1024)
+            for i in chans:
+                buf = inst.ins[i]
+                for k in range(1024):
+                    buf[k] = f32(rr.uniform(-0.1, 0.1))
+            inst.run(1024)
+            for o in range(g.NPOS):
+                peak[o] = max(peak[o], max(abs(v) for v in inst.outs[o][:1024]))
+        return peak
+
+    def wait_for(cond, what, inst=None):
+        start = time.time()
+        while not cond():
+            assert time.time() - start < 15, "%s:\n%s" % (what, status())
+            if inst is not None:
+                inst.silence(1024)
+                inst.run(1024)
+            time.sleep(0.02)
+
+    fc, sl = g.IDX["FC"], g.IDX["SL"]
+    # A running plugin: the previous design keeps playing, the error stays in the status.
+    ok = configure(lay, mode="speakers", extra=extra, headroom=True)
+    inst = Inst("master")
+    inst.apply(ok)
+    serial = configure(lay, mode="speakers", extra=extra, headroom=True, device=bad)
+    inst.ctrl[0].value = float(serial)
+    wait_for(lambda: field("serial") == str(serial) and field("error"), "no error reported", inst)
+    assert int(inst.ctrl[1].value) == ok, "Applied %r, expected the previous serial %d" % (inst.ctrl[1].value, ok)
+    play(inst, range(g.NPOS))                       # every bed: the headroom changes, the status is rewritten
+    time.sleep(1.5)
+    assert field("serial") == str(serial) and field("error"), "a status rewrite lost the error:\n" + status()
+    running_error = field("error")
+    inst.free()
+
+    # A new instance with the same files: the device's design, uncorrected, and the error.
+    fresh = Inst("master")
+    fresh.ctrl[0].value = float(serial)
+    assert field("error"), "a new instance's status lacks the error:\n" + status()
+    assert "FC" in (field("outputs") or "").split(",") and field("speaker_correction") is None, status()
+    assert int(fresh.ctrl[2].value) == 0, "latency port %r for the uncorrected design" % fresh.ctrl[2].value
+    peak = play(fresh, [fc, sl])
+    assert peak[fc] > 0.01 and peak[sl] > 0.01, "a new instance with rejected distances must play the device's speakers"
+    play(fresh, range(g.NPOS))
+    wait_for(lambda: field("headroom_db") not in (None, "0.00"), "the status was not rewritten", fresh)
+    assert field("error") and field("serial") == str(serial), "a status rewrite lost the error:\n" + status()
+    fresh.free()
+
+    # Another rejected setting (a latency beyond the history, with test filters): the stereo fallback, and the error.
+    fir_path = os.path.join(TMP, "fir-rejected.txt")
+    with open(fir_path, "w") as f:
+        f.write("0 0 0.5 0.25\n")
+    configure(lay, extra=["test_fir = %s" % fir_path, "latency_ms = 600"])
+    other = Inst("master")
+    other.ctrl[0].value = float(SERIAL[0])
+    assert field("error") and "latency_ms" in field("error"), "the fallback's status lacks the error:\n" + status()
+    assert field("outputs") == "FL,FR", status()
+    assert play(other, [0])[0] > 0.01, "the stereo fallback does not play"
+    other.free()
+    print("rejected: a running plugin keeps its design and a new instance plays the device's design without the "
+          "distances; the status keeps the error through rewrites (%s); another rejected setting plays the stereo "
+          "fallback with its error" % running_error[:60])
+
+
+rejected_check()
+
 # Convolution engine (via the hidden test_fir setting): gains + filters must
 # equal gains + direct convolution, for irregular call lengths (block-size
 # switches, partial blocks), at zero latency and with latency_ms set (then the
@@ -457,6 +796,181 @@ def impulse_response(inst, ch, n, blocks):
     return out
 
 
+def wait_tables(inst, label):
+    """Runs silence until the plugin renders its HRTF design (not the stand-in), then settles."""
+    path = os.path.join(TMP, "spatial-audio", label + ".status")
+    start = time.time()
+    while "while the HRTF tables are built" in open(path).read():
+        assert time.time() - start < 120, "HRTF design never built"
+        inst.silence(1024); inst.run(1024); time.sleep(0.01)
+    for _ in range(4):
+        inst.silence(1024); inst.run(1024)
+
+
+# Speaker distance and level with virtual speakers (crosstalk filters): the
+# filters carry each speaker's delay as leading zeros and its gain, the direct
+# sound is read later, and both stay aligned: a speaker's whole output is what
+# it was without the correction, later and lower. Then a change of distances
+# mid-signal: every sample is the crossfade of a run with the old settings and
+# a run with the new ones (a dropout, a wrong delay or a late tail would show).
+def ctc_distance_check():
+    stereo = g.STANDARD_LAYOUTS["stereo"]
+    d_fl = int(math.floor(1.0 / SOUND * RATE + 0.5))        # FL at 2 m, FR at 3 m
+    g_fl, g_fr = 2.0 / 3.0, 10 ** (-2.0 / 20.0)
+    n = 2048
+    cases = (("master", [g.IDX["FL"], g.IDX["SL"], g.IDX["TFL"]], []),
+             ("master", [g.IDX["FL"], g.IDX["SL"]], ["latency_ms = 10"]),        # the fixed-latency pipeline
+             ("master_decoder", [0], []),
+             ("master_objects", [0], []))
+    for label, chans, extra in cases:
+        inst = Inst(label)
+        if label == "master_objects":           # a still object to the left
+            for i, v in enumerate((-1.0, 0.0, 0.0, 0.5, 0.0, 0.0)):
+                inst.ctrl[3 + i].value = v
+            inst.ctrl[3 + 6].value += 1.0
+        inst.apply(configure(stereo, mode="speakers", extra=extra))
+        wait_tables(inst, label)
+        lat0 = int(inst.ctrl[2].value)
+        plain = [impulse_all(inst, ch, n, [256]) for ch in chans]
+        inst.apply(configure(stereo, mode="speakers", extra=extra, device=["distances = FL:2, FR:3", "levels = FR:-2"]))
+        wait_tables(inst, label)
+        assert int(inst.ctrl[2].value) == lat0 + d_fl, "%s: latency port %r, expected %d" % (label, inst.ctrl[2].value, lat0 + d_fl)
+        worst = 0.0
+        for ch, p in zip(chans, plain):
+            for blocks in ([256], [37, 1000, 1, 64]):
+                r = impulse_all(inst, ch, n, blocks)
+                peak = max(max(abs(v) for v in p[0]), max(abs(v) for v in p[1]))
+                assert peak > 1e-3, "%s: no response to input %d" % (label, ch)
+                for t in range(n):
+                    fl = g_fl * p[0][t - d_fl] if t >= d_fl else 0.0
+                    worst = max(worst, abs(r[0][t] - fl) / peak, abs(r[1][t] - g_fr * p[1][t]) / peak)
+        assert worst < 1e-5, "%s: virtual speakers with distances off by %g of the peak" % (label, worst)
+        print("%-15s distances with virtual speakers%s: FL %d samples later at %.4f, FR at %.4f, direct sound and "
+              "crosstalk filters alike (max error %.1e of the peak); latency port %d"
+              % (label, " and " + extra[0] if extra else "", d_fl, g_fl, g_fr, worst, lat0 + d_fl))
+        inst.free()
+
+    # The swap: old settings throughout, new settings throughout, and old then new.
+    fl, sl, blk = g.IDX["FL"], g.IDX["SL"], 256
+    total = int(1.5 * RATE) // blk * blk
+    rr = random.Random(21)
+    x = {i: [f32(rr.uniform(-0.1, 0.1)) for _ in range(total)] for i in (fl, sl)}
+    old_set, new_set = ["distances = FL:2, FR:3"], ["distances = FL:3, FR:2"]
+
+    def play(first, second=None):
+        inst = Inst("master")
+        inst.apply(configure(stereo, mode="speakers", device=first))
+        wait_tables(inst, "master")
+        y, serial, swapped_at = ([], []), None, None
+        for c in range(total // blk):
+            if second is not None and c == total // blk // 3:
+                serial = configure(stereo, mode="speakers", device=second)
+                inst.ctrl[0].value = float(serial)
+            inst.silence(blk)
+            for i in (fl, sl):
+                buf, xi = inst.ins[i], x[i]
+                for k in range(blk):
+                    buf[k] = xi[c * blk + k]
+            inst.run(blk)
+            if serial is not None and swapped_at is None:
+                if int(inst.ctrl[1].value) == serial:
+                    swapped_at = c * blk
+                else:
+                    time.sleep(0.002)       # the worker builds the new design meanwhile
+            for e in (0, 1):
+                y[e].extend(inst.outs[e][:blk])
+        inst.free()
+        return y, swapped_at
+
+    y_old, _ = play(old_set)
+    y_new, _ = play(new_set)
+    y_swap, swapped_at = play(old_set, new_set)
+    assert swapped_at is not None and total - swapped_at > 4096, "the new distances were not applied in time (%r)" % swapped_at
+    fade, worst = int(0.020 * RATE), 0.0
+    for e in (0, 1):
+        for t in range(total):
+            w = min(max((t - swapped_at) / fade, 0.0), 1.0)
+            worst = max(worst, abs(y_swap[e][t] - ((1.0 - w) * y_old[e][t] + w * y_new[e][t])))
+    assert max(abs(v) for v in y_swap[0]) > 0.05
+    assert worst < 2e-5, "distances changed mid-signal: off the crossfade of old and new by %g" % worst
+    print("distances changed mid-signal (virtual speakers): every sample is the crossfade of the old and the new "
+          "settings' runs, max error %.1e" % worst)
+
+
+# A spread too large for the rate: with virtual speakers at 192 kHz the filters
+# hold 28.7 m. The design fails with an error, the previous one keeps playing.
+def limit_check():
+    stereo = g.STANDARD_LAYOUTS["stereo"]
+    rr = random.Random(23)
+    ok = configure(stereo, mode="speakers")
+    inst = Inst("master", 192000)
+    inst.apply(ok)
+    wait_tables(inst, "master")
+    bad = configure(stereo, mode="speakers", device=["distances = FL:0.2, FR:30"])
+    inst.ctrl[0].value = float(bad)
+    path = os.path.join(TMP, "spatial-audio", "master.status")
+    start, peak = time.time(), 0.0
+    while True:
+        st = open(path).read()
+        if "serial=%d\n" % bad in st and "error=" in st:
+            break
+        assert time.time() - start < 30, "no error reported:\n" + st
+        inst.silence(1024)
+        inst.run(1024)
+        time.sleep(0.005)
+    for _ in range(8):
+        inst.silence(1024)
+        for k in range(1024):
+            inst.ins[0][k] = f32(rr.uniform(-0.1, 0.1))
+        inst.run(1024)
+        peak = max(peak, max(abs(v) for v in inst.outs[0][:1024]))
+    assert int(inst.ctrl[1].value) == ok, "Applied %r, expected the previous serial %d" % (inst.ctrl[1].value, ok)
+    assert peak > 0.01, "the previous design stopped playing"
+    err = next(l for l in st.splitlines() if l.startswith("error="))
+    print("limit: FL 0.2 m / FR 30 m with virtual speakers at 192 kHz is refused (%s); the previous design keeps playing" % err)
+    inst.free()
+
+    # At 48 kHz the filters hold 127.4 m: a spread just inside builds, one just beyond is refused.
+    def vm_peak_kb():
+        return int(next(l for l in open("/proc/self/status") if l.startswith("VmPeak:")).split()[1])
+
+    def refused(inst, serial):
+        start = time.time()
+        while True:
+            st = open(path).read()
+            if "serial=%d\n" % serial in st and "error=" in st:
+                return next(l for l in st.splitlines() if l.startswith("error="))
+            assert time.time() - start < 30, "no error reported:\n" + st
+            inst.silence(1024)
+            inst.run(1024)
+            time.sleep(0.005)
+
+    inst = Inst("master")
+    inst.apply(configure(stereo, mode="speakers"))
+    wait_tables(inst, "master")
+    lat0 = int(inst.ctrl[2].value)
+    inside = int(math.floor(127.0 / SOUND * RATE + 0.5))
+    inst.apply(configure(stereo, mode="speakers", device=["distances = FL:0.2, FR:127.2"]))
+    assert int(inst.ctrl[2].value) == lat0 + inside, "latency port %r, expected %d" % (inst.ctrl[2].value, lat0 + inside)
+    held = int(inst.ctrl[1].value)
+    bad = configure(stereo, mode="speakers", device=["distances = FL:0.2, FR:128"])
+    inst.ctrl[0].value = float(bad)
+    err = refused(inst, bad)
+    assert int(inst.ctrl[1].value) == held
+    # An absurd distance is refused before anything is allocated for it (as leading
+    # zeros it would be 560 MB per filter; larger ones could not be allocated at all).
+    before = vm_peak_kb()
+    absurd = configure(stereo, mode="speakers", device=["distances = FL:0.2, FR:1e6"])
+    inst.ctrl[0].value = float(absurd)
+    err_absurd = refused(inst, absurd)
+    grown = vm_peak_kb() - before
+    assert grown < 1 << 20, "an absurd distance made the process reserve %.1f GB before it was refused" % (grown / 2.0 ** 20)
+    assert int(inst.ctrl[1].value) == held
+    print("limit: at 48 kHz FL 0.2 m / FR 127.2 m builds (%d samples), 128 m is refused (%s), 1e6 m is refused "
+          "without reserving memory (%s)" % (inside, err, err_absurd))
+    inst.free()
+
+
 if os.path.exists(KEMAR):
     hp = configure(g.STANDARD_LAYOUTS["stereo"], mode="headphones")
     m = Inst("master")
@@ -501,6 +1015,8 @@ if os.path.exists(KEMAR):
     dec.free()
     print("headphones: beds mirrored, block-size independent, LFE diotic -6 dB at %d samples; "
           "scene parity per ACN channel; latency port %d" % (MARGIN, MARGIN))
+    ctc_distance_check()
+    limit_check()
 else:
     print("headphones: skipped (%s missing)" % KEMAR)
 
@@ -804,6 +1320,82 @@ if BENCH:
                 row.append("n=%d %.0f us (%.1f%%)" % (n, us, 100.0 * us * 1e-6 / (n / rate)))
             print("  %-11s %6d Hz  %s" % (mode, rate, "   ".join(row)))
             inst.free()
+
+    # Speaker distances: the gain path grouped by delay. Speakers mode on 7.1
+    # without virtual speakers (target 7.1), 64 busy inputs, with no distance,
+    # with one delay for all speakers (only the subwoofer farther: today's
+    # delayed path) and with 2, 4 and 7 distinct delays among the 7 speakers.
+    seven_spk = ["FL", "FR", "FC", "SL", "SR", "RL", "RR"]
+    groupings = (
+        ("no distances", {}),
+        ("1 delay", dict({n: 2.0 for n in seven_spk}, LFE=3.0)),
+        ("2 delays", dict({n: 2.0 for n in seven_spk[:3]}, **{n: 3.0 for n in seven_spk[3:]})),
+        ("4 delays", {"FL": 1.5, "FR": 1.5, "FC": 2.0, "SL": 2.5, "SR": 2.5, "RL": 3.0, "RR": 3.0}),
+        ("7 delays", {n: 1.5 + 0.25 * k for k, n in enumerate(seven_spk)}),
+    )
+    print("\nspeaker distances, gain path by delay groups (7.1, no virtual speakers, 64 busy inputs), "
+          "us per call and share of the call:")
+    for label in ("master_decoder", "master_objects"):
+        for rate, n in ((48000, 1024), (192000, 128)):
+            row = []
+            for what, dist in groupings:
+                inst = Inst(label, rate)
+                inst.apply(configure(g.STANDARD_LAYOUTS["7.1"], mode="speakers", extra=["target = 7.1"],
+                                     device=device_lines(dist, {})))
+                st = open(os.path.join(TMP, "spatial-audio", label + ".status")).read()
+                assert "no virtual speaker needed" in st, st
+                if label == "master_objects":
+                    for k in range(64):
+                        c = 3 + 7 * k
+                        vals = (math.sin(k) * 20.0, math.cos(k * 0.7) * 5.0, -math.cos(k) * 30.0, 0.5, 60000.0, 1.0)
+                        for i, v in enumerate(vals):
+                            inst.ctrl[c + i].value = v
+                        inst.ctrl[c + 6].value += 1.0
+                feed(inst, range(64))
+                us = bench_n(inst, n, max(400, 400000 // n)) * n / 1024
+                row.append("%s %.1f us (%.2f%%)" % (what, us, 100.0 * us * 1e-6 / (n / rate)))
+                inst.free()
+            print("  %-15s %6d Hz, n=%-4d  %s" % (label, rate, n, "   ".join(row)))
+
+    # Preparing a new design: calls of 128 samples at 192 kHz, paced at real
+    # time, from the serial bump until Applied shows it (stereo with virtual
+    # speakers). Filters with leading zeros read older windows, so their
+    # preparation fills more lane slots: more calls, no more work per call.
+    if os.path.exists(KEMAR):
+        print("\nfrom a serial bump to Applied, 128-sample calls at 192 kHz paced at real time (stereo, virtual speakers); "
+              "least of 4, each to a design already built once:")
+        stereo, rate, n = g.STANDARD_LAYOUTS["stereo"], 192000, 128
+        inst = Inst("master", rate)
+        inst.apply(configure(stereo, mode="speakers"))
+        path = os.path.join(TMP, "spatial-audio", "master.status")
+        while "while the HRTF tables are built" in open(path).read():
+            inst.run(1024); time.sleep(0.01)
+        feed(inst, range(g.NPOS))
+
+        def switch(device):
+            serial = configure(stereo, mode="speakers", device=device)
+            inst.ctrl[0].value = float(serial)
+            calls, t_next = 0, time.perf_counter()
+            while int(inst.ctrl[1].value) != serial:
+                assert calls < 200000, "never applied"
+                inst.run(n)
+                calls += 1
+                t_next += n / rate
+                while time.perf_counter() < t_next:
+                    pass
+            for _ in range(400):        # the crossfade and a pause before the next switch
+                inst.run(n)
+            return calls
+
+        for what, device in (("no distances", []), ("1 m spread (FL 2 m, FR 3 m)", ["distances = FL:2, FR:3"]),
+                             ("5 m spread (FL 1 m, FR 6 m)", ["distances = FL:1, FR:6"])):
+            other = ["levels = FL:-1"]                      # a different design to switch away to
+            counts = []
+            for _ in range(5):
+                switch(other)
+                counts.append(switch(device))
+            print("  %-28s %4d calls = %.1f ms" % (what, min(counts[1:]), min(counts[1:]) * n * 1000.0 / rate))
+        inst.free()
 
     print("\nconvolution engine, us per 1024 samples (every input -> FL and FR, 530 taps):")
     fir_path = os.path.join(TMP, "fir-bench.txt")

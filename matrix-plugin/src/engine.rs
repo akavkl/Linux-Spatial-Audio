@@ -42,7 +42,12 @@
 //!   window known silent is not shifted at its block's end (`shift_window`).
 //!
 //! Data layout (SoA): filter spectra [pair][partition][bin] in separate re/im
-//! planes; lanes [input][slot][bin]; nonzero flags per window and slot, so
+//! planes, per pair only the partitions from its first to its last non-zero
+//! tap (leading zeros, i.e. a delay, and a shorter filter's tail are neither
+//! stored nor multiplied; the lanes still hold every window back to the
+//! oldest one read, and preparation fills them all: a delayed filter reads
+//! windows that are younger than its first partition when it takes over);
+//! lanes [input][slot][bin]; nonzero flags per window and slot, so
 //! silent inputs skip transforms and multiplies. The input history keeps each
 //! channel's ring one cache line further than a power of two (`STRIDE`). Filter spectra are pre-scaled
 //! by 1/(2B), the factor the inverse FFT leaves out. `Fir::new` and
@@ -96,7 +101,17 @@ pub enum Timing {
 
 struct Level {
     b: usize,
+    /// Partitions of the longest filter, zeros included (at least 1): the
+    /// lanes hold the last `parts - 1` windows.
     parts: usize,
+    /// Per pair: its first partition with a non-zero tap, how many partitions
+    /// there are from that one to its last non-zero one (0: the filter is all
+    /// zeros), and where their spectra start in `hre` / `him`. Only these are
+    /// stored and multiplied: leading zeros (a delay) and a shorter filter's
+    /// tail cost neither memory nor arithmetic.
+    first: Vec<u32>,
+    count: Vec<u32>,
+    off: Vec<usize>,
     hre: Vec<f32>,
     him: Vec<f32>,
     fwd: Arc<dyn RealToComplex<f32>>,
@@ -114,7 +129,8 @@ pub struct Fir {
     out_pairs: Vec<(usize, usize)>,
     pub timing: Timing,
     levels: Vec<Level>,
-    /// Zero latency: the level of the small lane (kept complete at all times).
+    /// Zero latency: the level of the small lane (kept complete at all times):
+    /// the first one, block sizes below it are not built.
     small: usize,
     scratch_len: usize,
     max_parts: usize,
@@ -153,7 +169,10 @@ impl Fir {
         let sizes: Vec<usize> = match timing {
             Timing::ZeroLatency => {
                 let top = b_max.clamp(MIN_B, MAX_B).next_power_of_two().min(MAX_B);
-                (0..).map(|k| MIN_B << k).take_while(|&b| b <= top).collect()
+                // From the small lane's block up: a smaller one is never used
+                // (`level_for` never goes below the small lane).
+                let low = (1usize << small_b.max(1).ilog2()).clamp(MIN_B, top);
+                (0..).map(|k| low << k).take_while(|&b| b <= top).collect()
             }
             Timing::Fixed(b) => {
                 if !b.is_power_of_two() || !(MIN_B..=MAX_B).contains(&b) {
@@ -166,38 +185,53 @@ impl Fir {
         let mut levels = Vec::with_capacity(sizes.len());
         let (mut scratch_len, mut max_parts, mut fdl_stride) = (0, 0, 0);
         for b in sizes {
-            let parts = taps.div_ceil(b);
             let fwd = planner.plan_fft_forward(2 * b);
             let inv = planner.plan_fft_inverse(2 * b);
             let bins = b + 1;
-            let mut hre = vec![0.0f32; pairs.len() * parts * bins];
-            let mut him = vec![0.0f32; pairs.len() * parts * bins];
+            // Each pair's partitions from its first to its last non-zero tap.
+            let (mut first, mut count, mut off) = (Vec::with_capacity(pairs.len()), Vec::with_capacity(pairs.len()), Vec::with_capacity(pairs.len()));
+            let mut stored = 0;
+            for p in &pairs {
+                let (f, c) = match p.taps.iter().position(|&x| x != 0.0) {
+                    Some(lo) => {
+                        let hi = p.taps.iter().rposition(|&x| x != 0.0).unwrap_or(lo);
+                        (lo / b, hi / b - lo / b + 1)
+                    }
+                    None => (0, 0),
+                };
+                first.push(f as u32);
+                count.push(c as u32);
+                off.push(stored * bins);
+                stored += c;
+            }
+            let parts = first.iter().zip(&count).map(|(f, c)| (f + c) as usize).max().unwrap_or(0).max(1);
+            let mut hre = vec![0.0f32; stored * bins];
+            let mut him = vec![0.0f32; stored * bins];
             let mut time = vec![0.0f32; 2 * b];
             let mut spec = vec![Complex::new(0.0f32, 0.0); bins];
             let scale = 1.0 / (2 * b) as f32;
             for (pi, p) in pairs.iter().enumerate() {
-                for j in 0..parts {
+                for k in 0..count[pi] as usize {
+                    let j = first[pi] as usize + k;
                     time.iter_mut().for_each(|x| *x = 0.0);
                     let lo = (j * b).min(p.taps.len());
                     let hi = ((j + 1) * b).min(p.taps.len());
                     time[..hi - lo].copy_from_slice(&p.taps[lo..hi]);
                     fwd.process(&mut time, &mut spec).map_err(|e| e.to_string())?;
-                    let off = (pi * parts + j) * bins;
-                    for (k, c) in spec.iter().enumerate() {
-                        hre[off + k] = c.re * scale;
-                        him[off + k] = c.im * scale;
+                    let o = off[pi] + k * bins;
+                    for (bin, c) in spec.iter().enumerate() {
+                        hre[o + bin] = c.re * scale;
+                        him[o + bin] = c.im * scale;
                     }
                 }
             }
             scratch_len = scratch_len.max(fwd.get_scratch_len()).max(inv.get_scratch_len());
             max_parts = max_parts.max(parts);
             fdl_stride = fdl_stride.max(parts * bins);
-            levels.push(Level { b, parts, hre, him, fwd, inv });
+            levels.push(Level { b, parts, first, count, off, hre, him, fwd, inv });
         }
-        let small = match timing {
-            Timing::ZeroLatency => levels.iter().rposition(|l| l.b <= small_b).unwrap_or(0),
-            Timing::Fixed(_) => 0,
-        };
+        // Zero latency: the small lane's level is the first one built.
+        let small = 0;
         Ok(Fir {
             inputs,
             outputs,
@@ -211,6 +245,12 @@ impl Fir {
             max_parts,
             fdl_stride,
         })
+    }
+
+    /// Floats of filter spectra held, over all block sizes (one of two planes).
+    #[cfg(test)]
+    fn spectra_floats(&self) -> usize {
+        self.levels.iter().map(|l| l.hre.len()).sum()
     }
 
     fn b_top(&self) -> usize {
@@ -405,6 +445,28 @@ impl History {
             return None;
         }
         Some(&self.data[c * STRIDE + start..c * STRIDE + start + len])
+    }
+
+    /// How many of the newest samples are valid (the rest read as silence).
+    pub fn filled(&self) -> usize {
+        self.filled
+    }
+
+    /// Where the `len` samples that end `back` samples before now start in
+    /// every channel's ring (an index from `base`): None when they reach back
+    /// before the valid samples. The window may cross the ring's end (index +
+    /// `len` > RING): the caller splits or copies. One answer for all
+    /// channels, so a caller reading many of them in place asks once.
+    pub fn span(&self, back: usize, len: usize) -> Option<usize> {
+        if back + len > self.filled {
+            return None;
+        }
+        Some((self.pos + 2 * RING - back - len) & (RING - 1))
+    }
+
+    /// The start of channel `c`'s ring (RING samples).
+    pub fn base(&self, c: usize) -> *const f32 {
+        self.data[c * STRIDE..].as_ptr()
     }
 
     /// Same samples (by value: -0.0 equals 0.0), runs, position and fill.
@@ -1207,14 +1269,16 @@ impl State {
             let mut any = false;
             for p in s..e {
                 let i = fir.pair_in[p];
-                for j in 1..parts {
+                // Only the pair's stored (non-zero) partitions beyond the current one.
+                let (f, c) = (lv.first[p] as usize, lv.count[p] as usize);
+                for j in f.max(1)..f + c {
                     let sl = self.pre_slot[j];
                     let k = i * lane.mp + sl;
                     if !lane.nz[k] {
                         continue;
                     }
                     let xo = i * lane.stride + sl * bins;
-                    let ho = (p * parts + j) * bins;
+                    let ho = lv.off[p] + (j - f) * bins;
                     cmac(pr, pi, &lane.re[xo..xo + bins], &lane.im[xo..xo + bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]);
                     macs += 1;
                     any = true;
@@ -1229,7 +1293,7 @@ impl State {
     /// x partition 0; samples [fill, fill + len) of the block added to the
     /// output from sample `at`. Outputs without any contribution are skipped.
     unsafe fn block_output(&mut self, fir: &Fir, lv: &Level, outs: &[*mut f32], at: usize, fill: usize, len: usize) {
-        let (b, bins, parts) = (lv.b, lv.b + 1, lv.parts);
+        let (b, bins) = (lv.b, lv.b + 1);
         for (o, &(s, e)) in fir.out_pairs.iter().enumerate() {
             let po = o * (self.bm + 1);
             let mut any = self.pre_nz[o];
@@ -1242,11 +1306,12 @@ impl State {
             }
             for p in s..e {
                 let i = fir.pair_in[p];
-                if !self.cur_nz[i] {
+                // The current window meets partition 0, if the pair has one stored.
+                if !self.cur_nz[i] || lv.first[p] != 0 || lv.count[p] == 0 {
                     continue;
                 }
                 let xo = i * (self.bm + 1);
-                let ho = p * parts * bins;
+                let ho = lv.off[p];
                 let (ar, ai) = (&mut self.acc_re[..bins], &mut self.acc_im[..bins]);
                 cmac(ar, ai, &self.cur_re[xo..xo + bins], &self.cur_im[xo..xo + bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]);
                 self.work += work_mac(b);
@@ -1354,7 +1419,7 @@ impl State {
     /// One unit of the running job: an input's transform, a pair's
     /// multiply-adds over all partitions, or an output's inverse transform.
     fn job_unit<W: Windows + ?Sized>(&mut self, fir: &Fir, lv: &Level, hist: &W, hist_end: u64) {
-        let (b, bins, parts) = (lv.b, lv.b + 1, lv.parts);
+        let (b, bins) = (lv.b, lv.b + 1);
         let (ni, np, no) = (fir.inputs.len(), fir.pair_in.len(), fir.outputs.len());
         let u = self.job_done;
         let jt = self.job_t;
@@ -1382,21 +1447,23 @@ impl State {
                 self.pre_nz[o] = false;
             }
             let mut macs = 0usize;
-            if self.cur_nz[i] {
+            // The pair's stored (non-zero) partitions: 0 with the job's own window, the rest with older ones.
+            let (f, c) = (lv.first[p] as usize, lv.count[p] as usize);
+            if self.cur_nz[i] && f == 0 && c > 0 {
                 let xo = i * (self.bm + 1);
-                let ho = p * parts * bins;
+                let ho = lv.off[p];
                 cmac(pr, pi, &self.cur_re[xo..xo + bins], &self.cur_im[xo..xo + bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]);
                 macs += 1;
             }
             let lane = &self.small;
-            for j in 1..parts {
+            for j in f.max(1)..f + c {
                 let sl = self.job_slot[j];
                 let k = i * lane.mp + sl;
                 if lane.tag[k] != jt - (j * b) as u64 || !lane.nz[k] {
                     continue;
                 }
                 let xo = i * lane.stride + sl * bins;
-                let ho = (p * parts + j) * bins;
+                let ho = lv.off[p] + (j - f) * bins;
                 cmac(pr, pi, &lane.re[xo..xo + bins], &lane.im[xo..xo + bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]);
                 macs += 1;
             }
@@ -1584,6 +1651,86 @@ mod tests {
             x[2].iter_mut().for_each(|v| *v = 0.0);
         }
         (pairs, x)
+    }
+
+
+    /// `pairs` with `zeros` leading zeros on every filter into output `out`.
+    fn pad(pairs: &Pairs, out: usize, zeros: usize) -> Pairs {
+        pairs
+            .iter()
+            .map(|(i, o, h)| {
+                let mut t = if *o == out { vec![0.0f32; zeros] } else { Vec::new() };
+                t.extend_from_slice(h);
+                (*i, *o, t)
+            })
+            .collect()
+    }
+
+    /// Filters with leading zeros (a speaker's delay): exact from the start,
+    /// prepared from the history, and through the fixed-latency pipeline,
+    /// long after a prepared design took over (the zeros make it read windows
+    /// that were younger than its first partition at the takeover).
+    #[test]
+    fn leading_zero_filters_match_direct_convolution() {
+        let calls: Vec<usize> = [1024, 1024, 512, 512, 1000, 37, 1, 2048, 2048, 64, 64, 64, 256, 256, 1024, 777, 1024, 1024, 1024].into();
+        let total: usize = calls.iter().sum();
+        let (pairs, x) = setup(5, 4, 3, 700, total);
+        let pairs = pad(&pairs, 0, 1500);
+        for (timing, start, prepare) in
+            [(Timing::ZeroLatency, 0, false), (Timing::ZeroLatency, 4000, true), (Timing::Fixed(256), 0, false), (Timing::Fixed(256), 4000, true)]
+        {
+            let got = run(&pairs, timing, 1024, 128, &calls, &x, 3, start, prepare);
+            let delay = if let Timing::Fixed(b) = timing { 2 * b } else { 0 };
+            let want = direct(&pairs, &x, 3, total, delay);
+            check(&got.y, &want, got.from.unwrap(), &format!("{timing:?} from {start}"));
+        }
+    }
+
+    #[test]
+    fn padded_pairs_store_only_nonzero_partitions() {
+        let (pairs, _) = setup(6, 3, 2, 700, 1);
+        let padded = pad(&pairs, 0, 4096); // a multiple of every block size up to MAX_B
+        assert_eq!(
+            fir_of(&padded, Timing::ZeroLatency, 1024, 128).spectra_floats(),
+            fir_of(&pairs, Timing::ZeroLatency, 1024, 128).spectra_floats()
+        );
+        // No spectra for block sizes below the small lane's (32 and 64 here).
+        assert!(fir_of(&pairs, Timing::ZeroLatency, 1024, 128).spectra_floats() < fir_of(&pairs, Timing::ZeroLatency, 1024, 32).spectra_floats());
+    }
+
+    #[test]
+    fn all_zero_filter_is_silent() {
+        let calls = vec![128usize; 40];
+        let total: usize = calls.iter().sum();
+        let (_, x) = setup(3, 2, 1, 1, total);
+        for pairs in [vec![(0usize, 0usize, vec![0.0f32; 300])], vec![(0, 0, vec![0.0; 300]), (1, 1, vec![0.5, 0.25])]] {
+            for timing in [Timing::ZeroLatency, Timing::Fixed(64)] {
+                let got = run(&pairs, timing, 1024, 128, &calls, &x, 2, 0, false);
+                let delay = if let Timing::Fixed(b) = timing { 2 * b } else { 0 };
+                check(&got.y, &direct(&pairs, &x, 2, total, delay), 0, "all-zero filter");
+            }
+        }
+    }
+
+    /// A filter with leading zeros reads older windows: preparation must fill
+    /// every slot back to them (exact from the takeover on, long after it),
+    /// which takes more calls but no more work in any one call.
+    #[test]
+    fn preparation_with_leading_zeros_is_bounded_per_call() {
+        let calls = vec![128usize; 400];
+        let total: usize = calls.iter().sum();
+        let (_, x) = setup(7, 2, 1, 1, total); // input 1 carries signal throughout
+        let pairs: Pairs = vec![(1, 0, vec![0.1; 600]), (1, 1, vec![0.1; 600])];
+        let prep = |p: &Pairs| -> (usize, f32) {
+            let r = run(p, Timing::ZeroLatency, 1024, 128, &calls, &x, 2, 6400, true);
+            check(&r.y, &direct(p, &x, 2, total, 0), r.from.unwrap(), "prepared with leading zeros");
+            // `work` has one (call length, that call's work) entry per call from 6400; the calls before `from` prepared.
+            let n = (r.from.unwrap() - 6400) / 128;
+            (n, r.work.iter().take(n).map(|(_, w)| *w).fold(0.0, f32::max))
+        };
+        let ((n_plain, max_plain), (n_padded, max_padded)) = (prep(&pairs), prep(&pad(&pairs, 1, 3000)));
+        assert!(max_padded <= 1.05 * max_plain, "a preparation call's work: {max_padded} vs {max_plain}");
+        assert!(n_padded > n_plain, "preparation calls: {n_padded} vs {n_plain}");
     }
 
     #[test]
@@ -1841,6 +1988,22 @@ mod tests {
         h.copy_window(0, 20, &mut w);
         assert_eq!(&w[..], &new[30..80]);
         assert!(h.is_zero(0, 100, 50) && !h.is_zero(0, 50, 100));
+    }
+
+    #[test]
+    fn span_is_the_window_start_unless_it_reaches_stale_samples() {
+        let mut h = History::new(1);
+        h.restart();
+        let x: Vec<f32> = (0..8192).map(|k| k as f32).collect();
+        unsafe { h.push(&[x.as_ptr()], 1, 5000) };
+        assert_eq!(h.span(0, 5001), None);
+        let s = h.span(10, 64).unwrap();
+        assert_eq!(unsafe { *h.base(0).add(s) }, x[5000 - 10 - 64]);
+        // A full lap later the window ending 4956 samples back starts 20 before the ring's end.
+        for _ in 0..4 {
+            unsafe { h.push(&[x.as_ptr()], 1, 8192) };
+        }
+        assert_eq!(h.span(4956, 64), Some(RING - 20));
     }
 
     #[test]

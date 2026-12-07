@@ -26,6 +26,16 @@ usage:
   spatial-audio target [LAYOUT | NAME,...] [--device NAME | --global]
       The layout speakers mode completes with virtual speakers (default
       7.1.4; also 5.1, 7.1, 5.1.2, 5.1.4, 7.1.2, 9.1.6, or a list).
+  spatial-audio distance [NAME:M,... | standard] [--device NAME]
+      Speakers mode: each speaker's distance from the listener in metres
+      (0.2 or more), e.g. FL:2.4,FR:2.6,LFE:3.1. Closer speakers are delayed
+      and turned down, so every speaker arrives as the farthest one does.
+      Sets the speakers named and keeps the others; "standard" clears the
+      list. Per device only (no --global).
+  spatial-audio level [NAME:DB,... | standard] [--device NAME]
+      Speakers mode: a level trim per speaker in dB, from 0 to -20, e.g.
+      SL:-3. Sets the speakers named and keeps the others; "standard" clears
+      the list. Per device only (no --global).
   Without a value: show the setting. Default target: the device the Master
   plays into now.
   spatial-audio object N [X Y Z] [--gain G] [--ramp MS] [--distance on|off]
@@ -38,8 +48,17 @@ usage:
 After a change that alters a plugin's latency, PipeWire only reads it when the
 plugin is activated again: the command then asks the WirePlumber script to
 re-activate the Master (a short gap in the sound).
+
+If a running plugin rejects a change (speaker distances that differ by more
+than it can delay at the current sample rate, for example), the command prints
+the plugin's error and exits with status 1; the plugin keeps rendering as
+before. When nothing is playing the command says so: the plugins check the
+setting when playback starts. A plugin that starts with rejected speaker
+distances or levels renders without them and keeps the error in its status
+(spatial-audio status).
 """
 import json
+import math
 import os
 import subprocess
 import sys
@@ -52,6 +71,9 @@ STATUS_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "spatial-au
 MODES = ("auto", "headphones", "speakers", "passthrough")
 POSITIONS = ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR', 'FLC', 'FRC', 'RC', 'RL', 'RR', 'TC', 'TFL', 'TFC', 'TFR', 'TRL', 'TRC', 'TRR', 'RLC', 'RRC', 'FLW', 'FRW', 'LFE2', 'FLH', 'FCH', 'FRH', 'TFLC', 'TFRC', 'TSL', 'TSR', 'LLFE', 'RLFE', 'BC', 'BLC', 'BRC']
 LAYOUTS = ("5.1", "7.1", "5.1.2", "5.1.4", "7.1.2", "7.1.4", "9.1.6")
+# The plugin's limits (config.rs): a speaker's distance in metres, its level trim in dB.
+MIN_DISTANCE_M = 0.2
+MIN_LEVEL_DB = -20.0
 
 
 def position_list(s):
@@ -109,6 +131,12 @@ def setting(device, key, default=None):
     if device is not None and key in s.get(section_name(device), {}):
         return s[section_name(device)][key]
     return s.get("global", {}).get(key, default)
+
+
+def device_items(device, key):
+    """The value in the device's own section, "" if it has none: never the
+    [global] one (distances and levels count only in a device section)."""
+    return read_settings().get(section_name(device), {}).get(key, "")
 
 
 def write_setting(device, key, value, path=SETTINGS):
@@ -175,24 +203,40 @@ def running_plugins():
     return out
 
 
+def plugin_errors(statuses):
+    """"<plugin>: <error>" for every (plugin label, status) whose status
+    carries an error: that plugin rejected the configuration it was given."""
+    return ["%s: %s" % (label, st["error"]) for label, st in statuses if "error" in st]
+
+
 def settle(serial_before, timeout=15.0):
     """Wait until the running plugins applied the poke (status serial = the
     new active serial), then re-activate the Master if a plugin's latency now
-    differs from what PipeWire last read."""
+    differs from what PipeWire last read. A plugin that rejected the change
+    says so in its status: its error is printed and the command exits with
+    status 1 (the plugin keeps rendering as before)."""
     start = time.time()
     labels = running_plugins()
     if not labels:
-        return          # nothing plays: the next instances read everything afresh
+        # Nothing plays: the next instances read everything afresh, and only
+        # then is the new value checked (a rejected one shows in the status).
+        print("nothing is playing: the plugins check this setting when playback starts (see spatial-audio status)")
+        return
     while time.time() - start < timeout:
         a = read_kv(ACTIVE)
         serial = int(a.get("serial", "0") or 0)
-        sts = [read_kv(os.path.join(STATUS_DIR, l + ".status")) for l in labels]
-        sts = [s for s in sts if s]
-        if serial > serial_before and sts and all(s.get("serial") == str(serial) for s in sts):
-            stale = [s for s in sts if "reported_latency" in s and s.get("latency_samples") != s["reported_latency"]]
+        sts = [(l, read_kv(os.path.join(STATUS_DIR, l + ".status"))) for l in labels]
+        sts = [(l, s) for l, s in sts if s]
+        if serial > serial_before and sts and all(s.get("serial") == str(serial) for _, s in sts):
+            stale = [s for _, s in sts if "reported_latency" in s and s.get("latency_samples") != s["reported_latency"]]
             if stale:
                 print("re-activating the Master so PipeWire reads the new latency (a short gap)")
                 poke_reactivate()
+            errors = plugin_errors(sts)
+            if errors:
+                for e in errors:
+                    print("error: %s" % e, file=sys.stderr)
+                sys.exit(1)
             return
         time.sleep(0.1)
     print("note: the plugins didn't confirm the change within %.0f s (see spatial-audio status)" % timeout)
@@ -228,6 +272,8 @@ def cmd_status(_):
                 print("  imaginary: %s" % st["imaginary"])
             if st.get("hrtf_tables"):
                 print("  tables:    %s (where the HRTF tables came from: memory, disk cache, or built)" % st["hrtf_tables"])
+            if st.get("speaker_correction"):
+                print("  correction: %s" % st["speaker_correction"])
             if "sh_cached_rates" in st:
                 todo = st.get("sh_prebuild_rates", "")
                 print("  prebuilt:  %s Hz%s" % (st["sh_cached_rates"] or "none", (", building " + todo) if todo else ""))
@@ -349,6 +395,91 @@ def cmd_target(args):
     apply_change()
 
 
+def item_value(item, lo, hi):
+    """(NAME, value) of a NAME:VALUE item naming a known position with a
+    finite value from lo to hi, else None."""
+    parts = [x.strip() for x in item.split(":")]
+    if len(parts) != 2 or parts[0].upper() not in POSITIONS:
+        return None
+    try:
+        v = float(parts[1])
+    except ValueError:
+        return None
+    if not math.isfinite(v) or not lo <= v <= hi:       # float() reads "inf" and "nan" too
+        return None
+    return parts[0].upper(), v
+
+
+def parse_items(args, what, lo, hi):
+    """The NAME:VALUE items of a command line, or exit with the first bad one."""
+    allowed = "%g or more" % lo if hi == math.inf else "from %g to %g" % (lo, hi)
+    out = []
+    for item in " ".join(args).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        parts = [x.strip() for x in item.split(":")]
+        if len(parts) != 2 or not parts[0]:
+            sys.exit("%s: expected NAME:VALUE, got %r" % (what, item))
+        position_list(parts[0])                          # exits for an unknown position
+        kv = item_value(item, lo, hi)
+        if kv is None:
+            sys.exit("%s: %r must be a number %s" % (what, item, allowed))
+        out.append(kv)
+    return out
+
+
+def merge_items(old, new, lo, hi):
+    """A device's list `old` with the (NAME, value) pairs of `new` set: the
+    comma list in position order, and the items of `old` that are not valid
+    (unknown position, not a number, not finite, out of range), as written:
+    they are dropped (the plugin ignores them anyway)."""
+    values, dropped = {}, []
+    for item in old.split(","):
+        if not item.strip():
+            continue
+        kv = item_value(item, lo, hi)
+        if kv is None:
+            dropped.append(item.strip())
+        else:
+            values[kv[0]] = kv[1]
+    values.update(new)
+    return ", ".join("%s:%g" % (n, values[n]) for n in POSITIONS if n in values), dropped
+
+
+def cmd_items(args, key, what, lo, hi):
+    """`distance` and `level`: a per-device NAME:VALUE list; the speakers named
+    are set, the others kept."""
+    if "--global" in args:
+        sys.exit("%s is set per device only (no --global)" % what)
+    if "--device" not in args and active_device() is None:
+        sys.exit("no active device known; use --device NAME")
+    dev, args = target_device(args)
+    if not args:
+        print("%s: %s %s" % (dev, what, device_items(dev, key) or "standard"))
+        return
+    if args[0] == "standard":
+        write_setting(dev, key, "")
+        print("%s: %s standard" % (dev, what))
+        apply_change()
+        return
+    new = parse_items(args, what, lo, hi)
+    value, dropped = merge_items(device_items(dev, key), new, lo, hi)
+    for item in dropped:
+        print("dropped unreadable item %s" % item)
+    write_setting(dev, key, value)
+    print("%s: %s %s" % (dev, what, value))
+    apply_change()
+
+
+def cmd_distance(args):
+    cmd_items(args, "distances", "distance", MIN_DISTANCE_M, math.inf)
+
+
+def cmd_level(args):
+    cmd_items(args, "levels", "level", MIN_LEVEL_DB, 0.0)
+
+
 OBJECT_CONTROLS = ("X", "Y", "Z", "Gain", "Ramp", "Distance", "Commit")
 
 
@@ -429,7 +560,8 @@ def main():
         print(__doc__.strip())
         return
     cmds = {"status": cmd_status, "mode": cmd_mode, "latency": cmd_latency, "hrtf": cmd_hrtf,
-            "angles": cmd_angles, "virtual": cmd_virtual, "target": cmd_target, "object": cmd_object}
+            "angles": cmd_angles, "virtual": cmd_virtual, "target": cmd_target, "distance": cmd_distance,
+            "level": cmd_level, "object": cmd_object}
     if args[0] not in cmds:
         sys.exit("unknown command %r; see spatial-audio --help" % args[0])
     cmds[args[0]](args[1:])

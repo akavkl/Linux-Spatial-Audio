@@ -80,6 +80,106 @@ pub struct Design {
     /// Where the HRTF tables came from when this design was built (memory,
     /// disk cache, built now); `None` if it uses none.
     pub tables: Option<hrtf::Source>,
+    /// Speakers mode's distance and level correction, already in `gains`, the
+    /// filters and `latency`: the gain path of output o reads its inputs
+    /// `gain_delay + comp.delay[o]` samples late. None in every other mode.
+    pub comp: Compensation,
+}
+
+/// Speakers mode's correction per output: each real speaker is delayed and
+/// turned down as if it stood at the farthest one's distance, then trimmed by
+/// its level setting.
+pub struct Compensation {
+    /// Samples.
+    pub delay: [u32; N_POS],
+    /// Linear, 1 or less.
+    pub gain: [f64; N_POS],
+}
+
+impl Compensation {
+    pub fn none() -> Compensation {
+        Compensation { delay: [0; N_POS], gain: [1.0; N_POS] }
+    }
+
+    pub fn max_delay(&self) -> u32 {
+        self.delay.iter().copied().max().unwrap_or(0)
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.delay.iter().all(|&d| d == 0) && self.gain.iter().all(|&g| g == 1.0)
+    }
+
+    /// For the status file and the rendering text: nothing, the level trims,
+    /// or the largest delay.
+    fn note(&self, rate: u32) -> String {
+        if self.max_delay() > 0 {
+            format!("; distance compensation up to {:.2} ms", self.max_delay() as f64 * 1000.0 / rate as f64)
+        } else if !self.is_none() {
+            "; level trims".to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Scales every output's row of `gains` (`[N_POS][n_in]`) by its gain.
+    fn scale_rows(&self, gains: &mut [f32], n_in: usize) {
+        for (row, &g) in gains.chunks_exact_mut(n_in).zip(&self.gain) {
+            if g != 1.0 {
+                row.iter_mut().for_each(|x| *x = (*x as f64 * g) as f32);
+            }
+        }
+    }
+}
+
+/// The correction for the positions the device has (its speakers and LFE
+/// outputs): delay_i = round((d_max - d_i) / c x rate) samples and gain_i =
+/// d_i / d_max x 10^(level_i / 20), d_max the largest distance set among
+/// them; a position without a distance counts as standing at d_max. Settings
+/// for positions the device lacks are ignored, so a device without any known
+/// position (MONO, AUX only: `speakers` falls back to FL/FR, which PipeWire
+/// folds down) gets none.
+pub fn compensation(cfg: &Config, rate: u32) -> Compensation {
+    let mut k = Compensation::none();
+    let has = |i: &usize| cfg.positions >> *i & 1 != 0;
+    let d_max = (0..N_POS).filter(has).filter_map(|i| cfg.distances[i]).fold(0.0, f64::max);
+    for i in (0..N_POS).filter(has) {
+        let mut g = 10f64.powf(cfg.levels[i] / 20.0);
+        if let Some(d) = cfg.distances[i] {
+            k.delay[i] = ((d_max - d) / crate::objects::SPEED_OF_SOUND * rate as f64).round() as u32;
+            g *= d / d_max;
+        }
+        k.gain[i] = g;
+    }
+    k
+}
+
+/// A crosstalk filter with its speaker's delay as leading zeros must fit the
+/// engine. Checked before the zeros are allocated: an absurd distance is
+/// refused, not reserved (a refused allocation would abort the process).
+pub(crate) fn check_filter_limit(taps: usize, comp: &Compensation) -> Result<(), String> {
+    let total = taps + comp.max_delay() as usize;
+    if total > engine::MAX_TAPS {
+        return Err(format!(
+            "the speaker distances delay the {taps}-tap crosstalk filters by up to {} samples: {total} taps are more than the {} supported",
+            comp.max_delay(),
+            engine::MAX_TAPS
+        ));
+    }
+    Ok(())
+}
+
+/// The direct sound of the most delayed output is read `gain_delay` plus its
+/// compensation delay late, in calls of up to MAX_N samples: all of it must
+/// lie inside the input history.
+pub(crate) fn check_direct_limit(gain_delay: usize, comp: &Compensation) -> Result<(), String> {
+    let (total, limit) = (gain_delay + comp.max_delay() as usize, engine::RING - engine::MAX_N);
+    if total > limit {
+        return Err(format!(
+            "the direct sound's delay of {total} samples (latency, modelling delay, speaker distances up to {}) is more than the {limit} supported",
+            comp.max_delay()
+        ));
+    }
+    Ok(())
 }
 
 /// The device's real speakers (not LFE) in enum order; FL/FR if it has none
@@ -441,6 +541,7 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
         feeds: None,
         rendering: format!("headphones: {what} from {} ({:?}, blocks up to {b_max})", cfg.hrtf, timing),
         imaginary: Vec::new(),
+        comp: Compensation::none(),
     })
 }
 
@@ -469,6 +570,7 @@ fn stand_in(kind: Kind, cfg: &Config, rate: u32) -> Design {
         feeds: None,
         rendering: "headphones: panning while the HRTF tables are built".to_string(),
         imaginary,
+        comp: Compensation::none(),
     }
 }
 
@@ -521,6 +623,7 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
         feeds: None,
         rendering,
         imaginary,
+        comp: Compensation::none(),
     })
 }
 
@@ -540,22 +643,30 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
         live |= lfe_outputs(cfg).iter().fold(0u64, |m, &i| m | 1 << i);
     }
     let dropped = if v.dropped.is_empty() { String::new() } else { format!("; no speaker pair for {}: imaginary", virt::names(&v.dropped)) };
+    // Distance and level correction: gains and filters scaled here (before
+    // their energies are taken), delays in `comp` and as the filters' leading
+    // zeros. With nothing set every branch below is exactly what it was.
+    let comp = compensation(cfg, rate);
+    let note = comp.note(rate);
     let mut gains: Vec<f32> = g.iter().map(|&x| x as f32).collect();
+    comp.scale_rows(&mut gains, n_in);
     if v.virt.is_empty() {
+        check_direct_limit(0, &comp)?;
         return Ok(Design {
             energy: path_energy(n_in, &gains, 0, &[], None, false),
             gains,
             live,
             fir: None,
             gain_delay: 0,
-            latency: 0,
+            latency: comp.max_delay(),
             sum_diff: false,
             pending: false,
             no_headroom: false,
             tables: None,
             feeds: None,
-            rendering: format!("speakers: panning, no virtual speaker needed{dropped}"),
+            rendering: format!("speakers: panning, no virtual speaker needed{dropped}{note}"),
             imaginary,
+            comp,
         });
     }
     if cfg.test_virtual_out {
@@ -568,20 +679,22 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             }
             live |= 1 << o;
         }
+        check_direct_limit(0, &comp)?;
         return Ok(Design {
             energy: path_energy(n_in, &gains, 0, &[], None, false),
             gains,
             live,
             fir: None,
             gain_delay: 0,
-            latency: 0,
+            latency: comp.max_delay(),
             sum_diff: false,
             pending: false,
             no_headroom: false,
             tables: None,
             feeds: None,
-            rendering: format!("speakers (test): virtual {} on spare outputs", virt::names(&v.virt)),
+            rendering: format!("speakers (test): virtual {} on spare outputs{note}", virt::names(&v.virt)),
             imaginary,
+            comp,
         });
     }
     let tau = ctc::tau_samples(rate as f64);
@@ -593,38 +706,63 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             Kind::Decoder => scene_matrix(cfg),
         };
         let d = tau + latency_samples(cfg.latency_ms, rate).min(engine::RING - engine::MAX_N - MAX_GAIN_EXTRA);
-        let g0: Vec<f32> = g0.iter().map(|&x| x as f32).collect();
+        check_direct_limit(d, &comp)?;
+        let mut g0: Vec<f32> = g0.iter().map(|&x| x as f32).collect();
+        comp.scale_rows(&mut g0, n_in);
         return Ok(Design {
             energy: path_energy(n_in, &g0, 0, &[], None, false),
             gains: g0,
             live,
             fir: None,
             gain_delay: d,
-            latency: d as u32,
+            latency: d as u32 + comp.max_delay(),
             sum_diff: false,
             pending: true,
             no_headroom: false,
             tables: None,
             feeds: None,
-            rendering: "speakers: panning while the HRTF tables are built".to_string(),
+            rendering: format!("speakers: panning while the HRTF tables are built{note}"),
             imaginary: imag0,
+            comp,
         });
     };
+    // The limits a speaker's delay must keep, before anything is computed or
+    // allocated for it (the latency's share is checked again below).
+    check_filter_limit(ctc::taps(&set, rate as f64), &comp)?;
+    check_direct_limit(tau, &comp)?;
     let mut pairs = Vec::new();
     let mut taps = 0;
     for (k, (&t, &(a, b))) in v.virt.iter().zip(&v.pairs).enumerate() {
         let w = ctc::filters(&set, rate as f64, [cfg.angles[a], cfg.angles[b]], cfg.angles[t]);
         taps = w[0].len();
-        let [wa, wb] = w;
-        pairs.push(Pair { input: k, output: a, taps: wa });
-        pairs.push(Pair { input: k, output: b, taps: wb });
+        for (out, mut taps) in [a, b].into_iter().zip(w) {
+            if comp.gain[out] != 1.0 {
+                taps.iter_mut().for_each(|x| *x = (*x as f64 * comp.gain[out]) as f32);
+            }
+            pairs.push(Pair { input: k, output: out, taps });
+        }
     }
     let gvf: Vec<f32> = gv.iter().map(|&x| x as f32).collect();
+    // The energies before the delays: a speaker's delay shifts its gain path
+    // and its filters alike, so their alignment at that speaker is unchanged.
     let energy = path_energy(n_in, &gains, tau, &[], Some((&gvf, &pairs)), false);
+    // Each filter carries its speaker's delay as leading zeros (the engine
+    // stores and multiplies only the non-zero partitions).
+    for p in &mut pairs {
+        let zeros = comp.delay[p.output] as usize;
+        if zeros > 0 {
+            let mut taps = vec![0.0f32; zeros];
+            taps.extend_from_slice(&p.taps);
+            p.taps = taps;
+        }
+    }
     let (pairs, timing, d) = with_latency(pairs, cfg.latency_ms, rate)?;
+    check_direct_limit(tau + d, &comp)?;
     let n_pairs = pairs.len();
     let b_max = best_block(v.virt.len(), 2, n_pairs, taps + d);
-    let fir = Fir::new(pairs, timing, b_max, cfg.smallest_quantum(rate))?;
+    let fir = Fir::new(pairs, timing, b_max, cfg.smallest_quantum(rate)).map_err(|e| {
+        if comp.max_delay() > 0 { format!("{e} (with the speaker distances' delay of up to {} samples)", comp.max_delay()) } else { e }
+    })?;
     let pair_names: Vec<String> = v.pairs.iter().map(|&(a, b)| format!("{}/{}", NAMES[a], NAMES[b])).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     Ok(Design {
         energy,
@@ -632,20 +770,21 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
         live,
         fir: Some(fir),
         gain_delay: tau + d,
-        latency: (tau + d) as u32,
+        latency: (tau + d) as u32 + comp.max_delay(),
         sum_diff: false,
         pending: false,
         no_headroom: false,
         tables: Some(tables),
         feeds: Some(Feeds { virt: v.virt.clone(), gains: gvf }),
         rendering: format!(
-            "speakers: virtual {} by crosstalk cancellation on {} ({taps} taps, {:.1} ms modelling delay, {:?}){dropped}",
+            "speakers: virtual {} by crosstalk cancellation on {} ({taps} taps, {:.1} ms modelling delay, {:?}){dropped}{note}",
             virt::names(&v.virt),
             pair_names.join(", "),
             tau as f64 * 1000.0 / rate as f64,
             timing
         ),
         imaginary,
+        comp,
     })
 }
 
@@ -691,6 +830,7 @@ pub fn get(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::position_index;
 
     fn cfg(positions: &str) -> Config {
         Config::from_text(&format!("[spatial-audio-active]\npositions={positions}\n"), "")
@@ -704,6 +844,141 @@ mod tests {
             let i = NAMES.iter().position(|n| *n == name).unwrap();
             for o in 0..N_POS {
                 assert_eq!(g[o * N_POS + i], if o == i { 1.0 } else { 0.0 }, "{name} -> {}", NAMES[o]);
+            }
+        }
+    }
+
+    const ATMOS: &str = "FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR,TRL,TRR";
+
+    fn with(positions: &str, global: &str, device: &str) -> Config {
+        Config::from_text(
+            &format!("[spatial-audio-active]\ndevice=dev\npositions={positions}\ntype=speakers\n"),
+            &format!("[global]\n{global}\n[device \"dev\"]\n{device}\n"),
+        )
+    }
+
+    fn spk(device: &str) -> Config {
+        with(ATMOS, "mode = speakers\ntarget = 7.1.4", device)
+    }
+
+    #[test]
+    fn compensation_follows_the_formula() {
+        let c = spk("distances = FL:2, FR:3\nlevels = FR:-6");
+        let k = compensation(&c, 48000);
+        assert_eq!(k.delay[0], ((1.0 / 343.0) * 48000.0f64).round() as u32); // 140
+        assert_eq!(k.delay[1], 0);
+        assert!((k.gain[0] - 2.0 / 3.0).abs() < 1e-12);
+        assert!((k.gain[1] - 10f64.powf(-6.0 / 20.0)).abs() < 1e-12);
+        let fc = position_index("FC").unwrap();
+        assert_eq!((k.delay[fc], k.gain[fc]), (0, 1.0)); // unset: as if at d_max
+    }
+
+    #[test]
+    fn only_positions_the_device_has_count() {
+        // FLW is not in the layout: it neither sets d_max nor gets a correction.
+        let a = compensation(&spk("distances = FLW:9, FL:2, FR:3\nlevels = FLW:-5"), 48000);
+        let b = compensation(&spk("distances = FL:2, FR:3"), 48000);
+        assert_eq!((a.delay, a.gain), (b.delay, b.gain));
+        // No known position at all: the FL/FR pair the design falls back to gets none.
+        let mono = with("MONO", "mode = speakers", "distances = FL:1, FR:3\nlevels = FL:-3");
+        assert!(compensation(&mono, 48000).is_none());
+        assert!(get(Kind::Master, &mono, 48000, false).unwrap().comp.is_none());
+    }
+
+    #[test]
+    fn equal_or_single_distance_changes_nothing() {
+        for s in ["", "distances = FL:2.5, FR:2.5, FC:2.5", "distances = SL:1.7"] {
+            let d = get(Kind::Master, &spk(s), 48000, false).unwrap();
+            let base = get(Kind::Master, &spk(""), 48000, false).unwrap();
+            assert!(d.comp.is_none(), "{s}");
+            assert_eq!((&d.gains, d.latency, d.gain_delay), (&base.gains, base.latency, base.gain_delay), "{s}");
+        }
+    }
+
+    #[test]
+    fn compensation_scales_rows_and_adds_latency() {
+        let d = get(Kind::Decoder, &spk("distances = FL:2, FR:3"), 48000, false).unwrap();
+        let base = get(Kind::Decoder, &spk(""), 48000, false).unwrap();
+        let n = Kind::Decoder.n_in();
+        for i in 0..n {
+            assert_eq!(d.gains[i], (base.gains[i] as f64 * 2.0 / 3.0) as f32);
+            assert_eq!(d.gains[n + i], base.gains[n + i]);
+            // The beds' headroom sees the corrected outputs: FL's energy falls by (2/3)^2.
+            assert!((d.energy[i] - base.energy[i] * 4.0 / 9.0).abs() <= 1e-5 * base.energy[i]);
+            assert_eq!(d.energy[n + i], base.energy[n + i]);
+        }
+        assert_eq!(d.latency, base.latency + 140);
+    }
+
+    #[test]
+    fn compensation_only_in_speakers_mode() {
+        for mode in ["passthrough", "headphones"] {
+            let c = with("FL,FR", &format!("mode = {mode}"), "distances = FL:1, FR:3");
+            let d = get(Kind::Master, &c, 48000, false).unwrap();
+            assert!(d.comp.is_none(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn levels_alone_add_no_delay() {
+        let d = get(Kind::Master, &spk("levels = FL:-3"), 48000, false).unwrap();
+        assert_eq!((d.comp.max_delay(), d.gain_delay, d.latency), (0, 0, 0));
+        assert!((d.comp.gain[0] - 10f64.powf(-3.0 / 20.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn folded_lfe_follows_its_speakers() {
+        // A device without LFE: LFE folds into FL/FR at -6 dB each; FL's row is scaled by FL's gain.
+        let c = with("FL,FR,FC,SL,SR,RL,RR,TFL,TFR,TRL,TRR", "mode = speakers\ntarget = 7.1.4", "distances = FL:2, FR:3");
+        let d = get(Kind::Master, &c, 48000, false).unwrap();
+        let lfe = position_index("LFE").unwrap();
+        assert_eq!(d.gains[lfe], (0.5f64 * 2.0 / 3.0) as f32); // FL row
+        assert_eq!(d.gains[N_POS + lfe], 0.5f32); // FR row
+    }
+
+    #[test]
+    fn oversized_spread_is_an_error() {
+        let mut delay = [0; N_POS];
+        delay[0] = (engine::RING - engine::MAX_N) as u32;
+        let k = Compensation { delay, gain: [1.0; N_POS] };
+        assert!(check_direct_limit(0, &k).is_ok());
+        assert!(check_direct_limit(1, &k).is_err());
+    }
+
+    #[test]
+    fn a_filter_with_its_delay_must_fit_the_engine() {
+        let delayed = |d: usize| {
+            let mut delay = [0; N_POS];
+            delay[0] = d as u32;
+            Compensation { delay, gain: [1.0; N_POS] }
+        };
+        assert!(check_filter_limit(597, &delayed(engine::MAX_TAPS - 597)).is_ok());
+        assert!(check_filter_limit(597, &delayed(engine::MAX_TAPS - 596)).is_err());
+        assert!(check_filter_limit(597, &delayed(u32::MAX as usize)).is_err());
+    }
+
+    #[test]
+    fn a_design_at_the_direct_limit_builds() {
+        // 7.1.4 without virtual speakers at 48 kHz: the history holds RING - MAX_N samples of delay.
+        let limit = engine::RING - engine::MAX_N;
+        let metres = limit as f64 * crate::objects::SPEED_OF_SOUND / 48000.0;
+        let at = |fr: f64| get(Kind::Master, &spk(&format!("distances = FL:0.2, FR:{fr}")), 48000, false);
+        let d = at(0.2 + metres).unwrap();
+        assert_eq!((d.comp.max_delay() as usize, d.latency as usize), (limit, limit));
+        let e = at(0.2 + metres + crate::objects::SPEED_OF_SOUND / 48000.0).err().unwrap(); // one sample more
+        assert!(e.contains("speaker distances"), "{e}");
+    }
+
+    #[test]
+    fn direct_sound_never_reads_past_the_history() {
+        // Regression for the overread that was there before: speakers mode with virtual
+        // speakers (stereo; the stand-in without cached tables) at 88.2-192 kHz,
+        // latency_ms at its maximum.
+        for rate in [88200u32, 96000, 176400, 192000] {
+            let max_ms = (engine::RING - engine::MAX_N) as f64 * 1000.0 / rate as f64;
+            let c = with("FL,FR", &format!("mode = speakers\nlatency_ms = {max_ms}"), "");
+            if let Ok(d) = get(Kind::Master, &c, rate, false) {
+                assert!(d.gain_delay + d.comp.max_delay() as usize + engine::MAX_N <= engine::RING, "{rate}");
             }
         }
     }

@@ -33,8 +33,26 @@ use crate::config::{self, Config, Mode};
 use crate::design::{self, Design, Kind};
 use crate::engine;
 use crate::hrtf;
-use crate::kernel::Plan;
+use crate::kernel::{Plan, TILE};
 use crate::positions::{NAMES, N_POS};
+
+/// The outputs of a set whose direct sound shares one delay (speaker distance
+/// compensation gives the speakers different ones), with their own gain plan.
+pub struct DelayGroup {
+    /// Samples the group's inputs are read late: the design's `gain_delay`
+    /// plus its outputs' compensation delay.
+    pub delay: usize,
+    /// (The set's largest group delay - `delay`) / TILE: the round in which
+    /// the group renders its first tile, so that every round reads one band
+    /// of input time across the groups (`render_groups`).
+    pub skew: usize,
+    pub outs: u64,
+    /// Inputs with a non-zero gain to `outs`.
+    pub inputs: u64,
+    pub plan: Plan,
+    /// The active-input mask `plan` was built for.
+    pub plan_key: Option<u64>,
+}
 
 /// One design plus the per-instance state needed to render it.
 pub struct RenderSet {
@@ -47,10 +65,22 @@ pub struct RenderSet {
     /// Inputs with a non-zero gain at a live output: the only ones a delayed
     /// gain path reads from the history.
     pub gain_inputs: u64,
+    /// How the direct sound is delayed, from the distinct values of
+    /// `gain_delay + comp.delay[o]` over the live outputs: `delay` is that
+    /// value when there is one (0: undelayed), `groups` hold them, most
+    /// delayed first, when there are two or more (else empty); `max_delay`
+    /// is the largest. `idle_out`: the outputs that are not live (the grouped
+    /// path clears them; the others' plans list them as dead).
+    pub delay: usize,
+    pub max_delay: usize,
+    pub groups: Vec<DelayGroup>,
+    pub idle_out: Vec<u8>,
     /// The convolution engine's state for the design's filters (prepared
     /// from the instance's input history before the set starts rendering).
     pub fir: Option<engine::State>,
-    /// Ready to take over: its filter state is prepared (always, without filters).
+    /// Ready to take over: its filter state is prepared (always, without
+    /// filters), and, with compensation delays among its live outputs, the
+    /// history reaches back as far as they read (`prepare_one`).
     pub ready: bool,
     /// Virtual speaker feeds (speakers mode): V x CHUNK samples, their gain
     /// plan and its active-input key, and the scratch for priming from mixed
@@ -70,23 +100,54 @@ impl RenderSet {
         let mut mix = vec![0.0; scratch];
         engine::prefault(&mut feeds);
         engine::prefault(&mut mix);
-        let mut gain_inputs = 0u64;
+        // Per output: the inputs with a non-zero gain to it.
+        let mut row_inputs = [0u64; N_POS];
         for (o, row) in design.gains.chunks_exact(n_in).enumerate() {
-            if design.live >> o & 1 != 0 {
-                for (i, &g) in row.iter().enumerate() {
-                    if g != 0.0 {
-                        gain_inputs |= 1 << i;
-                    }
+            for (i, &g) in row.iter().enumerate() {
+                if g != 0.0 {
+                    row_inputs[o] |= 1 << i;
                 }
             }
         }
+        let is_live = |o: &usize| design.live >> *o & 1 != 0;
+        let gain_inputs = (0..N_POS).filter(is_live).fold(0u64, |m, o| m | row_inputs[o]);
+        let out_delay = |o: usize| design.gain_delay + design.comp.delay[o] as usize;
+        let mut delays: Vec<usize> = (0..N_POS).filter(is_live).map(out_delay).collect();
+        delays.sort_unstable();
+        delays.dedup();
+        let max_delay = delays.last().copied().unwrap_or(0);
+        let groups: Vec<DelayGroup> = if delays.len() < 2 {
+            Vec::new()
+        } else {
+            delays
+                .iter()
+                .rev()
+                .map(|&d| {
+                    let outs = (0..N_POS).filter(is_live).filter(|&o| out_delay(o) == d).fold(0u64, |m, o| m | 1 << o);
+                    DelayGroup {
+                        delay: d,
+                        skew: (max_delay - d) / TILE,
+                        outs,
+                        inputs: (0..N_POS).filter(|o| outs >> o & 1 != 0).fold(0u64, |m, o| m | row_inputs[o]),
+                        plan: Plan::with_capacity(n_in, outs.count_ones() as usize),
+                        plan_key: None,
+                    }
+                })
+                .collect()
+        };
+        // With compensation delays the set first waits for the history to cover them.
+        let waits = max_delay > design.gain_delay;
         Box::into_raw(Box::new(RenderSet {
+            delay: if delays.len() == 1 { delays[0] } else { 0 },
+            max_delay,
+            groups,
+            idle_out: (0..N_POS).filter(|o| !is_live(o)).map(|o| o as u8).collect(),
             design,
             serial,
             plan: Plan::with_capacity(n_in, N_POS),
             plan_key: None,
             gain_inputs,
-            ready: fir.is_none(),
+            ready: fir.is_none() && !waits,
             fir,
             feeds,
             feed_plan: Plan::with_capacity(n_in, nv.max(1)),
@@ -201,7 +262,9 @@ fn prebuild(path: &str, rate: u32, cancel: &dyn Fn() -> bool) -> Result<bool, St
         .and_then(|r| r)
 }
 
-pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::Result<JoinHandle<()>> {
+/// `error`: why `design` is a fallback for `cfg` (the instance's first design
+/// was rejected), if it is: shown in the status until a design is built.
+pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Option<String>) -> std::io::Result<JoinHandle<()>> {
     // What the status file shows now (written by `instantiate`), read here and
     // not in the thread: PipeWire may call `activate` before the new thread
     // first runs, and the worker must still see that as a change.
@@ -212,6 +275,15 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::
         let mut last_stamps = config::stamps();
         let mut pending = design.pending;
         let mut shown = (cfg, design);
+        // What the status must keep saying when it is rewritten: the error
+        // that made the design in place a fallback, or the configuration
+        // that was rejected while the design in place keeps playing.
+        let mut shown_error = error;
+        let mut rejected: Option<(Config, String)> = None;
+        let rewrite = |shown: &(Config, Arc<Design>), shown_error: &Option<String>, rejected: &Option<(Config, String)>, extra: &str| match rejected {
+            Some((cfg, e)) => write_status(&shared, cfg, None, Some(e), ""),
+            None => write_status(&shared, &shown.0, Some(&shown.1), shown_error.as_deref(), extra),
+        };
         let mut pb = Prebuild::plan(&shared, &shown.0, &shown.1);
         let mut pb_waiting = false;
         loop {
@@ -227,7 +299,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::
             if reported != shown_latency || headroom != shown_headroom {
                 shown_latency = reported;
                 shown_headroom = headroom;
-                write_status(&shared, &shown.0, Some(&shown.1), None, &pb.lines());
+                rewrite(&shown, &shown_error, &rejected, &pb.lines());
             }
             let serial = shared.requested.load(Ordering::Acquire);
             let stamps = config::stamps();
@@ -243,10 +315,13 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::
                         let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
                         unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
                         shown = (cfg, d);
+                        shown_error = None;
+                        rejected = None;
                     }
                     Err(e) => {
                         pb = Prebuild::default();
                         write_status(&shared, &cfg, None, Some(&e), "");
+                        rejected = Some((cfg, e));
                     }
                 }
                 continue;
@@ -275,7 +350,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>) -> std::io::
                     pb.failed.push(format!("{rate} Hz: {e}"));
                 }
             }
-            write_status(&shared, &shown.0, Some(&shown.1), None, &pb.lines());
+            rewrite(&shown, &shown_error, &rejected, &pb.lines());
         }
     })
 }
@@ -309,6 +384,19 @@ pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Op
         if let Some(t) = d.tables {
             s += &format!("hrtf_tables={}\n", t.name());
         }
+        // Speakers mode's distance and level correction, per corrected output.
+        let corrected: Vec<String> = (0..N_POS)
+            .filter(|&o| d.comp.delay[o] != 0 || d.comp.gain[o] != 1.0)
+            .map(|o| {
+                let ms = d.comp.delay[o] as f64 * 1000.0 / shared.rate as f64;
+                // (+ 0.0: a level that rounds to zero prints as 0.0, not -0.0)
+                let db = (200.0 * d.comp.gain[o].log10()).round() / 10.0 + 0.0;
+                format!("{}:+{ms:.2}ms:{db:.1}dB", NAMES[o])
+            })
+            .collect();
+        if !corrected.is_empty() {
+            s += &format!("speaker_correction={}\n", corrected.join(","));
+        }
     }
     s += extra;
     for w in &cfg.warnings {
@@ -320,5 +408,39 @@ pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Op
     let tmp = dir.join(format!("{label}.status.tmp"));
     if std::fs::write(&tmp, s).is_ok() {
         let _ = std::fs::rename(&tmp, dir.join(format!("{label}.status")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(kind: Kind, device: &str) -> Box<RenderSet> {
+        let cfg = Config::from_text(
+            "[spatial-audio-active]\ndevice=dev\npositions=FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR,TRL,TRR\ntype=speakers\n",
+            &format!("[global]\nmode = speakers\ntarget = 7.1.4\n[device \"dev\"]\n{device}\n"),
+        );
+        let d = design::get(kind, &cfg, 48000, false).unwrap();
+        unsafe { Box::from_raw(RenderSet::boxed(d, 1, kind.n_in())) }
+    }
+
+    /// How a set's direct sound is delayed follows the distinct delays among
+    /// its live outputs: none, one (today's delayed path), or groups.
+    #[test]
+    fn delay_kind_follows_the_live_outputs() {
+        let s = set(Kind::Decoder, "");
+        assert_eq!((s.groups.len(), s.delay, s.max_delay), (0, 0, 0));
+        // Only the subwoofer is nearer: the scene has no LFE output, its outputs stay undelayed.
+        let s = set(Kind::Decoder, "distances = FL:3, LFE:2");
+        assert_eq!((s.groups.len(), s.delay, s.max_delay), (0, 0, 0));
+        assert_eq!(set(Kind::Master, "distances = FL:3, LFE:2").groups.len(), 2);
+        // The subwoofer is farther than every (equidistant) speaker: one delay for the scene.
+        let s = set(Kind::Decoder, "distances = FL:3, FR:3, FC:3, SL:3, SR:3, RL:3, RR:3, TFL:3, TFR:3, TRL:3, TRR:3, LFE:4");
+        assert_eq!((s.groups.len(), s.delay, s.max_delay), (0, 140, 140));
+        // Two distances among the speakers: groups, most delayed first, skew in whole tiles.
+        let s = set(Kind::Decoder, "distances = FL:2, FR:3");
+        assert_eq!(s.groups.iter().map(|g| (g.delay, g.skew)).collect::<Vec<_>>(), [(140, 0), (0, 2)]);
+        assert_eq!((s.delay, s.max_delay), (0, 140));
+        assert_eq!(s.groups[0].outs, 1); // FL alone
     }
 }
