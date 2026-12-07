@@ -1,0 +1,243 @@
+//! The command in-process, with private files and a stand-in for PipeWire.
+//! Ported from tests/check_cli.py, plus the settle, object and status paths.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use spatial_audio::apply::{MSG_NOTHING, MSG_REACTIVATE, MSG_UNREACHABLE};
+use spatial_audio::cli::{Io, Live, USAGE, run};
+use spatial_audio::pw::ObjValues;
+use spatial_audio::state::Paths;
+
+struct Files {
+    root: PathBuf,
+    paths: Paths,
+}
+
+impl Files {
+    fn new(name: &str) -> Files {
+        let root = std::env::temp_dir().join(format!("sa-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("run/spatial-audio")).unwrap();
+        let paths = Paths { settings: root.join("settings.ini"), active: root.join("active"), status_dir: root.join("run/spatial-audio") };
+        Files { root, paths }
+    }
+    fn write(&self, p: &Path, text: &str) {
+        std::fs::write(p, text).unwrap();
+    }
+    fn settings(&self) -> String {
+        std::fs::read_to_string(&self.paths.settings).unwrap_or_default()
+    }
+    fn status(&self, label: &str, text: &str) {
+        self.write(&self.paths.status_dir.join(format!("{label}.status")), text);
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Default)]
+struct Stub {
+    running: Option<u8>,
+    poke_ok: bool,
+    pokes: Vec<String>,
+    /// Run on every poke of spatial-audio.changed (e.g. the script bumping the serial).
+    on_change: Option<Box<dyn FnMut()>>,
+    wait_panics: bool,
+    objects: Option<(u32, ObjValues)>,
+    sent: Rc<RefCell<Vec<Vec<(usize, [f32; 7])>>>>,
+}
+
+impl Live for Stub {
+    fn running_plugins(&mut self) -> Option<u8> {
+        self.running
+    }
+    fn poke(&mut self, key: &str) -> bool {
+        self.pokes.push(key.to_string());
+        if key == "spatial-audio.changed"
+            && let Some(f) = &mut self.on_change
+        {
+            f();
+        }
+        self.poke_ok
+    }
+    fn wait(&mut self, _timeout: Duration) -> u8 {
+        assert!(!self.wait_panics, "the command waited");
+        std::thread::sleep(Duration::from_millis(1));
+        0
+    }
+    fn objects(&mut self) -> Option<(u32, ObjValues)> {
+        self.objects
+    }
+    fn set_objects(&mut self, changes: &[(usize, [f32; 7])]) -> Result<(), String> {
+        self.sent.borrow_mut().push(changes.to_vec());
+        Ok(())
+    }
+}
+
+/// (exit code, stdout, stderr)
+fn cmd(f: &Files, live: &mut Stub, args: &str) -> (i32, String, String) {
+    let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&args, &f.paths, live, &mut Io { out: &mut out, err: &mut err });
+    (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+}
+
+/// A stub with nothing to poke (as the Python tests stubbed apply_change).
+fn quiet() -> Stub {
+    Stub { poke_ok: false, wait_panics: true, ..Stub::default() }
+}
+
+#[test]
+fn global_is_refused_for_distance_and_level() {
+    let f = Files::new("global");
+    for c in ["distance FL:2 --global", "level FL:-2 --global"] {
+        let (code, _, err) = cmd(&f, &mut quiet(), c);
+        assert_eq!(code, 1, "{c}");
+        assert!(err.contains("is set per device only (no --global)"), "{err}");
+    }
+    assert!(!f.paths.settings.exists(), "refused before anything was written");
+}
+
+#[test]
+fn distance_and_level_lists_like_check_cli() {
+    let f = Files::new("lists");
+    f.write(&f.paths.settings, "[global]\ndistances = FC:9\n\n[device \"dev\"]\ndistances = FL:2, FR:abc\n");
+    let (code, out, _) = cmd(&f, &mut quiet(), "distance SL:1.8 --device dev");
+    assert_eq!(code, 0);
+    assert!(out.contains("dropped unreadable item FR:abc"), "{out}");
+    assert!(f.settings().contains("distances = FL:2, SL:1.8"), "{}", f.settings());
+    cmd(&f, &mut quiet(), "level sl:-3 --device dev");
+    cmd(&f, &mut quiet(), "distance FL:2.5 --device dev");
+    let s = f.settings();
+    assert!(s.contains("levels = SL:-3") && s.contains("distances = FL:2.5, SL:1.8"), "{s}");
+    let (_, a, _) = cmd(&f, &mut quiet(), "distance --device dev");
+    let (_, b, _) = cmd(&f, &mut quiet(), "distance standard --device dev");
+    let (_, c, _) = cmd(&f, &mut quiet(), "distance --device dev");
+    assert_eq!(a + &b.lines().next().unwrap().to_string() + "\n" + &c, "dev: distance FL:2.5, SL:1.8\ndev: distance standard\ndev: distance standard\n");
+    assert!(f.settings().starts_with("[global]\ndistances = FC:9\n"), "[global] untouched");
+    // A device without a list of its own starts from nothing, not from a [global] value.
+    cmd(&f, &mut quiet(), "distance SL:1.8 --device other");
+    assert!(f.settings().contains("[device \"other\"]\ndistances = SL:1.8"), "{}", f.settings());
+    let before = f.settings();
+    let (code, _, err) = cmd(&f, &mut quiet(), "distance FL:0.1 --device dev");
+    assert_eq!((code, err.as_str()), (1, "distance: 'FL:0.1' must be a number 0.2 or more\n"));
+    assert_eq!(f.settings(), before, "a refused value writes nothing");
+}
+
+#[test]
+fn poke_unreachable_prints_the_note_and_does_not_wait() {
+    let f = Files::new("unreachable");
+    let (code, out, err) = cmd(&f, &mut quiet(), "mode headphones --device dev");
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(out, format!("dev: mode headphones\n{MSG_UNREACHABLE}\n"));
+}
+
+#[test]
+fn settle_error_exits_1_after_reactivation() {
+    let f = Files::new("settle");
+    f.write(&f.paths.active, "[spatial-audio-active]\nserial=5\ndevice=dev\n");
+    let active = f.paths.active.clone();
+    let status_dir = f.paths.status_dir.clone();
+    let mut live = Stub {
+        running: Some(0b011),
+        poke_ok: true,
+        on_change: Some(Box::new(move || {
+            std::fs::write(&active, "[spatial-audio-active]\nserial=6\ndevice=dev\n").unwrap();
+            std::fs::write(status_dir.join("master.status"), "plugin=master\nserial=6\nerror=filter too long\n").unwrap();
+            std::fs::write(status_dir.join("master_decoder.status"), "plugin=master_decoder\nserial=6\nlatency_samples=188\nreported_latency=48\n").unwrap();
+        })),
+        ..Stub::default()
+    };
+    let (code, out, err) = cmd(&f, &mut live, "distance FL:2 --device dev");
+    assert_eq!(code, 1);
+    assert_eq!(out, format!("dev: distance FL:2\n{MSG_REACTIVATE}\n"));
+    assert_eq!(err, "error: master: filter too long\n");
+    assert_eq!(live.pokes, ["spatial-audio.changed", "spatial-audio.reactivate"]);
+}
+
+#[test]
+fn settle_success_waits_for_the_serial() {
+    let f = Files::new("success");
+    f.write(&f.paths.active, "serial=5\ndevice=dev\n");
+    f.status("master", "serial=5\n");
+    let (active, status_dir) = (f.paths.active.clone(), f.paths.status_dir.clone());
+    let mut n = 0;
+    let mut live = Stub {
+        running: Some(0b001),
+        poke_ok: true,
+        on_change: Some(Box::new(move || {
+            n += 1;
+            std::fs::write(&active, "serial=6\ndevice=dev\n").unwrap();
+            let _ = n;
+            std::fs::write(status_dir.join("master.status"), "serial=6\nlatency_samples=44\nreported_latency=44\n").unwrap();
+        })),
+        ..Stub::default()
+    };
+    let (code, out, err) = cmd(&f, &mut live, "latency 3");
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "dev: latency 3 ms\n", ""));
+}
+
+#[test]
+fn nothing_playing_message() {
+    let f = Files::new("nothing");
+    f.write(&f.paths.active, "serial=5\ndevice=dev\n");
+    let mut live = Stub { running: Some(0), poke_ok: true, wait_panics: true, ..Stub::default() };
+    let (code, out, _) = cmd(&f, &mut live, "level FR:-2");
+    assert_eq!((code, out), (0, format!("dev: level FR:-2\n{MSG_NOTHING}\n")));
+}
+
+#[test]
+fn help_is_the_docstring() {
+    let f = Files::new("help");
+    for a in ["", "-h", "--help"] {
+        let (code, out, _) = cmd(&f, &mut quiet(), a);
+        assert_eq!((code, out.clone()), (0, format!("{USAGE}\n")), "{a:?}");
+    }
+    assert!(USAGE.starts_with("spatial-audio: settings of the PipeWire Master (Linux Spatial Audio).\n"));
+    assert!(USAGE.ends_with("(spatial-audio status)."));
+    let (code, _, err) = cmd(&f, &mut quiet(), "bogus");
+    assert_eq!((code, err.as_str()), (1, "unknown command 'bogus'; see spatial-audio --help\n"));
+}
+
+#[test]
+fn object_shows_and_sets() {
+    let f = Files::new("object");
+    let mut values: ObjValues = [[0.0; 7]; 64];
+    values[2] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 3.0];
+    let mut live = Stub { objects: Some((52, values)), ..Stub::default() };
+    let (code, out, _) = cmd(&f, &mut live, "object 3");
+    assert_eq!((code, out.as_str()), (0, "object 3: x 0 y 0 z 0 m, gain 1, ramp 0 ms, distance off, commit 3\n"));
+    let (code, out, _) = cmd(&f, &mut live, "object 3 1 2 -1 --gain 0.5");
+    assert_eq!((code, out.as_str()), (0, "object 3: x 1 y 2 z -1 m, gain 0.5, ramp 0 ms, distance off\n"));
+    assert_eq!(*live.sent.borrow(), vec![vec![(2usize, [1.0f32, 2.0, -1.0, 0.5, 0.0, 0.0, 4.0])]]);
+    let (code, _, err) = cmd(&f, &mut live, "object 65");
+    assert_eq!((code, err.as_str()), (1, "object number must be 1-64\n"));
+    let (code, _, err) = cmd(&f, &mut live, "object 3 1 2");
+    assert_eq!((code, err.as_str()), (1, "position needs X Y Z (metres)\n"));
+    let (code, _, err) = cmd(&f, &mut quiet(), "object 3");
+    assert_eq!((code, err.as_str()), (1, "no master_objects node: is the v2 PipeWire config (with Master Objects) installed?\n"));
+}
+
+#[test]
+fn status_prints_like_python() {
+    let f = Files::new("status");
+    f.write(&f.paths.active, "[spatial-audio-active]\nallowed_rates=44100,48000\nclock_rate=48000\ndevice=dev\nmin_quantum=32\npositions=FL,FR\nserial=58\ntype=speakers\n");
+    f.write(&f.paths.settings, "[device \"dev\"]\nmode = headphones\n");
+    f.status("master", "plugin=master\nserial=58\ndevice=dev\npositions=FL,FR\nmode=speakers\nrendering=speakers: virtual SL,SR on FL/FR (549 taps, 1.0 ms modelling delay, ZeroLatency)\noutputs=FL,FR\nlatency_samples=44\nreported_latency=44\nheadroom_db=-1.67\nimaginary=-180:0,0:90,0:-90\nhrtf_tables=memory\nspeaker_correction=FL:+2.92ms:-3.5dB\nwarning=unknown setting \"x\"\n");
+    f.status("master_decoder", "plugin=master_decoder\nserial=58\nmode=speakers\nrendering=x\noutputs=FL,FR\nlatency_samples=48\nsh_cached_rates=48000\nsh_prebuild_rates=96000\nerror=filter too long\n");
+    // The Python command's output on the same files.
+    let want = "device:    dev\nchannels:  FL,FR\ndetected:  speakers\nmode:      headphones (setting)\nserial:    58\n\nmaster: serial 58, mode speakers, rendering speakers: virtual SL,SR on FL/FR (549 taps, 1.0 ms modelling delay, ZeroLatency)\n  outputs:   FL,FR\n  latency:   44 samples (PipeWire last read 44)\n  imaginary: -180:0,0:90,0:-90\n  tables:    memory (where the HRTF tables came from: memory, disk cache, or built)\n  correction: FL:+2.92ms:-3.5dB\n  warning: unknown setting \"x\"\n\nmaster_decoder: serial 58, mode speakers, rendering x\n  outputs:   FL,FR\n  latency:   48 samples (PipeWire last read -)\n  prebuilt:  48000 Hz, building 96000\n  error: filter too long\n";
+    assert_eq!(cmd(&f, &mut quiet(), "status"), (0, want.to_string(), String::new()));
+    std::fs::remove_file(&f.paths.active).unwrap();
+    for l in ["master", "master_decoder"] {
+        std::fs::remove_file(f.paths.status_dir.join(format!("{l}.status"))).unwrap();
+    }
+    let want = format!("no active device yet ({} missing): is the v2 WirePlumber script running?\n", f.paths.active.display());
+    assert_eq!(cmd(&f, &mut quiet(), "status").1, want);
+}

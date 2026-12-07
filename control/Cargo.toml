@@ -1,0 +1,29 @@
+[package]
+name = "spatial-audio"
+version = "2.3.0"
+edition = "2024"
+description = "The spatial-audio command and GUI for the PipeWire Master (Linux Spatial Audio)"
+publish = false
+
+[lib]
+name = "spatial_audio"
+
+[features]
+default = ["gui"]
+# The GUI's crates; the command builds without them (--no-default-features).
+gui = ["dep:eframe", "dep:rfd"]
+
+[dependencies]
+pipewire = "0.10"
+inotify = "0.11"
+eframe = { version = "0.38", optional = true }
+rfd = { version = "0.18", optional = true }
+
+[[bin]]
+name = "spatial-audio"
+path = "src/bin/spatial-audio.rs"
+
+[[bin]]
+name = "spatial-audio-gui"
+path = "src/bin/spatial-audio-gui.rs"
+required-features = ["gui"]
