@@ -1283,7 +1283,7 @@ if BENCH:
     if os.path.exists(KEMAR):
         for mode in ("headphones", "speakers"):
           print("\n%s (KEMAR, stereo device%s, every input busy), us per call and share of the call's duration:"
-                % (mode, ", 8 virtual speakers" if mode == "speakers" else ""))
+                % (mode, ", virtual speakers wherever the pair cannot cover a position" if mode == "speakers" else ""))
           for rate in (48000, 192000):
             for label, n_in in (("master", g.NPOS), ("master_decoder", g.NCH)):
                 inst = Inst(label, rate)
