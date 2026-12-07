@@ -10,6 +10,7 @@ use crate::cli::status_text;
 use crate::devtype::device_type;
 use crate::gui::gpu::{self, GpuEntry};
 use crate::gui::model::{Model, Scope, active_text};
+use crate::gui::objects_tab::{self, ObjHeld};
 use crate::gui::{settings_panel, speakers_tab, status_tab};
 use crate::ini::{Settings, write_edits};
 use crate::pw::{Cmd, Graph};
@@ -73,6 +74,7 @@ pub struct App {
     /// Text being typed into the text fields, per settings key.
     bufs: [String; 8],
     view: speakers_tab::ViewState,
+    objects: ObjHeld,
 }
 
 impl App {
@@ -99,7 +101,11 @@ impl App {
             pref_note: String::new(),
             bufs: Default::default(),
             view: speakers_tab::ViewState::default(),
+            objects: ObjHeld::default(),
         };
+        if let Some((_, v)) = &app.graph.objects {
+            app.objects = ObjHeld::from(v);
+        }
         let start = match app.active.get("device") {
             Some(d) if !d.is_empty() => Scope::Device(d.to_string()),
             _ => Scope::Global,
@@ -207,11 +213,29 @@ impl App {
         self.waiting = None;
     }
 
-    /// Writes the held edits in one atomic write, pokes once, waits.
+    /// Held edits anywhere: settings of the scope or objects.
+    pub fn has_edits(&self) -> bool {
+        self.model.has_edits() || self.objects.dirty != 0
+    }
+
+    pub fn objects_mut(&mut self) -> &mut ObjHeld {
+        &mut self.objects
+    }
+
+    /// Writes the held edits in one atomic write, pokes once, waits; sends
+    /// the held object values in one Props message.
     pub fn apply(&mut self) {
         if !self.model.field_errors().is_empty() {
             self.result = "fix the marked fields first".into();
             return;
+        }
+        if let Some((_, current)) = &self.graph.objects {
+            let changes = self.objects.changes(current);
+            if !changes.is_empty() {
+                self.backend.send(Cmd::SetObjects(changes));
+                self.objects.dirty = 0;
+                self.result = "objects sent".into();
+            }
         }
         let (edits, dropped) = self.model.edits();
         if edits.is_empty() {
@@ -242,6 +266,11 @@ impl App {
 
     pub fn discard(&mut self) {
         self.model.discard();
+        if let Some((_, current)) = &self.graph.objects {
+            self.objects.discard(current);
+        } else {
+            self.objects.dirty = 0;
+        }
     }
 
     pub fn result_line(&self) -> &str {
@@ -326,9 +355,7 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Settings => settings_panel::show(ui, &mut self.model, &mut self.bufs),
             Tab::Speakers => speakers_tab::show(ui, &mut self.model, &mut self.view),
-            Tab::Objects => {
-                ui.label("Master Objects comes with milestone 5.");
-            }
+            Tab::Objects => objects_tab::show(ui, &mut self.objects, self.graph.objects.as_ref().map(|(_, v)| v)),
             Tab::Status => status_tab::show(ui, &self.status),
         });
         self.scope_question(ui.ctx());
@@ -359,11 +386,11 @@ impl App {
                 }
             }
             ui.separator();
-            let can_apply = self.model.has_edits() && self.model.field_errors().is_empty();
+            let can_apply = self.has_edits() && self.model.field_errors().is_empty();
             if ui.add_enabled(can_apply, egui::Button::new("Apply")).clicked() {
                 self.apply();
             }
-            if ui.add_enabled(self.model.has_edits(), egui::Button::new("Discard")).clicked() {
+            if ui.add_enabled(self.has_edits(), egui::Button::new("Discard")).clicked() {
                 self.discard();
             }
             if !self.graph.connected {
@@ -645,6 +672,26 @@ pub(crate) mod tests {
         frame(&mut a, &ctx);
         assert_eq!(a.model().own(4).as_deref(), Some("/x.sofa"), "the new value is shown");
         assert_eq!(a.model().own(3).as_deref(), Some("9"), "the held edit stays");
+    }
+
+    #[test]
+    fn apply_sends_objects_and_settings_together() {
+        let e = env("objects");
+        let mut values = [[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]; 64];
+        values[4][6] = 2.0;
+        e.stub.with(|s| s.graph.objects = Some((52, values)));
+        let mut a = app(&e);
+        a.objects_mut().set(4, 0, 1.0);
+        assert!(a.has_edits());
+        a.apply();
+        assert_eq!(e.stub.sent(), vec![Cmd::SetObjects(vec![(4, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 3.0])])], "no poke without settings edits");
+        assert!(!a.has_edits());
+        a.objects_mut().set(4, 1, 2.0);
+        a.model_mut().set_key(3, "4".into());
+        a.apply();
+        let sent = e.stub.sent();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[1..].contains(&Cmd::Poke { id: 1 }) && sent[1..].iter().any(|c| matches!(c, Cmd::SetObjects(_))), "{sent:?}");
     }
 
     #[test]

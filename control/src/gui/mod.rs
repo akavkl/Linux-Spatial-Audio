@@ -80,3 +80,4 @@ pub fn run() -> Result<(), String> {
 }
 pub mod view3d;
 pub mod speakers_tab;
+pub mod objects_tab;
