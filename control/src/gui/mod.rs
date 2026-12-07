@@ -36,6 +36,8 @@ fn gpu_entries(rs: &egui_wgpu::RenderState) -> Vec<gpu::GpuEntry> {
 
 /// Opens the window; returns when it is closed.
 pub fn run() -> Result<(), String> {
+    // One GUI at a time (user, 2026-12-07); held until the window closes.
+    let _lock = single::acquire(&single::lock_path())?;
     let paths = Paths::from_env();
     let saved = gpu::load_pref(&paths.settings.with_file_name("gui.ini"));
     let displays = gpu::display_gpus();
@@ -87,3 +89,4 @@ pub fn run() -> Result<(), String> {
 pub mod view3d;
 pub mod speakers_tab;
 pub mod objects_tab;
+pub mod single;
