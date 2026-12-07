@@ -235,14 +235,14 @@ One `.so`, three kinds, one shared renderer:
   is its only channel.
 - **User settings → plugin.** `~/.config/spatial-audio/settings.ini` is plain INI:
   - a `[global]` section and `[device "<node.name>"]` sections;
-  - keys `mode`, `angles`, `virtual`, `target`, `latency_ms`, `hrtf`, `lfe_gain_db`.
+  - keys `mode`, `angles`, `virtual`, `latency_ms`, `hrtf`, `lfe_gain_db` (`target` removed in v2.3.0: there is no target layout, user, 2026-12-07).
 
   The plugin's worker reads it, parsing it by hand without crates, and merges it with the device
   facts. The `spatial-audio` CLI (pure Python, installed to `~/.local/bin`) writes the file
   atomically, then pokes metadata (`pw-metadata -n spatial-audio`). The script turns that poke
   into a Serial bump, so the change applies at once. Hand edits apply within about a second through
   the mtime poll.
-- **CLI subcommands:** `status`, `mode`, `angles`, `virtual`, `target`, `latency`, `hrtf`,
+- **CLI subcommands:** `status`, `mode`, `angles`, `virtual`, `latency`, `hrtf`,
   `object`.
 - **Status:** `$XDG_RUNTIME_DIR/spatial-audio/<label>.status`, plus `Applied` and `latency` output
   ports.
@@ -267,7 +267,7 @@ One `.so`, three kinds, one shared renderer:
 
 ### Speaker virtualisation
 
-- **Which directions become virtual:** targets in 7.1.4 not covered by the real speakers. Rules:
+- **Which directions become virtual:** the Master's positions not covered by the real speakers (there is no target layout, user, 2026-12-07; until v2.3.0 the 7.1.4 positions). Rules:
   - horizontal: a gap of more than 120° between real speakers;
   - elevated: no real elevated speaker within 60°;
   - a per-device `virtual=` list overrides these rules.

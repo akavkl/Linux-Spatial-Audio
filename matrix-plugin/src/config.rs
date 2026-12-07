@@ -13,7 +13,8 @@
 //!   section and `[device "<node.name>"]` sections with keys `mode`
 //!   (`auto|headphones|speakers|passthrough`), `angles` (`FL:25:0, FR:-25`, i.e.
 //!   name:azimuth[:elevation] in degrees), `lfe_gain_db`, `latency_ms`, `hrtf`,
-//!   `virtual`, `target`. A device section overrides `[global]`. Only in a
+//!   `virtual`. There is no target layout (user, 2026-12-07): speakers mode's
+//!   virtual speakers come from the Master's own positions. A device section overrides `[global]`. Only in a
 //!   device section (ignored in `[global]`, with a warning): `distances`
 //!   (`FL:2.4, FR:2.6`: each speaker's distance from the listener in metres,
 //!   at least 0.2) and `levels` (`FL:-1.5`: a trim in dB, 0 to -20), speakers
@@ -61,7 +62,6 @@ pub struct Config {
     pub latency_ms: f64,
     pub hrtf: String,
     pub virtual_: String,
-    pub target: String,
     /// Speakers mode, per position: the speaker's distance from the listener
     /// (m; `None`: not set, as far as the farthest one set) and its level
     /// trim (dB, 0 to `MIN_LEVEL_DB`). Only from the device's own section.
@@ -169,7 +169,6 @@ impl Config {
             latency_ms: 0.0,
             hrtf: "/usr/share/libmysofa/default.sofa".to_string(),
             virtual_: "auto".to_string(),
-            target: "7.1.4".to_string(),
             distances: [None; N_POS],
             levels: [0.0; N_POS],
             test_fir: String::new(),
@@ -235,7 +234,6 @@ impl Config {
                     "latency_ms" => c.latency_ms = v.parse::<f64>().unwrap_or(0.0).max(0.0),
                     "hrtf" => c.hrtf = v.clone(),
                     "virtual" => c.virtual_ = v.clone(),
-                    "target" => c.target = v.clone(),
                     "distances" | "levels" if pass == 0 => c.warnings.push(format!("{k}: only in a device section")),
                     "distances" | "levels" => {
                         for item in v.split(',').filter(|s| !s.trim().is_empty()) {
@@ -374,6 +372,12 @@ mod tests {
         // Nothing to drop: no second configuration to try.
         assert!(u.without_correction().is_none());
         assert!(Config::from_text(ACTIVE, "").without_correction().is_none());
+    }
+
+    #[test]
+    fn there_is_no_target_layout() {
+        let c = Config::from_text(ACTIVE, "[global]\ntarget = 7.1.4\n");
+        assert_eq!(c.warnings, vec!["unknown setting \"target\"".to_string()]);
     }
 
     #[test]

@@ -418,7 +418,7 @@ mod tests {
     fn set(kind: Kind, device: &str) -> Box<RenderSet> {
         let cfg = Config::from_text(
             "[spatial-audio-active]\ndevice=dev\npositions=FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR,TRL,TRR\ntype=speakers\n",
-            &format!("[global]\nmode = speakers\ntarget = 7.1.4\n[device \"dev\"]\n{device}\n"),
+            &format!("[global]\nmode = speakers\nvirtual = none\n[device \"dev\"]\n{device}\n"),
         );
         let d = design::get(kind, &cfg, 48000, false).unwrap();
         unsafe { Box::from_raw(RenderSet::boxed(d, 1, kind.n_in())) }

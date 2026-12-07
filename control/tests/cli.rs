@@ -206,6 +206,15 @@ fn help_is_the_docstring() {
 }
 
 #[test]
+fn there_is_no_target_command() {
+    let f = Files::new("notarget");
+    let (code, _, err) = cmd(&f, &mut quiet(), "target 7.1.4 --device dev");
+    assert_eq!((code, err.as_str()), (1, "unknown command 'target'; see spatial-audio --help\n"));
+    assert!(!USAGE.contains("target"), "the help has no target layout");
+    assert!(!f.paths.settings.exists());
+}
+
+#[test]
 fn object_shows_and_sets() {
     let f = Files::new("object");
     let mut values: ObjValues = [[0.0; 7]; 64];

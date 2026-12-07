@@ -6,14 +6,12 @@ use eframe::egui;
 use crate::config::Mode;
 use crate::fmt::g;
 use crate::gui::model::{KEYS, Model, Scope};
-use crate::layouts::LAYOUTS;
 use crate::lists::number;
 
 /// The plugin's defaults (`config.rs`), shown when nothing is set.
-const DEFAULTS: [&str; 8] = ["auto", "7.1.4", "auto", "0", "/usr/share/libmysofa/default.sofa", "0", "100", "1"];
-const LABELS: [&str; 8] = [
+const DEFAULTS: [&str; KEYS.len()] = ["auto", "auto", "0", "/usr/share/libmysofa/default.sofa", "0", "100", "1"];
+const LABELS: [&str; KEYS.len()] = [
     "Mode",
-    "Target layout",
     "Virtual speakers",
     "Latency (ms)",
     "HRTF (SOFA file)",
@@ -23,7 +21,7 @@ const LABELS: [&str; 8] = [
 ];
 const MODES: [&str; 4] = ["auto", "headphones", "speakers", "passthrough"];
 
-pub fn show(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; 8]) {
+pub fn show(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; KEYS.len()]) {
     let errors = model.field_errors();
     let device = matches!(model.scope, Scope::Device(_));
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -57,7 +55,7 @@ pub fn show(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; 8]) {
 }
 
 /// The editor of `KEYS[k]`; edits become held edits of the model.
-fn value_widget(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; 8], k: usize, cur: &str) {
+fn value_widget(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; KEYS.len()], k: usize, cur: &str) {
     match KEYS[k] {
         "mode" => {
             ui.horizontal(|ui| {
@@ -74,18 +72,6 @@ fn value_widget(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; 8], k:
                 None => "auto (resolved per device)".to_string(),
             };
             ui.weak(renders);
-        }
-        "target" => {
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("target").selected_text(cur).show_ui(ui, |ui| {
-                    for (name, list) in LAYOUTS {
-                        if ui.selectable_label(cur == name, name).on_hover_text(list).clicked() {
-                            model.set_key(k, name.to_string());
-                        }
-                    }
-                });
-                text(ui, model, bufs, k, cur, "or positions, e.g. FL,FR,SL,SR");
-            });
         }
         "virtual" => {
             ui.horizontal(|ui| {
@@ -123,7 +109,7 @@ fn value_widget(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; 8], k:
 }
 
 /// A text field that shows the current value unless it is being typed in.
-fn text(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; 8], k: usize, cur: &str, hint: &str) {
+fn text(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; KEYS.len()], k: usize, cur: &str, hint: &str) {
     let id = ui.make_persistent_id(("text", k));
     if !ui.memory(|m| m.has_focus(id)) {
         bufs[k] = cur.to_string();

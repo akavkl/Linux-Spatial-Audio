@@ -72,7 +72,7 @@ pub struct App {
     show_prefs: bool,
     pref_note: String,
     /// Text being typed into the text fields, per settings key.
-    bufs: [String; 8],
+    bufs: [String; crate::gui::model::KEYS.len()],
     view: speakers_tab::ViewState,
     objects: ObjHeld,
 }
@@ -487,6 +487,7 @@ impl Backend for crate::pw::Service {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::gui::model::{HRTF, LATENCY, MODE};
     use crate::pw::{Shared, Sink};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -600,8 +601,8 @@ pub(crate) mod tests {
     fn apply_writes_one_atomic_edit_and_pokes_once() {
         let e = env("apply");
         let mut a = app(&e);
-        a.model_mut().set_key(3, "10".into());
-        a.model_mut().set_key(0, "headphones".into());
+        a.model_mut().set_key(LATENCY, "10".into());
+        a.model_mut().set_key(MODE, "headphones".into());
         a.apply();
         let text = std::fs::read_to_string(&e.paths.settings).unwrap();
         assert!(text.contains(&format!("[device \"{X4}\"]\nmode = headphones\nlatency_ms = 10\n")), "{text}");
@@ -614,7 +615,7 @@ pub(crate) mod tests {
         let e = env("settle");
         let mut a = app(&e);
         let ctx = egui::Context::default();
-        a.model_mut().set_key(3, "10".into());
+        a.model_mut().set_key(LATENCY, "10".into());
         a.apply();
         frame(&mut a, &ctx);
         // The script acknowledged the poke, bumped the serial; the plugin applied with a new latency.
@@ -650,7 +651,7 @@ pub(crate) mod tests {
         let e = env("disconnected");
         e.stub.with(|s| s.graph.connected = false);
         let mut a = app(&e);
-        a.model_mut().set_key(3, "7".into());
+        a.model_mut().set_key(LATENCY, "7".into());
         a.apply();
         assert!(std::fs::read_to_string(&e.paths.settings).unwrap().contains("latency_ms = 7"));
         assert_eq!(a.result_line(), MSG_UNREACHABLE);
@@ -662,7 +663,7 @@ pub(crate) mod tests {
         let e = env("nack");
         let mut a = app(&e);
         let ctx = egui::Context::default();
-        a.model_mut().set_key(3, "7".into());
+        a.model_mut().set_key(LATENCY, "7".into());
         a.apply();
         e.stub.with(|s| s.poked = Some((1, false)));
         frame(&mut a, &ctx);
@@ -674,12 +675,12 @@ pub(crate) mod tests {
         let e = env("outside");
         let mut a = app(&e);
         let ctx = egui::Context::default();
-        a.model_mut().set_key(3, "9".into());
+        a.model_mut().set_key(LATENCY, "9".into());
         std::fs::write(&e.paths.settings, format!("[global]\nmode = auto\n\n[device \"{X4}\"]\nhrtf = /x.sofa\n")).unwrap();
         e.stub.with(|s| s.files |= SETTINGS);
         frame(&mut a, &ctx);
-        assert_eq!(a.model().own(4).as_deref(), Some("/x.sofa"), "the new value is shown");
-        assert_eq!(a.model().own(3).as_deref(), Some("9"), "the held edit stays");
+        assert_eq!(a.model().own(HRTF).as_deref(), Some("/x.sofa"), "the new value is shown");
+        assert_eq!(a.model().own(LATENCY).as_deref(), Some("9"), "the held edit stays");
     }
 
     #[test]
@@ -695,7 +696,7 @@ pub(crate) mod tests {
         assert_eq!(e.stub.sent(), vec![Cmd::SetObjects(vec![(4, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 3.0])])], "no poke without settings edits");
         assert!(!a.has_edits());
         a.objects_mut().set(4, 1, 2.0);
-        a.model_mut().set_key(3, "4".into());
+        a.model_mut().set_key(LATENCY, "4".into());
         a.apply();
         let sent = e.stub.sent();
         assert_eq!(sent.len(), 3);
@@ -706,12 +707,12 @@ pub(crate) mod tests {
     fn failed_apply_from_the_scope_question_keeps_the_edits() {
         let e = env("failedswitch");
         let mut a = app(&e);
-        a.model_mut().set_key(3, "9".into());
-        a.model_mut().set_key(4, "/nonexistent.sofa".into());
+        a.model_mut().set_key(LATENCY, "9".into());
+        a.model_mut().set_key(HRTF, "/nonexistent.sofa".into());
         a.request_scope(Scope::Global);
         a.resolve(Choice::Apply);
         assert_eq!(a.scope(), &Scope::Device(X4.into()), "not switched: the apply failed");
-        assert_eq!(a.model().own(3).as_deref(), Some("9"), "the held edits are kept");
+        assert_eq!(a.model().own(LATENCY).as_deref(), Some("9"), "the held edits are kept");
         assert!(a.result_line().contains("fix the marked fields first"), "{}", a.result_line());
         assert!(!std::fs::read_to_string(&e.paths.settings).unwrap().contains("latency_ms"));
     }
@@ -737,7 +738,7 @@ pub(crate) mod tests {
     fn scope_switch_with_edits_asks() {
         let e = env("switch");
         let mut a = app(&e);
-        a.model_mut().set_key(3, "9".into());
+        a.model_mut().set_key(LATENCY, "9".into());
         a.request_scope(Scope::Global);
         assert_eq!(a.pending_scope(), Some(&Scope::Global));
         assert_eq!(a.scope(), &Scope::Device(X4.into()), "not switched yet");

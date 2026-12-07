@@ -518,7 +518,7 @@ distance_check()
 def history_wait_check():
     rr = random.Random(11)
     lay = g.STANDARD_LAYOUTS["7.1.4"]
-    extra = ["target = 7.1.4"]           # no virtual speakers: no history
+    extra = ["virtual = none"]           # no virtual speakers: no history
     inst = Inst("master")
     inst.apply(configure(lay, mode="speakers", extra=extra))
     st = open(os.path.join(TMP, "spatial-audio", "master.status")).read()
@@ -573,7 +573,7 @@ history_wait_check()
 # fallback, with the error in the status too.
 def rejected_check():
     lay = g.STANDARD_LAYOUTS["7.1.4"]
-    extra = ["target = 7.1.4"]                      # no virtual speakers: no HRTF tables needed
+    extra = ["virtual = none"]                      # no virtual speakers: no HRTF tables needed
     bad = ["distances = FL:0.2, FR:2400"]
     path = os.path.join(TMP, "spatial-audio", "master.status")
     rr = random.Random(31)
@@ -1322,7 +1322,7 @@ if BENCH:
             inst.free()
 
     # Speaker distances: the gain path grouped by delay. Speakers mode on 7.1
-    # without virtual speakers (target 7.1), 64 busy inputs, with no distance,
+    # without virtual speakers (virtual = none), 64 busy inputs, with no distance,
     # with one delay for all speakers (only the subwoofer farther: today's
     # delayed path) and with 2, 4 and 7 distinct delays among the 7 speakers.
     seven_spk = ["FL", "FR", "FC", "SL", "SR", "RL", "RR"]
@@ -1340,7 +1340,7 @@ if BENCH:
             row = []
             for what, dist in groupings:
                 inst = Inst(label, rate)
-                inst.apply(configure(g.STANDARD_LAYOUTS["7.1"], mode="speakers", extra=["target = 7.1"],
+                inst.apply(configure(g.STANDARD_LAYOUTS["7.1"], mode="speakers", extra=["virtual = none"],
                                      device=device_lines(dist, {})))
                 st = open(os.path.join(TMP, "spatial-audio", label + ".status")).read()
                 assert "no virtual speaker needed" in st, st

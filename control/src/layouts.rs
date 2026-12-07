@@ -1,17 +1,6 @@
-//! Copies of the two constants of the plugin's `virt.rs` that the command and
-//! the GUI need (`virt.rs` itself depends on the plugin's design code). A test
-//! keeps them equal to the plugin's.
-
-/// The layouts speakers mode completes with virtual speakers.
-pub const LAYOUTS: [(&str, &str); 7] = [
-    ("5.1", "FL,FR,FC,LFE,SL,SR"),
-    ("7.1", "FL,FR,FC,LFE,SL,SR,RL,RR"),
-    ("5.1.2", "FL,FR,FC,LFE,SL,SR,TFL,TFR"),
-    ("5.1.4", "FL,FR,FC,LFE,SL,SR,TFL,TFR,TRL,TRR"),
-    ("7.1.2", "FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR"),
-    ("7.1.4", "FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR,TRL,TRR"),
-    ("9.1.6", "FL,FR,FC,LFE,SL,SR,RL,RR,FLW,FRW,TFL,TFR,TSL,TSR,TRL,TRR"),
-];
+//! A copy of the plugin's `virt.rs` pair rule and its tolerance, for the
+//! GUI's pair warning (`virt.rs` itself depends on the plugin's design code).
+//! A test keeps the tolerance equal to the plugin's.
 
 /// Two real speakers form a pair for virtual speakers when they mirror each
 /// other within this many degrees.
@@ -37,18 +26,6 @@ mod tests {
     #[test]
     fn copies_match_virt_rs() {
         assert!(VIRT_RS.contains(&format!("pub const PAIR_TOL: f64 = {PAIR_TOL:?};")), "PAIR_TOL differs from virt.rs");
-        let start = VIRT_RS.find("pub const LAYOUTS").expect("LAYOUTS in virt.rs");
-        let block = &VIRT_RS[start..start + VIRT_RS[start..].find("];").expect("end of LAYOUTS")];
-        let pairs: Vec<(String, String)> = block
-            .lines()
-            .filter_map(|l| {
-                let l = l.trim();
-                let q: Vec<&str> = l.split('"').collect();
-                (l.starts_with("(\"") && q.len() >= 4).then(|| (q[1].to_string(), q[3].to_string()))
-            })
-            .collect();
-        let ours: Vec<(String, String)> = LAYOUTS.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-        assert_eq!(pairs, ours);
     }
 
     #[test]

@@ -6,12 +6,20 @@
 use crate::config::{Config, MIN_DISTANCE_M, MIN_LEVEL_DB, Mode, position_index};
 use crate::fmt::g;
 use crate::ini::{Edit, Settings, apply_edits, section_name};
-use crate::layouts::{LAYOUTS, mirrored};
+use crate::layouts::mirrored;
 use crate::lists::{item_value, number, position_list};
 use crate::positions::{IS_LFE, N_POS, NAMES};
 
 /// The scalar settings the panel edits, in display order.
-pub const KEYS: [&str; 8] = ["mode", "target", "virtual", "latency_ms", "hrtf", "lfe_gain_db", "object_max_distance", "object_min_distance"];
+/// There is no target layout (user, 2026-12-07).
+pub const KEYS: [&str; 7] = ["mode", "virtual", "latency_ms", "hrtf", "lfe_gain_db", "object_max_distance", "object_min_distance"];
+pub const MODE: usize = 0;
+pub const VIRTUAL: usize = 1;
+pub const LATENCY: usize = 2;
+pub const HRTF: usize = 3;
+pub const LFE_GAIN: usize = 4;
+pub const OBJ_MAX: usize = 5;
+pub const OBJ_MIN: usize = 6;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scope {
@@ -89,7 +97,7 @@ pub struct Model {
     /// The angles a device would have without its own `angles` list.
     inherited_angles: [(f64, f64); N_POS],
     held: Layout,
-    held_keys: [Option<Held>; 8],
+    held_keys: [Option<Held>; KEYS.len()],
     dirty_angles: bool,
     dirty_dists: bool,
     dirty_levels: bool,
@@ -377,12 +385,6 @@ impl Model {
             };
             let err = match KEYS[k] {
                 "mode" => (!MODES.contains(&v.as_str())).then(|| format!("one of {}", MODES.join(", "))),
-                "target" if LAYOUTS.iter().any(|(n, _)| n == v) => None,
-                "target" => match position_list(v) {
-                    Ok(l) if !l.is_empty() => None,
-                    Ok(_) => Some("a layout or a list of positions".into()),
-                    Err(e) => Some(e),
-                },
                 "virtual" if v == "auto" || v == "none" => None,
                 "virtual" => position_list(v).err(),
                 "latency_ms" => range(0.0, 400.0),
@@ -463,7 +465,7 @@ mod tests {
         m.set_angle(p("FL"), 25.0, 5.0);
         m.set_distance(p("FL"), 2.4);
         m.set_level(p("FR"), -3.0);
-        m.set_key(0, "speakers".into());
+        m.set_key(MODE, "speakers".into());
         let c = after(&m, base);
         assert_eq!(c.angles[p("FL")], (25.0, 5.0));
         assert_eq!(c.distances[p("FL")], Some(2.4));
@@ -501,7 +503,7 @@ mod tests {
         m.reset_all_angles();
         m.reset_all_distances();
         m.reset_all_levels();
-        m.reset_key(3);
+        m.reset_key(LATENCY);
         let (edits, _) = m.edits();
         assert_eq!(apply_edits(base, &edits), "[device \"dev\"]\n");
     }
@@ -528,11 +530,11 @@ mod tests {
         let path = dir.join("settings.ini");
         crate::ini::write_edits(&path, &[Edit::Set { device: Some(DEV.into()), key: "mode".into(), value: "auto".into() }]).unwrap();
         let mut m = model(&std::fs::read_to_string(&path).unwrap());
-        m.set_key(3, "10".into());
+        m.set_key(LATENCY, "10".into());
         // Outside the GUI: the command sets the mode.
         crate::ini::write_edits(&path, &[Edit::Set { device: Some(DEV.into()), key: "mode".into(), value: "headphones".into() }]).unwrap();
         m.reload(&std::fs::read_to_string(&path).unwrap());
-        assert_eq!(m.own(0).as_deref(), Some("headphones"), "the shown value follows the file");
+        assert_eq!(m.own(MODE).as_deref(), Some("headphones"), "the shown value follows the file");
         crate::ini::write_edits(&path, &m.edits().0).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("mode = headphones") && text.contains("latency_ms = 10"), "{text}");
@@ -558,27 +560,32 @@ mod tests {
     #[test]
     fn hrtf_paths_resolve_as_the_command_does() {
         let mut m = model("");
-        m.set_key(4, "~/x.sofa".into());
+        m.set_key(HRTF, "~/x.sofa".into());
         let home = std::env::var("HOME").unwrap();
-        assert_eq!(m.own(4), Some(format!("{home}/x.sofa")));
-        m.set_key(4, "a/../b.sofa".into());
+        assert_eq!(m.own(HRTF), Some(format!("{home}/x.sofa")));
+        m.set_key(HRTF, "a/../b.sofa".into());
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(m.own(4), Some(cwd.join("b.sofa").to_string_lossy().to_string()));
-        m.set_key(4, String::new());
-        assert_eq!(m.own(4).as_deref(), Some(""), "an emptied field stays empty (and is marked)");
+        assert_eq!(m.own(HRTF), Some(cwd.join("b.sofa").to_string_lossy().to_string()));
+        m.set_key(HRTF, String::new());
+        assert_eq!(m.own(HRTF).as_deref(), Some(""), "an emptied field stays empty (and is marked)");
+    }
+
+    #[test]
+    fn there_is_no_target_layout() {
+        assert!(!KEYS.contains(&"target"), "the GUI shows no target layout (user, 2026-12-07)");
     }
 
     #[test]
     fn own_and_inherited() {
         let base = "[global]\nlatency_ms = 5\nmode = headphones\n\n[device \"dev\"]\nmode = speakers\n";
         let mut m = model(base);
-        assert_eq!((m.own(0).as_deref(), m.inherited(0).as_deref()), (Some("speakers"), Some("headphones")));
-        assert_eq!((m.own(3), m.inherited(3).as_deref()), (None, Some("5")));
-        m.reset_key(0);
-        assert_eq!(m.own(0), None);
+        assert_eq!((m.own(MODE).as_deref(), m.inherited(MODE).as_deref()), (Some("speakers"), Some("headphones")));
+        assert_eq!((m.own(LATENCY), m.inherited(LATENCY).as_deref()), (None, Some("5")));
+        m.reset_key(MODE);
+        assert_eq!(m.own(MODE), None);
         assert_eq!(m.effective_mode(), Some(Mode::Headphones), "falls back to [global]");
         let g = Model::load(Scope::Global, base, None);
-        assert_eq!((g.own(3).as_deref(), g.inherited(3)), (Some("5"), None));
+        assert_eq!((g.own(LATENCY).as_deref(), g.inherited(LATENCY)), (Some("5"), None));
         assert_eq!(g.effective_mode(), None, "no device facts");
     }
 
@@ -623,15 +630,14 @@ mod tests {
     fn field_errors_block() {
         let mut m = model("");
         assert!(m.field_errors().is_empty());
-        m.set_key(4, "/nonexistent.sofa".into());
-        m.set_key(1, "FL,XX".into());
-        m.set_key(2, "SL,SR".into());
-        m.set_key(3, "500".into());
+        m.set_key(HRTF, "/nonexistent.sofa".into());
+        m.set_key(VIRTUAL, "SL,XX".into());
+        m.set_key(LATENCY, "500".into());
         let keys: Vec<usize> = m.field_errors().iter().map(|e| e.0).collect();
-        assert_eq!(keys, vec![1, 3, 4]);
-        m.set_key(1, "9.1.6".into());
-        m.set_key(3, "400".into());
-        m.reset_key(4);
+        assert_eq!(keys, vec![VIRTUAL, LATENCY, HRTF]);
+        m.set_key(VIRTUAL, "SL,SR".into());
+        m.set_key(LATENCY, "400".into());
+        m.reset_key(HRTF);
         assert!(m.field_errors().is_empty());
     }
 }

@@ -569,15 +569,6 @@ def clean(x):
 
 
 # ---------------------------------------------------------------- speakers mode (M5)
-TARGET_LAYOUTS = {
-    "5.1": "FL,FR,FC,LFE,SL,SR",
-    "7.1": "FL,FR,FC,LFE,SL,SR,RL,RR",
-    "5.1.2": "FL,FR,FC,LFE,SL,SR,TFL,TFR",
-    "5.1.4": "FL,FR,FC,LFE,SL,SR,TFL,TFR,TRL,TRR",
-    "7.1.2": "FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR",
-    "7.1.4": "FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR,TRL,TRR",
-    "9.1.6": "FL,FR,FC,LFE,SL,SR,RL,RR,FLW,FRW,TFL,TFR,TSL,TSR,TRL,TRR",
-}
 ELEVATED_REACH = 60.0
 PAIR_TOL = 0.5
 
@@ -595,12 +586,13 @@ def _in_wide_gap(ring, az):
     return False
 
 
-def virtual_speakers(device_positions, angles, target="7.1.4", virtual="auto"):
+def virtual_speakers(device_positions, angles, virtual="auto"):
     """Speakers mode: (virtual position names in enum order, their (left, right)
-    real pair, targets dropped for want of a pair). As virt.rs."""
+    real pair, targets dropped for want of a pair). As virt.rs. The targets are
+    the Master's own positions: there is no target layout (user, 2026-12-07)."""
     real = [n for n, _ in speaker_set(device_positions, angles)]
     d = lambda p: tuple(angles.get(p, POS[p]))
-    names = [x.strip() for x in TARGET_LAYOUTS.get(target.strip(), target).split(",") if x.strip()]
+    names = list(NAMES)
     if virtual.strip() == "auto":
         ring = [d(r)[0] for r in real if abs(d(r)[1]) < RING_EL]
         virt = []

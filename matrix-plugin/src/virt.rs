@@ -1,9 +1,11 @@
-//! Speakers mode (M5): which directions of the target layout become virtual
+//! Speakers mode (M5): which of the Master's positions become virtual
 //! speakers, and which pair of real speakers renders each one. Design-time only.
 //! `generate.py`'s `virtual_speakers` is the same procedure (test reference).
 //!
-//! - Targets: the positions of the `target` layout (a name below or a comma
-//!   list of position names), without LFE and without positions the device has.
+//! - Targets: every position of the Master (there is no target layout: user,
+//!   2026-12-07), without LFE and without positions the device has. A target
+//!   no real speaker covers becomes virtual; its feed is silent, and costs no
+//!   filter work, while nothing plays on the positions it carries.
 //! - Rules (`virtual = auto`): a horizontal target (|el| <= FLAT_EL) becomes
 //!   virtual when it lies in a gap wider than MAX_GAP between the device's ring
 //!   speakers (|el| < RING_EL), or there are none; an elevated target when no
@@ -25,31 +27,12 @@ pub const ELEVATED_REACH: f64 = 60.0;
 /// Tolerance (degrees) for two speakers to form a symmetric pair.
 pub const PAIR_TOL: f64 = 0.5;
 
-/// Named target layouts (PipeWire position names).
-pub const LAYOUTS: [(&str, &str); 7] = [
-    ("5.1", "FL,FR,FC,LFE,SL,SR"),
-    ("7.1", "FL,FR,FC,LFE,SL,SR,RL,RR"),
-    ("5.1.2", "FL,FR,FC,LFE,SL,SR,TFL,TFR"),
-    ("5.1.4", "FL,FR,FC,LFE,SL,SR,TFL,TFR,TRL,TRR"),
-    ("7.1.2", "FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR"),
-    ("7.1.4", "FL,FR,FC,LFE,SL,SR,RL,RR,TFL,TFR,TRL,TRR"),
-    ("9.1.6", "FL,FR,FC,LFE,SL,SR,RL,RR,FLW,FRW,TFL,TFR,TSL,TSR,TRL,TRR"),
-];
-
 fn position_list(s: &str) -> Result<Vec<usize>, String> {
     s.split(',')
         .map(str::trim)
         .filter(|x| !x.is_empty())
         .map(|n| crate::config::position_index(n).ok_or_else(|| format!("unknown position {n:?}")))
         .collect()
-}
-
-/// The target layout's positions.
-pub fn target_positions(target: &str) -> Result<Vec<usize>, String> {
-    match LAYOUTS.iter().find(|(name, _)| *name == target.trim()) {
-        Some((_, list)) => position_list(list),
-        None => position_list(target).map_err(|e| format!("target {target:?}: {e}")),
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,8 +75,7 @@ pub fn choose(cfg: &Config) -> Result<Virtualization, String> {
     let mut virt: Vec<usize> = match cfg.virtual_.trim() {
         "auto" => {
             let ring: Vec<f64> = real.iter().map(|&i| dir(i)).filter(|d| d.1.abs() < RING_EL).map(|d| d.0).collect();
-            target_positions(&cfg.target)?
-                .into_iter()
+            (0..N_POS)
                 .filter(|&t| !IS_LFE[t] && !has(t) && !real.contains(&t))
                 .filter(|&t| {
                     let (az, el) = dir(t);
@@ -168,13 +150,22 @@ mod tests {
 
     #[test]
     fn rules_follow_the_layout() {
-        assert_eq!(virt_names(&cfg("FL,FR", "")), "SL,SR,RL,RR,TFL,TFR,TRL,TRR");
-        assert_eq!(virt_names(&cfg("FL,FR,FC,LFE,SL,SR", "")), "RL,RR,TFL,TFR,TRL,TRR");
-        assert_eq!(virt_names(&cfg("FL,FR,FC,LFE,RL,RR,SL,SR", "")), "TFL,TFR,TRL,TRR");
-        assert_eq!(virt_names(&cfg("FL,FR,FC,LFE,RL,RR,SL,SR,TFL,TFR,TRL,TRR", "")), "");
+        // There is no target layout (user, 2026-12-07): the candidates are the
+        // Master's positions themselves, without LFE and the device's own.
+        assert_eq!(
+            virt_names(&cfg("FL,FR", "")),
+            "SL,SR,RC,RL,RR,TC,TFL,TFC,TFR,TRL,TRC,TRR,RLC,RRC,FLW,FRW,FLH,FCH,FRH,TFLC,TFRC,TSL,TSR,BC,BLC,BRC"
+        );
+        assert_eq!(
+            virt_names(&cfg("FL,FR,FC,LFE,SL,SR", "")),
+            "RC,RL,RR,TC,TFL,TFC,TFR,TRL,TRC,TRR,RLC,RRC,FLH,FCH,FRH,TFLC,TFRC,TSL,TSR,BC,BLC,BRC"
+        );
+        assert_eq!(
+            virt_names(&cfg("FL,FR,FC,LFE,RL,RR,SL,SR", "")),
+            "RC,TC,TFL,TFC,TFR,TRL,TRC,TRR,RLC,RRC,FLH,FCH,FRH,TFLC,TFRC,TSL,TSR,BC,BLC,BRC"
+        );
         assert_eq!(virt_names(&cfg("FL,FR", "virtual = none")), "");
         assert_eq!(virt_names(&cfg("FL,FR", "virtual = SL,SR")), "SL,SR");
-        assert_eq!(virt_names(&cfg("FL,FR", "target = 5.1")), "SL,SR");
     }
 
     #[test]

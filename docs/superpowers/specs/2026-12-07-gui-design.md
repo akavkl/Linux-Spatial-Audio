@@ -27,7 +27,7 @@ Live: the X4 on its stereo profile, speakers mode chosen by auto, serial 58. All
   - the mode override (auto / headphones / speakers / passthrough);
   - `[global]` vs per-device sections, including devices that aren't connected;
   - speaker angle overrides.
-- **Every setting is in the GUI:** mode, angles, distances, levels, target, virtual, latency, HRTF, LFE gain, object min/max distance, Master Objects, live status. The hidden `test_*` settings are not shown.
+- **Every setting is in the GUI:** mode, angles, distances, levels, virtual, latency, HRTF, LFE gain, object min/max distance, Master Objects, live status. The hidden `test_*` settings are not shown.
 - **3D view:** only the device's real speakers, for calibration.
   - It is drawn by projecting on the CPU and painting with egui's painter, which egui-wgpu rasterises on the GPU.
   - Speakers move freely in 3D, and exact values can be typed.
@@ -98,7 +98,7 @@ Dependencies:
   - The inotify file descriptor is an IO source on the same loop, and timeouts are loop timers, so file and graph events arrive in one place, without polling.
   - The GUI runs the loop on one background thread: commands go in through a `pipewire::channel`, a snapshot with a generation counter comes out, plus a wake callback (`request_repaint`). The command runs the same code in the foreground.
   - A lost connection (the core's error event) marks the graph disconnected and is retried every 2 s. Each poke from the GUI is acknowledged, so the GUI can show the "isn't reachable" note as the command does.
-- `cli`: every command of the Python one: status, mode, latency, hrtf, angles, virtual, target, distance, level, object.
+- `cli`: every command of the Python one: status, mode, latency, hrtf, angles, virtual, distance, level, object. `target` was removed with the target layout itself (user, 2026-12-07: "there should be no target layout"): speakers mode's virtual speakers come from the Master's own positions.
 - `gui`: the eframe app, app id `spatial-audio`.
 
 ### GUI
@@ -109,7 +109,6 @@ Dependencies:
   - a result line: waiting / applied / re-activated the Master (short gap) / plugin error, with the running plugin keeping its previous design / nothing is playing, checked when playback starts / not confirmed within 15 s / dropped unreadable items.
 - **Settings panel (scope):**
   - mode, shown with the effective mode (e.g. "auto → speakers (detected)");
-  - target (layouts or a custom list);
   - virtual (auto / none / positions);
   - latency ms;
   - HRTF path + Browse (the file must exist);

@@ -858,7 +858,7 @@ mod tests {
     }
 
     fn spk(device: &str) -> Config {
-        with(ATMOS, "mode = speakers\ntarget = 7.1.4", device)
+        with(ATMOS, "mode = speakers\nvirtual = none", device)
     }
 
     #[test]
@@ -929,7 +929,7 @@ mod tests {
     #[test]
     fn folded_lfe_follows_its_speakers() {
         // A device without LFE: LFE folds into FL/FR at -6 dB each; FL's row is scaled by FL's gain.
-        let c = with("FL,FR,FC,SL,SR,RL,RR,TFL,TFR,TRL,TRR", "mode = speakers\ntarget = 7.1.4", "distances = FL:2, FR:3");
+        let c = with("FL,FR,FC,SL,SR,RL,RR,TFL,TFR,TRL,TRR", "mode = speakers\nvirtual = none", "distances = FL:2, FR:3");
         let d = get(Kind::Master, &c, 48000, false).unwrap();
         let lfe = position_index("LFE").unwrap();
         assert_eq!(d.gains[lfe], (0.5f64 * 2.0 / 3.0) as f32); // FL row

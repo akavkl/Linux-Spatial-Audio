@@ -251,7 +251,8 @@ fn speakers(d: &PathBuf) {
     let rate = RATE as f64;
     let tau = ctc::tau_samples(rate);
     let v = virt::choose(&cfg).unwrap();
-    assert_eq!(virt::names(&v.virt), "SL,SR,RL,RR,TFL,TFR,TRL,TRR");
+    // Every Master position the desk pair can't cover (no target layout).
+    assert_eq!(virt::names(&v.virt), "SL,SR,RC,RL,RR,TC,TFL,TFC,TFR,TRL,TRC,TRR,RLC,RRC,FLW,FRW,FLH,FCH,FRH,TFLC,TFRC,TSL,TSR,BC,BLC,BRC");
     let mut m = Plugin::new("master");
     assert_eq!(m.latency(), tau as f32);
     wait_for(&mut m, d, "master", "crosstalk cancellation");

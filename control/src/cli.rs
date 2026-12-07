@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use crate::apply::{MSG_NOTHING, MSG_REACTIVATE, MSG_TIMEOUT, MSG_UNREACHABLE, Outcome, Settle, TIMEOUT};
 use crate::fmt::{g, repr};
 use crate::ini::{Edit, Settings, write_edits};
-use crate::layouts::LAYOUTS;
 use crate::lists::{merge_items, number, parse_items, position_list};
 use crate::positions::NAMES;
 use crate::pw::{OBJ_CONTROLS, ObjValues, Session};
@@ -39,10 +38,7 @@ usage:
       speakers. "standard" clears the overrides.
   spatial-audio virtual [auto | none | NAME,...] [--device NAME | --global]
       Speakers mode: which directions become virtual speakers (auto: the
-      target layout's directions the device can't cover).
-  spatial-audio target [LAYOUT | NAME,...] [--device NAME | --global]
-      The layout speakers mode completes with virtual speakers (default
-      7.1.4; also 5.1, 7.1, 5.1.2, 5.1.4, 7.1.2, 9.1.6, or a list).
+      Master's positions the device's speakers can't cover).
   spatial-audio distance [NAME:M,... | standard] [--device NAME]
       Speakers mode: each speaker's distance from the listener in metres
       (0.2 or more), e.g. FL:2.4,FR:2.6,LFE:3.1. Closer speakers are delayed
@@ -53,7 +49,7 @@ usage:
       Speakers mode: a level trim per speaker in dB, from 0 to -20, e.g.
       SL:-3. Sets the speakers named and keeps the others; "standard" clears
       the list. Per device only (no --global).
-  Without a value: show the setting. Default target: the device the Master
+  Without a value: show the setting. Default device: the one the Master
   plays into now.
   spatial-audio object N [X Y Z] [--gain G] [--ramp MS] [--distance on|off]
       Master Objects, object N (1-64): position in metres, listener-relative
@@ -538,10 +534,6 @@ pub fn run(args: &[String], paths: &Paths, live: &mut dyn Live, io: &mut Io) -> 
         "hrtf" => c.hrtf(rest),
         "angles" => c.angles(rest),
         "virtual" => c.list_setting(rest, "virtual", "auto", &["auto", "none"]),
-        "target" => {
-            let names: Vec<&str> = LAYOUTS.iter().map(|(n, _)| *n).collect();
-            c.list_setting(rest, "target", "7.1.4", &names)
-        }
         "distance" => c.items(rest, "distances", "distance", MIN_DISTANCE_M, f64::INFINITY),
         "level" => c.items(rest, "levels", "level", MIN_LEVEL_DB, 0.0),
         "object" => c.object(rest),
