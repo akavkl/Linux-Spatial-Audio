@@ -1,0 +1,667 @@
+//! The window: scope bar, tabs, Apply / Discard and the settle feedback.
+//! `App::show` draws everything; `eframe` only calls it.
+
+use std::time::Instant;
+
+use eframe::egui;
+
+use crate::apply::{MSG_NOTHING, MSG_REACTIVATE, MSG_TIMEOUT, MSG_UNREACHABLE, Outcome, Settle, TIMEOUT};
+use crate::cli::status_text;
+use crate::devtype::device_type;
+use crate::gui::gpu::{self, GpuEntry};
+use crate::gui::model::{Model, Scope, active_text};
+use crate::gui::{settings_panel, status_tab};
+use crate::ini::{Settings, write_edits};
+use crate::pw::{Cmd, Graph};
+use crate::state::{Kv, Paths, read_statuses};
+use crate::watch::{ACTIVE, SETTINGS};
+
+/// The PipeWire thread as the window sees it (a stand-in in the tests).
+pub trait Backend {
+    /// Cheap: the window takes a `snapshot` only when this changed.
+    fn generation(&self) -> u64;
+    fn snapshot(&self) -> (u64, Graph);
+    /// The `watch` bits of the files changed since the last call.
+    fn take_files(&self) -> u8;
+    fn poked(&self) -> Option<(u64, bool)>;
+    fn send(&self, cmd: Cmd);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Settings,
+    Speakers,
+    Objects,
+    Status,
+}
+
+/// The answer to "apply the held edits before switching?".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Apply,
+    Discard,
+    Cancel,
+}
+
+/// A change written and poked, waiting for the plugins.
+struct Waiting {
+    id: u64,
+    before: u64,
+    running: u8,
+    settle: Option<(Settle, Instant)>,
+    /// Lines shown before the outcome ("dropped unreadable item ...").
+    lines: Vec<String>,
+}
+
+pub struct App {
+    backend: Box<dyn Backend>,
+    paths: Paths,
+    gpus: Vec<GpuEntry>,
+    generation: u64,
+    graph: Graph,
+    active: Kv,
+    settings_text: String,
+    model: Model,
+    tab: Tab,
+    pending: Option<Scope>,
+    waiting: Option<Waiting>,
+    poke_id: u64,
+    result: String,
+    status: String,
+    show_prefs: bool,
+    pref_note: String,
+    /// Text being typed into the text fields, per settings key.
+    bufs: [String; 8],
+}
+
+impl App {
+    pub fn new(backend: Box<dyn Backend>, paths: Paths, gpus: Vec<GpuEntry>) -> App {
+        let (generation, graph) = backend.snapshot();
+        let active = Kv::read(&paths.active);
+        let settings_text = std::fs::read_to_string(&paths.settings).unwrap_or_default();
+        let mut app = App {
+            backend,
+            paths,
+            gpus,
+            generation,
+            graph,
+            active,
+            settings_text,
+            model: Model::load(Scope::Global, "", None),
+            tab: Tab::Settings,
+            pending: None,
+            waiting: None,
+            poke_id: 0,
+            result: String::new(),
+            status: String::new(),
+            show_prefs: false,
+            pref_note: String::new(),
+            bufs: Default::default(),
+        };
+        let start = match app.active.get("device") {
+            Some(d) if !d.is_empty() => Scope::Device(d.to_string()),
+            _ => Scope::Global,
+        };
+        app.switch(start);
+        app.refresh_status();
+        app
+    }
+
+    /// The device facts the plugin would read for `scope`: the active file for
+    /// the Master's device, PipeWire's facts for another connected sink.
+    fn active_for(&self, scope: &Scope) -> Option<String> {
+        let Scope::Device(d) = scope else { return None };
+        if self.active.get("device") == Some(d.as_str()) {
+            return std::fs::read_to_string(&self.paths.active).ok();
+        }
+        let sink = self.graph.sinks.iter().find(|s| &s.name == d)?;
+        Some(active_text(d, &sink.positions, device_type(sink, &self.graph.devices)))
+    }
+
+    fn switch(&mut self, scope: Scope) {
+        let active = self.active_for(&scope);
+        self.model = Model::load(scope, &self.settings_text, active.as_deref());
+        self.pending = None;
+        if self.tab == Tab::Speakers && !self.has_layout() {
+            self.tab = Tab::Settings;
+        }
+    }
+
+    /// A connected device: the Speakers tab is there.
+    pub fn has_layout(&self) -> bool {
+        self.model.active().is_some()
+    }
+
+    fn refresh_status(&mut self) {
+        self.status = status_text(&self.paths, &Settings::parse(&self.settings_text));
+    }
+
+    /// New graph facts and changed files since the last frame.
+    fn refresh(&mut self) {
+        let mut facts = false;
+        if self.backend.generation() != self.generation {
+            (self.generation, self.graph) = self.backend.snapshot();
+            facts = true;
+        }
+        let files = self.backend.take_files();
+        if files & SETTINGS != 0 {
+            self.settings_text = std::fs::read_to_string(&self.paths.settings).unwrap_or_default();
+            self.model.reload(&self.settings_text);
+        }
+        if files & ACTIVE != 0 {
+            self.active = Kv::read(&self.paths.active);
+            facts = true;
+        }
+        if facts {
+            let active = self.active_for(&self.model.scope);
+            if active.as_deref() != self.model.active() {
+                self.model.set_active(active.as_deref());
+            }
+        }
+        if files != 0 {
+            self.refresh_status();
+        }
+    }
+
+    /// The settle machine, one step per frame while a change is waiting.
+    fn progress(&mut self, ctx: &egui::Context) {
+        let Some(w) = &mut self.waiting else { return };
+        if w.settle.is_none() {
+            match self.backend.poked() {
+                Some((id, true)) if id == w.id => w.settle = Some((Settle::new(w.before, Some(w.running)), Instant::now())),
+                Some((id, false)) if id == w.id => {
+                    w.lines.push(MSG_UNREACHABLE.into());
+                    self.result = w.lines.join("\n");
+                    self.waiting = None;
+                    return;
+                }
+                _ => return,
+            }
+        }
+        let Some((settle, start)) = w.settle else { return };
+        let outcome = settle.step(Kv::read(&self.paths.active).serial(), &read_statuses(&self.paths), start.elapsed());
+        let mut lines = std::mem::take(&mut w.lines);
+        match outcome {
+            Outcome::Wait => {
+                w.lines = lines;
+                ctx.request_repaint_after(TIMEOUT.saturating_sub(start.elapsed()));
+                return;
+            }
+            Outcome::NothingPlaying => lines.push(MSG_NOTHING.into()),
+            Outcome::TimedOut => lines.push(MSG_TIMEOUT.into()),
+            Outcome::Done { reactivate, errors } => {
+                if reactivate {
+                    self.backend.send(Cmd::Reactivate);
+                    lines.push(MSG_REACTIVATE.into());
+                }
+                if errors.is_empty() {
+                    lines.push("applied".into());
+                } else {
+                    lines.extend(errors.iter().map(|e| format!("error: {e} (the plugin keeps rendering as before)")));
+                }
+            }
+        }
+        self.result = lines.join("\n");
+        self.waiting = None;
+    }
+
+    /// Writes the held edits in one atomic write, pokes once, waits.
+    pub fn apply(&mut self) {
+        if !self.model.field_errors().is_empty() {
+            self.result = "fix the marked fields first".into();
+            return;
+        }
+        let (edits, dropped) = self.model.edits();
+        if edits.is_empty() {
+            return;
+        }
+        let before = Kv::read(&self.paths.active).serial();
+        if let Err(e) = write_edits(&self.paths.settings, &edits) {
+            self.result = format!("cannot write {}: {e}", self.paths.settings.display());
+            return;
+        }
+        self.settings_text = std::fs::read_to_string(&self.paths.settings).unwrap_or_default();
+        self.model.discard();
+        self.model.reload(&self.settings_text);
+        self.refresh_status();
+        let lines: Vec<String> = dropped.iter().map(|d| format!("dropped unreadable item {d}")).collect();
+        if !self.graph.connected || !self.graph.metadata {
+            let mut lines = lines;
+            lines.push(MSG_UNREACHABLE.into());
+            self.result = lines.join("\n");
+            self.waiting = None;
+            return;
+        }
+        self.poke_id += 1;
+        self.backend.send(Cmd::Poke { id: self.poke_id });
+        self.waiting = Some(Waiting { id: self.poke_id, before, running: self.graph.master_running, settle: None, lines });
+        self.result = "waiting for the plugins…".into();
+    }
+
+    pub fn discard(&mut self) {
+        self.model.discard();
+    }
+
+    pub fn result_line(&self) -> &str {
+        &self.result
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    pub fn model_mut(&mut self) -> &mut Model {
+        &mut self.model
+    }
+
+    pub fn scope(&self) -> &Scope {
+        &self.model.scope
+    }
+
+    /// Switch scope; with held edits, ask first (see `pending_scope`, `resolve`).
+    pub fn request_scope(&mut self, s: Scope) {
+        if &s == self.scope() {
+            return;
+        }
+        if self.model.has_edits() {
+            self.pending = Some(s);
+        } else {
+            self.switch(s);
+        }
+    }
+
+    pub fn pending_scope(&self) -> Option<&Scope> {
+        self.pending.as_ref()
+    }
+
+    pub fn resolve(&mut self, c: Choice) {
+        let Some(s) = self.pending.take() else { return };
+        match c {
+            Choice::Apply => {
+                self.apply();
+                self.switch(s);
+            }
+            Choice::Discard => {
+                self.model.discard();
+                self.switch(s);
+            }
+            Choice::Cancel => {}
+        }
+    }
+
+    pub fn set_tab(&mut self, t: Tab) {
+        self.tab = if t == Tab::Speakers && !self.has_layout() { Tab::Settings } else { t };
+    }
+
+    /// The scope list: (scope, label).
+    pub fn scopes(&self) -> Vec<(Scope, String)> {
+        let master = self.active.get("device").unwrap_or("");
+        let mut out = vec![(Scope::Global, "Global".to_string())];
+        for s in &self.graph.sinks {
+            let mark = if s.name == master { "  ▶ Master" } else { "" };
+            let label = if s.description.is_empty() { s.name.clone() } else { s.description.clone() };
+            out.push((Scope::Device(s.name.clone()), format!("{label}{mark}")));
+        }
+        let settings = Settings::parse(&self.settings_text);
+        for d in settings.device_names() {
+            if !self.graph.sinks.iter().any(|s| s.name == d) {
+                out.push((Scope::Device(d.to_string()), format!("{d} (not connected)")));
+            }
+        }
+        out
+    }
+
+    /// Draws the whole window.
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        self.refresh();
+        self.progress(ui.ctx());
+        egui::Panel::top("bar").show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("result").show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.label(if self.result.is_empty() { "—" } else { self.result.as_str() });
+            ui.add_space(2.0);
+        });
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Settings => settings_panel::show(ui, &mut self.model, &mut self.bufs),
+            Tab::Speakers => {
+                ui.label("Speaker calibration comes with milestone 4.");
+            }
+            Tab::Objects => {
+                ui.label("Master Objects comes with milestone 5.");
+            }
+            Tab::Status => status_tab::show(ui, &self.status),
+        });
+        self.scope_question(ui.ctx());
+        self.preferences(ui.ctx());
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let scopes = self.scopes();
+            let current = scopes.iter().find(|(s, _)| s == self.scope()).map(|(_, l)| l.clone()).unwrap_or_default();
+            let mut chosen = None;
+            egui::ComboBox::from_id_salt("scope").width(340.0).selected_text(current).show_ui(ui, |ui| {
+                for (s, l) in &scopes {
+                    if ui.selectable_label(s == self.scope(), l).clicked() {
+                        chosen = Some(s.clone());
+                    }
+                }
+            });
+            if let Some(s) = chosen {
+                self.request_scope(s);
+            }
+            ui.separator();
+            for (t, name) in [(Tab::Settings, "Settings"), (Tab::Speakers, "Speakers"), (Tab::Objects, "Objects"), (Tab::Status, "Status")] {
+                let enabled = t != Tab::Speakers || self.has_layout();
+                if ui.add_enabled(enabled, egui::Button::selectable(self.tab == t, name)).clicked() {
+                    self.set_tab(t);
+                }
+            }
+            ui.separator();
+            let can_apply = self.model.has_edits() && self.model.field_errors().is_empty();
+            if ui.add_enabled(can_apply, egui::Button::new("Apply")).clicked() {
+                self.apply();
+            }
+            if ui.add_enabled(self.model.has_edits(), egui::Button::new("Discard")).clicked() {
+                self.discard();
+            }
+            if !self.graph.connected {
+                ui.colored_label(ui.visuals().warn_fg_color, "PipeWire not connected");
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Preferences").clicked() {
+                    self.show_prefs = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    fn scope_question(&mut self, ctx: &egui::Context) {
+        if self.pending.is_none() {
+            return;
+        }
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("scope-question")).show(ctx, |ui| {
+            ui.label("Apply the held edits before switching?");
+            ui.horizontal(|ui| {
+                if ui.button("Apply").clicked() {
+                    choice = Some(Choice::Apply);
+                }
+                if ui.button("Discard").clicked() {
+                    choice = Some(Choice::Discard);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(Choice::Cancel);
+                }
+            });
+        });
+        if let Some(c) = choice {
+            self.resolve(c);
+        }
+    }
+
+    fn preferences(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_prefs;
+        egui::Window::new("Preferences").open(&mut open).resizable(false).show(ctx, |ui| {
+            ui.strong("GPU");
+            if self.gpus.is_empty() {
+                ui.label("No adapter list (the window is not drawn through wgpu).");
+            }
+            let path = self.paths.settings.with_file_name("gui.ini");
+            let saved = gpu::load_pref(&path);
+            for g in &self.gpus {
+                let chosen = saved.as_ref().map_or(g.in_use, |k| *k == g.key);
+                let mark = if g.in_use { " (in use)" } else { "" };
+                if ui.radio(chosen, format!("{} — {}, {}{mark}", g.name, g.kind, g.key.backend)).clicked() {
+                    self.pref_note = match gpu::save_pref(&path, &g.key) {
+                        Ok(()) => "applies at the next start".into(),
+                        Err(e) => format!("cannot write {}: {e}", path.display()),
+                    };
+                }
+            }
+            if !self.pref_note.is_empty() {
+                ui.label(&self.pref_note);
+            }
+        });
+        self.show_prefs = open;
+    }
+}
+
+impl Backend for crate::pw::Service {
+    fn generation(&self) -> u64 {
+        self.shared().lock().unwrap().generation
+    }
+    fn snapshot(&self) -> (u64, Graph) {
+        let sh = self.shared();
+        let s = sh.lock().unwrap();
+        (s.generation, s.graph.clone())
+    }
+    fn take_files(&self) -> u8 {
+        std::mem::take(&mut self.shared().lock().unwrap().files)
+    }
+    fn poked(&self) -> Option<(u64, bool)> {
+        self.shared().lock().unwrap().poked
+    }
+    fn send(&self, cmd: Cmd) {
+        crate::pw::Service::send(self, cmd)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::pw::{Shared, Sink};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Stub(pub(crate) Arc<Mutex<(Shared, Vec<Cmd>)>>);
+
+    impl Backend for Stub {
+        fn generation(&self) -> u64 {
+            self.0.lock().unwrap().0.generation
+        }
+        fn snapshot(&self) -> (u64, Graph) {
+            let s = self.0.lock().unwrap();
+            (s.0.generation, s.0.graph.clone())
+        }
+        fn take_files(&self) -> u8 {
+            std::mem::take(&mut self.0.lock().unwrap().0.files)
+        }
+        fn poked(&self) -> Option<(u64, bool)> {
+            self.0.lock().unwrap().0.poked
+        }
+        fn send(&self, cmd: Cmd) {
+            self.0.lock().unwrap().1.push(cmd);
+        }
+    }
+
+    impl Stub {
+        pub(crate) fn sent(&self) -> Vec<Cmd> {
+            self.0.lock().unwrap().1.clone()
+        }
+        pub(crate) fn with(&self, f: impl FnOnce(&mut Shared)) {
+            let mut s = self.0.lock().unwrap();
+            f(&mut s.0);
+            s.0.generation += 1;
+        }
+    }
+
+    pub(crate) const X4: &str = "alsa_output.x4";
+
+    pub(crate) struct Env {
+        pub(crate) root: PathBuf,
+        pub(crate) paths: Paths,
+        pub(crate) stub: Stub,
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// Private files with the X4 active (FL,FR, speakers) and connected.
+    pub(crate) fn env(name: &str) -> Env {
+        let root = std::env::temp_dir().join(format!("sa-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("run/spatial-audio")).unwrap();
+        let paths = Paths { settings: root.join("settings.ini"), active: root.join("active"), status_dir: root.join("run/spatial-audio") };
+        std::fs::write(&paths.active, format!("[spatial-audio-active]\nserial=5\ndevice={X4}\npositions=FL,FR\ntype=speakers\n")).unwrap();
+        std::fs::write(&paths.settings, "[global]\nmode = auto\n").unwrap();
+        let stub = Stub::default();
+        stub.with(|s| {
+            s.graph.connected = true;
+            s.graph.metadata = true;
+            s.graph.master_running = 0b001;
+            s.graph.sinks = vec![
+                Sink { id: 1, name: X4.into(), description: "Sound Blaster X4".into(), positions: "FL,FR".into(), ..Sink::default() },
+                Sink { id: 2, name: "hdmi".into(), description: "HDMI".into(), positions: "FL,FR".into(), ..Sink::default() },
+            ];
+        });
+        Env { root, paths, stub }
+    }
+
+    pub(crate) fn frame(app: &mut App, ctx: &egui::Context) {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+        // Headless: nothing uploads the textures, so drop their deltas.
+        ctx.run_ui(input, |ui| app.show(ui)).textures_delta.clear();
+    }
+
+    fn app(e: &Env) -> App {
+        App::new(Box::new(e.stub.clone()), e.paths.clone(), vec![])
+    }
+
+    #[test]
+    fn starts_on_the_masters_device() {
+        let e = env("start");
+        let a = app(&e);
+        assert_eq!(a.scope(), &Scope::Device(X4.into()));
+        let labels: Vec<String> = a.scopes().into_iter().map(|(_, l)| l).collect();
+        assert_eq!(labels[0], "Global");
+        assert!(labels.iter().any(|l| l.contains("Sound Blaster X4") && l.contains("Master")), "{labels:?}");
+    }
+
+    #[test]
+    fn every_tab_and_scope_renders() {
+        let e = env("render");
+        std::fs::write(&e.paths.settings, "[global]\nmode = auto\n\n[device \"offline\"]\nmode = headphones\n").unwrap();
+        let mut a = app(&e);
+        let ctx = egui::Context::default();
+        let scopes: Vec<Scope> = a.scopes().into_iter().map(|(s, _)| s).collect();
+        assert!(scopes.contains(&Scope::Device("offline".into())), "devices only in settings are listed");
+        for s in scopes {
+            a.request_scope(s);
+            for t in [Tab::Settings, Tab::Speakers, Tab::Objects, Tab::Status] {
+                a.set_tab(t);
+                frame(&mut a, &ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_writes_one_atomic_edit_and_pokes_once() {
+        let e = env("apply");
+        let mut a = app(&e);
+        a.model_mut().set_key(3, "10".into());
+        a.model_mut().set_key(0, "headphones".into());
+        a.apply();
+        let text = std::fs::read_to_string(&e.paths.settings).unwrap();
+        assert!(text.contains(&format!("[device \"{X4}\"]\nmode = headphones\nlatency_ms = 10\n")), "{text}");
+        assert_eq!(e.stub.sent(), vec![Cmd::Poke { id: 1 }]);
+        assert!(!a.model().has_edits(), "the held edits are now the file's");
+    }
+
+    #[test]
+    fn settle_reactivates_then_reports() {
+        let e = env("settle");
+        let mut a = app(&e);
+        let ctx = egui::Context::default();
+        a.model_mut().set_key(3, "10".into());
+        a.apply();
+        frame(&mut a, &ctx);
+        // The script acknowledged the poke, bumped the serial; the plugin applied with a new latency.
+        std::fs::write(&e.paths.active, format!("serial=6\ndevice={X4}\npositions=FL,FR\ntype=speakers\n")).unwrap();
+        std::fs::write(e.paths.status(0), "serial=6\nlatency_samples=528\nreported_latency=48\n").unwrap();
+        e.stub.with(|s| {
+            s.poked = Some((1, true));
+            s.files |= crate::watch::ACTIVE | crate::watch::STATUS;
+        });
+        frame(&mut a, &ctx);
+        frame(&mut a, &ctx);
+        assert_eq!(e.stub.sent(), vec![Cmd::Poke { id: 1 }, Cmd::Reactivate]);
+        assert!(a.result_line().contains(MSG_REACTIVATE), "{}", a.result_line());
+        assert!(a.result_line().contains("applied"), "{}", a.result_line());
+    }
+
+    #[test]
+    fn settle_reports_plugin_errors() {
+        let e = env("errors");
+        let mut a = app(&e);
+        let ctx = egui::Context::default();
+        a.model_mut().set_distance(0, 2000.0);
+        a.apply();
+        std::fs::write(&e.paths.active, format!("serial=6\ndevice={X4}\n")).unwrap();
+        std::fs::write(e.paths.status(0), "serial=6\nerror=filter too long\n").unwrap();
+        e.stub.with(|s| s.poked = Some((1, true)));
+        frame(&mut a, &ctx);
+        assert!(a.result_line().contains("error: master: filter too long"), "{}", a.result_line());
+    }
+
+    #[test]
+    fn backend_disconnected_still_writes_settings() {
+        let e = env("disconnected");
+        e.stub.with(|s| s.graph.connected = false);
+        let mut a = app(&e);
+        a.model_mut().set_key(3, "7".into());
+        a.apply();
+        assert!(std::fs::read_to_string(&e.paths.settings).unwrap().contains("latency_ms = 7"));
+        assert_eq!(a.result_line(), MSG_UNREACHABLE);
+        assert!(e.stub.sent().is_empty(), "no poke sent");
+    }
+
+    #[test]
+    fn poke_nack_shows_unreachable() {
+        let e = env("nack");
+        let mut a = app(&e);
+        let ctx = egui::Context::default();
+        a.model_mut().set_key(3, "7".into());
+        a.apply();
+        e.stub.with(|s| s.poked = Some((1, false)));
+        frame(&mut a, &ctx);
+        assert_eq!(a.result_line(), MSG_UNREACHABLE);
+    }
+
+    #[test]
+    fn outside_settings_change_reloads() {
+        let e = env("outside");
+        let mut a = app(&e);
+        let ctx = egui::Context::default();
+        a.model_mut().set_key(3, "9".into());
+        std::fs::write(&e.paths.settings, format!("[global]\nmode = auto\n\n[device \"{X4}\"]\nhrtf = /x.sofa\n")).unwrap();
+        e.stub.with(|s| s.files |= SETTINGS);
+        frame(&mut a, &ctx);
+        assert_eq!(a.model().own(4).as_deref(), Some("/x.sofa"), "the new value is shown");
+        assert_eq!(a.model().own(3).as_deref(), Some("9"), "the held edit stays");
+    }
+
+    #[test]
+    fn scope_switch_with_edits_asks() {
+        let e = env("switch");
+        let mut a = app(&e);
+        a.model_mut().set_key(3, "9".into());
+        a.request_scope(Scope::Global);
+        assert_eq!(a.pending_scope(), Some(&Scope::Global));
+        assert_eq!(a.scope(), &Scope::Device(X4.into()), "not switched yet");
+        a.resolve(Choice::Cancel);
+        assert_eq!((a.pending_scope(), a.scope()), (None, &Scope::Device(X4.into())));
+        assert!(a.model().has_edits());
+        a.request_scope(Scope::Global);
+        a.resolve(Choice::Discard);
+        assert_eq!(a.scope(), &Scope::Global);
+        assert!(!a.model().has_edits());
+        assert!(!std::fs::read_to_string(&e.paths.settings).unwrap().contains("latency_ms"), "discarded, not written");
+    }
+}

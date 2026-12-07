@@ -20,3 +20,6 @@ pub mod state;
 pub mod pw;
 pub mod watch;
 pub mod cli;
+pub mod devtype;
+#[cfg(feature = "gui")]
+pub mod gui;

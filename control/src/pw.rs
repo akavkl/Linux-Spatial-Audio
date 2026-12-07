@@ -158,6 +158,28 @@ pub fn known_positions(v: &str) -> String {
         .join(",")
 }
 
+/// What the GUI asks the PipeWire thread to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cmd {
+    /// Set `spatial-audio.changed`; acknowledged in `Shared::poked` with this id.
+    Poke { id: u64 },
+    /// Set `spatial-audio.reactivate`.
+    Reactivate,
+    SetObjects(Vec<(usize, [f32; 7])>),
+}
+
+/// What the PipeWire thread publishes to the GUI.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shared {
+    /// Bumped on every graph or file change.
+    pub generation: u64,
+    pub graph: Graph,
+    /// `watch` bits of the files changed since the GUI last took them.
+    pub files: u8,
+    /// The last poke: its id, and whether it reached the script's metadata.
+    pub poked: Option<(u64, bool)>,
+}
+
 /// A pod's value, if it parses.
 fn pod_value(pod: Option<&libspa::pod::Pod>) -> Option<Value> {
     let pod = pod?;
@@ -178,8 +200,8 @@ struct Inner {
     pw_devices: BTreeMap<u32, (PwDevice, DeviceListener)>,
     /// The `master_objects` node's global id (its proxy is in `nodes`).
     objects_node: Option<u32>,
-    /// Called after every change (the GUI's wake).
-    on_change: Option<Box<dyn Fn()>>,
+    /// Called after every change with the new graph (the GUI's service).
+    on_change: Option<Box<dyn Fn(Graph)>>,
 }
 
 impl Inner {
@@ -202,7 +224,7 @@ impl Inner {
 
     fn changed(&self) {
         if let Some(f) = &self.on_change {
-            f();
+            f(self.graph());
         }
     }
 }
@@ -231,9 +253,20 @@ impl Session {
     /// Connects (honouring `PIPEWIRE_REMOTE`) and waits until the globals,
     /// the node infos, the devices' routes and the objects' Props are in.
     pub fn connect() -> Result<Session, String> {
-        static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(pipewire::init);
+        init();
         let mainloop = MainLoopRc::new(None).map_err(|e| format!("PipeWire main loop: {e}"))?;
+        let s = Session::on(&mainloop)?;
+        // Globals; then the infos and params of what was bound; then the params those asked for.
+        for _ in 0..3 {
+            s.roundtrip()?;
+        }
+        Ok(s)
+    }
+
+    /// Connects on `mainloop` without waiting: the listeners fill the graph
+    /// as the events arrive while the loop runs.
+    pub fn on(mainloop: &MainLoopRc) -> Result<Session, String> {
+        let mainloop = mainloop.clone();
         let context = ContextRc::new(&mainloop, None).map_err(|e| format!("PipeWire context: {e}"))?;
         let core = context.connect_rc(None).map_err(|e| format!("cannot connect to PipeWire: {e}"))?;
         let registry = core.get_registry_rc().map_err(|e| format!("PipeWire registry: {e}"))?;
@@ -314,7 +347,7 @@ impl Session {
                 .register()
         };
 
-        let s = Session {
+        Ok(Session {
             mainloop,
             _context: context,
             core,
@@ -322,12 +355,36 @@ impl Session {
             _listeners: (reg_listener, core_listener),
             inner,
             pending,
-        };
-        // Globals; then the infos and params of what was bound; then the params those asked for.
-        for _ in 0..3 {
-            s.roundtrip()?;
+        })
+    }
+
+    /// Called with the new graph after every change.
+    pub fn set_on_change(&self, f: Box<dyn Fn(Graph)>) {
+        self.inner.borrow_mut().on_change = Some(f);
+    }
+
+    /// Sets `key` without waiting for the server; false when the metadata is
+    /// missing or the connection is lost.
+    pub fn send_poke(&self, key: &str) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let i = self.inner.borrow();
+        match (&i.metadata, i.connected) {
+            (Some(m), true) => {
+                m.set_property(0, key, None, Some(&now.to_string()));
+                true
+            }
+            _ => false,
         }
-        Ok(s)
+    }
+
+    /// Sends the objects' controls without waiting for the server.
+    pub fn send_objects(&self, changes: &[(usize, [f32; 7])]) -> Result<(), String> {
+        let bytes = props_pod(changes);
+        let i = self.inner.borrow();
+        let node = i.objects_node.and_then(|id| i.nodes.get(&id)).map(|(n, _)| n).ok_or("no master_objects node")?;
+        let pod = libspa::pod::Pod::from_bytes(&bytes).ok_or("cannot build the Props param")?;
+        node.set_param(libspa::param::ParamType::Props, 0, pod);
+        Ok(())
     }
 
     /// Runs the loop until the server answered everything sent so far.
@@ -360,24 +417,12 @@ impl Session {
     /// time, as `pw-metadata` did. False when the metadata is missing or the
     /// server did not answer.
     pub fn poke(&self, key: &str) -> bool {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-        {
-            let i = self.inner.borrow();
-            let Some(m) = &i.metadata else { return false };
-            m.set_property(0, key, None, Some(&now.to_string()));
-        }
-        self.roundtrip().is_ok()
+        self.send_poke(key) && self.roundtrip().is_ok()
     }
 
     /// Sends the objects' controls as one Props param to `master_objects`.
     pub fn set_objects(&self, changes: &[(usize, [f32; 7])]) -> Result<(), String> {
-        let bytes = props_pod(changes);
-        {
-            let i = self.inner.borrow();
-            let node = i.objects_node.and_then(|id| i.nodes.get(&id)).map(|(n, _)| n).ok_or("no master_objects node")?;
-            let pod = libspa::pod::Pod::from_bytes(&bytes).ok_or("cannot build the Props param")?;
-            node.set_param(libspa::param::ParamType::Props, 0, pod);
-        }
+        self.send_objects(changes)?;
         self.roundtrip()
     }
 
@@ -405,6 +450,130 @@ impl Session {
         self.mainloop.run();
         if ready.get() { watcher.drain() } else { 0 }
     }
+}
+
+fn init() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(pipewire::init);
+}
+
+// ---------------------------------------------------------------- service (the GUI's thread)
+
+use std::sync::{Arc, Mutex};
+
+/// The GUI's PipeWire thread: commands in, `Shared` out.
+pub struct Service {
+    shared: Arc<Mutex<Shared>>,
+    tx: pipewire::channel::Sender<Cmd>,
+}
+
+impl Service {
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+    }
+
+    pub fn shared(&self) -> Arc<Mutex<Shared>> {
+        self.shared.clone()
+    }
+}
+
+/// Starts the GUI's PipeWire thread: one loop with the session's listeners,
+/// the file watcher's fd, the command channel and a reconnect timer (armed
+/// every 2 s only while PipeWire is away). `wake` runs after every change.
+pub fn serve(paths: crate::state::Paths, wake: Arc<dyn Fn() + Send + Sync>) -> Service {
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let (tx, rx) = pipewire::channel::channel::<Cmd>();
+    let sh = shared.clone();
+    std::thread::Builder::new()
+        .name("spatial-audio-pw".into())
+        .spawn(move || service_thread(paths, wake, sh, rx))
+        .expect("the PipeWire thread starts");
+    Service { shared, tx }
+}
+
+fn service_thread(paths: crate::state::Paths, wake: Arc<dyn Fn() + Send + Sync>, shared: Arc<Mutex<Shared>>, rx: pipewire::channel::Receiver<Cmd>) {
+    init();
+    let Ok(ml) = MainLoopRc::new(None) else { return };
+    // The loop lives as long as the process: its sources can be 'static.
+    let ml: &'static MainLoopRc = Box::leak(Box::new(ml));
+    let lp: &'static pipewire::loop_::Loop = ml.loop_();
+    let publish = {
+        let (sh, wake) = (shared.clone(), wake.clone());
+        Rc::new(move |f: &dyn Fn(&mut Shared)| {
+            f(&mut sh.lock().unwrap());
+            sh.lock().unwrap().generation += 1;
+            wake();
+        })
+    };
+    let session: Rc<RefCell<Option<Session>>> = Rc::new(RefCell::new(None));
+    let timer: Rc<std::cell::OnceCell<pipewire::loop_::TimerSource<'static>>> = Rc::new(std::cell::OnceCell::new());
+    let retry = |t: &Rc<std::cell::OnceCell<pipewire::loop_::TimerSource<'static>>>, on: bool| {
+        if let Some(t) = t.get() {
+            let d = on.then_some(Duration::from_secs(2));
+            t.update_timer(d, d);
+        }
+    };
+    let connect: Rc<dyn Fn()> = {
+        let (session, timer, publish) = (session.clone(), timer.clone(), publish.clone());
+        Rc::new(move || match Session::on(ml) {
+            Ok(s) => {
+                let (t, p) = (timer.clone(), publish.clone());
+                s.set_on_change(Box::new(move |g: Graph| {
+                    let lost = !g.connected;
+                    p(&|sh: &mut Shared| sh.graph = g.clone());
+                    if lost {
+                        retry(&t, true);
+                    }
+                }));
+                let g = s.graph();
+                publish(&|sh: &mut Shared| sh.graph = g.clone());
+                *session.borrow_mut() = Some(s);
+                retry(&timer, false);
+            }
+            Err(_) => {
+                publish(&|sh: &mut Shared| sh.graph = Graph::default());
+                retry(&timer, true);
+            }
+        })
+    };
+    let c = connect.clone();
+    let _ = timer.set(lp.add_timer(move |_| c()));
+    connect();
+
+    let _io = Watcher::new(&paths).ok().map(|w| {
+        let fd = w.fd();
+        let w = RefCell::new(w);
+        let p = publish.clone();
+        lp.add_io(Fd(fd), libspa::support::system::IoFlags::IN, move |_| {
+            let bits = w.borrow_mut().drain();
+            if bits != 0 {
+                p(&|sh: &mut Shared| sh.files |= bits);
+            }
+        })
+    });
+    let _rx = rx.attach(lp, {
+        let (session, publish) = (session.clone(), publish.clone());
+        move |cmd| {
+            let s = session.borrow();
+            match cmd {
+                Cmd::Poke { id } => {
+                    let ok = s.as_ref().is_some_and(|s| s.send_poke("spatial-audio.changed"));
+                    publish(&|sh: &mut Shared| sh.poked = Some((id, ok)));
+                }
+                Cmd::Reactivate => {
+                    if let Some(s) = s.as_ref() {
+                        s.send_poke("spatial-audio.reactivate");
+                    }
+                }
+                Cmd::SetObjects(changes) => {
+                    if let Some(s) = s.as_ref() {
+                        let _ = s.send_objects(&changes);
+                    }
+                }
+            }
+        }
+    });
+    ml.run();
 }
 
 fn bind_node(inner: &Rc<RefCell<Inner>>, id: u32, node: Node, master: Option<usize>, objects: bool) {
