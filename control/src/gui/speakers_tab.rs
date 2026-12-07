@@ -83,7 +83,7 @@ fn table(ui: &mut egui::Ui, model: &mut Model) {
                 }
                 ui.horizontal(|ui| {
                     let mut az = h.az[i];
-                    if ui.add(egui::DragValue::new(&mut az).range(-180.0..=360.0).speed(0.5).suffix("°")).changed() {
+                    if ui.add(egui::DragValue::new(&mut az).range(-180.0..=360.0).clamp_existing_to_range(false).speed(0.5).suffix("°")).changed() {
                         model.set_angle(i, az, h.el[i]);
                     }
                     if h.angle_item & b != 0 && ui.small_button("↺").on_hover_text("back to the global or standard direction").clicked() {
@@ -91,12 +91,12 @@ fn table(ui: &mut egui::Ui, model: &mut Model) {
                     }
                 });
                 let mut el = h.el[i];
-                if ui.add(egui::DragValue::new(&mut el).range(-90.0..=90.0).speed(0.5).suffix("°")).changed() {
+                if ui.add(egui::DragValue::new(&mut el).range(-90.0..=90.0).clamp_existing_to_range(false).speed(0.5).suffix("°")).changed() {
                     model.set_angle(i, h.az[i], el);
                 }
                 ui.horizontal(|ui| {
                     let mut d = dd[i];
-                    if ui.add(egui::DragValue::new(&mut d).range(MIN_DISTANCE_M..=1.0e6).speed(0.01).suffix(" m")).changed() {
+                    if ui.add(egui::DragValue::new(&mut d).range(MIN_DISTANCE_M..=1.0e6).clamp_existing_to_range(false).speed(0.01).suffix(" m")).changed() {
                         model.set_distance(i, d);
                     }
                     if h.dist_set & b != 0 {
@@ -109,7 +109,7 @@ fn table(ui: &mut egui::Ui, model: &mut Model) {
                 });
                 ui.horizontal(|ui| {
                     let mut l = h.level[i];
-                    if ui.add(egui::DragValue::new(&mut l).range(MIN_LEVEL_DB..=0.0).speed(0.1).suffix(" dB")).changed() {
+                    if ui.add(egui::DragValue::new(&mut l).range(MIN_LEVEL_DB..=0.0).clamp_existing_to_range(false).speed(0.1).suffix(" dB")).changed() {
                         model.set_level(i, l);
                     }
                     if h.level_set & b != 0 && ui.small_button("↺").on_hover_text("0 dB").clicked() {

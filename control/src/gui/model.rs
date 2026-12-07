@@ -131,11 +131,10 @@ impl Model {
     pub fn reload(&mut self, settings_text: &str) {
         self.base_text = settings_text.to_string();
         self.base = Settings::parse(settings_text);
-        let Some(active) = self.active.clone().filter(|_| self.device().is_some()) else {
-            self.applied = Layout::default();
-            self.held = Layout::default();
-            return;
-        };
+        // Without device facts there is no layout to read. Keep both layouts
+        // as they are: the held edits must survive the facts going (a device
+        // disconnecting, a profile switch) and coming back.
+        let Some(active) = self.active.clone().filter(|_| self.device().is_some()) else { return };
         let c = Config::from_text(&active, settings_text);
         let dev = self.device().unwrap_or_default().to_string();
         let mut l = Layout { present: c.positions, ..Layout::default() };
@@ -198,6 +197,9 @@ impl Model {
     }
 
     pub fn set_key(&mut self, k: usize, value: String) {
+        // The SOFA file as the command resolves it (`~`, relative paths):
+        // PipeWire reads it from its own working directory.
+        let value = if KEYS[k] == "hrtf" && !value.is_empty() { crate::cli::abspath(&value).to_string_lossy().to_string() } else { value };
         self.held_keys[k] = Some(Held::Set(value));
     }
 
@@ -535,6 +537,35 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("mode = headphones") && text.contains("latency_ms = 10"), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn held_edits_survive_the_device_facts_going_and_coming_back() {
+        let base = "[device \"dev\"]\ndistances = FL:2, FR:2\nangles = FR:-25\n";
+        let mut m = model(base);
+        m.set_distance(p("FL"), 3.0);
+        m.set_angle(p("FL"), 28.0, 0.0);
+        m.set_active(None);
+        m.set_active(Some(&active()));
+        let h = m.held();
+        assert_eq!((h.dist[p("FL")], h.dist[p("FR")]), (3.0, 2.0));
+        assert_eq!((h.az[p("FL")], h.az[p("FR")]), (28.0, -25.0));
+        let out = apply_edits(base, &m.edits().0);
+        assert!(out.contains("distances = FL:3, FR:2"), "{out}");
+        assert!(out.contains("angles = FL:28:0, FR:-25:0"), "{out}");
+    }
+
+    #[test]
+    fn hrtf_paths_resolve_as_the_command_does() {
+        let mut m = model("");
+        m.set_key(4, "~/x.sofa".into());
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(m.own(4), Some(format!("{home}/x.sofa")));
+        m.set_key(4, "a/../b.sofa".into());
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(m.own(4), Some(cwd.join("b.sofa").to_string_lossy().to_string()));
+        m.set_key(4, String::new());
+        assert_eq!(m.own(4).as_deref(), Some(""), "an emptied field stays empty (and is marked)");
     }
 
     #[test]

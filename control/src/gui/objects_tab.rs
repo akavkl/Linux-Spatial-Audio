@@ -77,7 +77,7 @@ pub fn show(ui: &mut egui::Ui, held: &mut ObjHeld, current: Option<&ObjValues>) 
                     let mut v = held.values[n][c] as f64;
                     let mut w = egui::DragValue::new(&mut v).speed(speed).suffix(suffix);
                     if c == 4 {
-                        w = w.range(0.0..=f64::MAX);
+                        w = w.range(0.0..=f64::MAX).clamp_existing_to_range(false);
                     }
                     if ui.add(w).changed() && v.is_finite() {
                         held.set(n, c, v as f32);

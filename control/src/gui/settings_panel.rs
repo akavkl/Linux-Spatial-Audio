@@ -115,7 +115,7 @@ fn value_widget(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; 8], k:
                 _ => (f64::MIN, f64::MAX, 0.1, " dB"),
             };
             let mut v = number(cur).unwrap_or(0.0);
-            if ui.add(egui::DragValue::new(&mut v).range(lo..=hi).speed(speed).suffix(suffix)).changed() {
+            if ui.add(egui::DragValue::new(&mut v).range(lo..=hi).clamp_existing_to_range(false).speed(speed).suffix(suffix)).changed() {
                 model.set_key(k, g(v));
             }
         }

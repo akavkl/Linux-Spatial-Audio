@@ -223,11 +223,13 @@ impl App {
     }
 
     /// Writes the held edits in one atomic write, pokes once, waits; sends
-    /// the held object values in one Props message.
-    pub fn apply(&mut self) {
+    /// the held object values in one Props message. False when nothing could
+    /// be applied (a marked field, the settings file not writable): the held
+    /// edits stay.
+    pub fn apply(&mut self) -> bool {
         if !self.model.field_errors().is_empty() {
             self.result = "fix the marked fields first".into();
-            return;
+            return false;
         }
         if let Some((_, current)) = &self.graph.objects {
             let changes = self.objects.changes(current);
@@ -239,12 +241,12 @@ impl App {
         }
         let (edits, dropped) = self.model.edits();
         if edits.is_empty() {
-            return;
+            return true;
         }
         let before = Kv::read(&self.paths.active).serial();
         if let Err(e) = write_edits(&self.paths.settings, &edits) {
             self.result = format!("cannot write {}: {e}", self.paths.settings.display());
-            return;
+            return false;
         }
         self.settings_text = std::fs::read_to_string(&self.paths.settings).unwrap_or_default();
         self.model.discard();
@@ -256,12 +258,13 @@ impl App {
             lines.push(MSG_UNREACHABLE.into());
             self.result = lines.join("\n");
             self.waiting = None;
-            return;
+            return true;
         }
         self.poke_id += 1;
         self.backend.send(Cmd::Poke { id: self.poke_id });
         self.waiting = Some(Waiting { id: self.poke_id, before, running: self.graph.master_running, settle: None, lines });
         self.result = "waiting for the plugins…".into();
+        true
     }
 
     pub fn discard(&mut self) {
@@ -309,8 +312,9 @@ impl App {
         let Some(s) = self.pending.take() else { return };
         match c {
             Choice::Apply => {
-                self.apply();
-                self.switch(s);
+                if self.apply() {
+                    self.switch(s);
+                }
             }
             Choice::Discard => {
                 self.model.discard();
@@ -388,7 +392,7 @@ impl App {
             ui.separator();
             let can_apply = self.has_edits() && self.model.field_errors().is_empty();
             if ui.add_enabled(can_apply, egui::Button::new("Apply")).clicked() {
-                self.apply();
+                let _ = self.apply();
             }
             if ui.add_enabled(self.has_edits(), egui::Button::new("Discard")).clicked() {
                 self.discard();
@@ -412,8 +416,12 @@ impl App {
         let mut choice = None;
         egui::Modal::new(egui::Id::unique("scope-question")).show(ctx, |ui| {
             ui.label("Apply the held edits before switching?");
+            let can_apply = self.model.field_errors().is_empty();
+            if !can_apply {
+                ui.weak("A marked field must be fixed before these edits can be applied.");
+            }
             ui.horizontal(|ui| {
-                if ui.button("Apply").clicked() {
+                if ui.add_enabled(can_apply, egui::Button::new("Apply")).clicked() {
                     choice = Some(Choice::Apply);
                 }
                 if ui.button("Discard").clicked() {
@@ -692,6 +700,37 @@ pub(crate) mod tests {
         let sent = e.stub.sent();
         assert_eq!(sent.len(), 3);
         assert!(sent[1..].contains(&Cmd::Poke { id: 1 }) && sent[1..].iter().any(|c| matches!(c, Cmd::SetObjects(_))), "{sent:?}");
+    }
+
+    #[test]
+    fn failed_apply_from_the_scope_question_keeps_the_edits() {
+        let e = env("failedswitch");
+        let mut a = app(&e);
+        a.model_mut().set_key(3, "9".into());
+        a.model_mut().set_key(4, "/nonexistent.sofa".into());
+        a.request_scope(Scope::Global);
+        a.resolve(Choice::Apply);
+        assert_eq!(a.scope(), &Scope::Device(X4.into()), "not switched: the apply failed");
+        assert_eq!(a.model().own(3).as_deref(), Some("9"), "the held edits are kept");
+        assert!(a.result_line().contains("fix the marked fields first"), "{}", a.result_line());
+        assert!(!std::fs::read_to_string(&e.paths.settings).unwrap().contains("latency_ms"));
+    }
+
+    #[test]
+    fn out_of_range_values_from_the_file_are_not_edits() {
+        let e = env("outofrange");
+        std::fs::write(&e.paths.settings, format!("[device \"{X4}\"]\nlatency_ms = 500\nobject_max_distance = 5000\nangles = FL:30:95\nlevels = FR:-30\n")).unwrap();
+        let mut values = [[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]; 64];
+        values[0][4] = -5.0; // a negative ramp, set by an app
+        e.stub.with(|s| s.graph.objects = Some((52, values)));
+        let mut a = app(&e);
+        let ctx = egui::Context::default();
+        for t in [Tab::Settings, Tab::Speakers, Tab::Objects] {
+            a.set_tab(t);
+            frame(&mut a, &ctx);
+            frame(&mut a, &ctx);
+        }
+        assert!(!a.has_edits(), "showing a value must not edit it");
     }
 
     #[test]

@@ -274,7 +274,7 @@ impl Session {
         let pending: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
 
         let core_listener = {
-            let (ml, ml2, pending, inner2) = (mainloop.downgrade(), mainloop.downgrade(), pending.clone(), Rc::downgrade(&inner));
+            let (ml, ml2, pending, pending2, inner2) = (mainloop.downgrade(), mainloop.downgrade(), pending.clone(), pending.clone(), Rc::downgrade(&inner));
             core.add_listener_local()
                 .done(move |id, seq| {
                     if id == pipewire::core::PW_ID_CORE && pending.get() == Some(seq.seq()) {
@@ -291,7 +291,12 @@ impl Session {
                             i.connected = false;
                             i.changed();
                         }
-                        if let Some(ml) = ml2.upgrade() {
+                        // Only a roundtrip waits in this loop for an answer that
+                        // will not come; a loop that runs for good (the GUI's
+                        // service) keeps running and reconnects.
+                        if pending2.get().is_some()
+                            && let Some(ml) = ml2.upgrade()
+                        {
                             ml.quit();
                         }
                     }
@@ -573,7 +578,11 @@ fn service_thread(paths: crate::state::Paths, wake: Arc<dyn Fn() + Send + Sync>,
             }
         }
     });
-    ml.run();
+    // The service runs for the life of the process; a quit (if anything
+    // asks for one) only ends one turn.
+    loop {
+        ml.run();
+    }
 }
 
 fn bind_node(inner: &Rc<RefCell<Inner>>, id: u32, node: Node, master: Option<usize>, objects: bool) {
@@ -588,21 +597,20 @@ fn bind_node(inner: &Rc<RefCell<Inner>>, id: u32, node: Node, master: Option<usi
             if let Some(m) = master {
                 i.master.insert(id, (m, running));
             } else {
-                let p = info.props();
-                let get = |k: &str| p.and_then(|p| p.get(k)).map(str::to_string);
-                i.sinks.insert(
-                    id,
-                    Sink {
-                        id,
-                        name: get("node.name").unwrap_or_default(),
-                        description: get("node.description").or_else(|| get("node.nick")).unwrap_or_default(),
-                        positions: known_positions(&get("audio.position").unwrap_or_default()),
-                        running,
-                        device_id: get("device.id").and_then(|v| v.parse().ok()),
-                        profile_device: get("card.profile.device").and_then(|v| v.parse().ok()),
-                        form_factor: get("device.form-factor"),
-                    },
-                );
+                let sink = i.sinks.entry(id).or_insert_with(|| Sink { id, ..Sink::default() });
+                sink.running = running;
+                // Props come only when they changed: an info for a state or
+                // param change has none, and must not wipe them.
+                if info.change_mask().contains(pipewire::node::NodeChangeMask::PROPS) {
+                    let p = info.props();
+                    let get = |k: &str| p.and_then(|p| p.get(k)).map(str::to_string);
+                    sink.name = get("node.name").unwrap_or_default();
+                    sink.description = get("node.description").or_else(|| get("node.nick")).unwrap_or_default();
+                    sink.positions = known_positions(&get("audio.position").unwrap_or_default());
+                    sink.device_id = get("device.id").and_then(|v| v.parse().ok());
+                    sink.profile_device = get("card.profile.device").and_then(|v| v.parse().ok());
+                    sink.form_factor = get("device.form-factor");
+                }
             }
             i.changed();
         })
@@ -637,9 +645,10 @@ fn bind_device(inner: &Rc<RefCell<Inner>>, id: u32, dev: PwDevice) {
         .info(move |info| {
             let Some(inner) = weak.upgrade() else { return };
             let mut i = inner.borrow_mut();
-            let ff = info.props().and_then(|p| p.get("device.form-factor")).map(str::to_string);
             let d = i.devices.entry(id).or_insert_with(|| Device { id, ..Device::default() });
-            d.form_factor = ff;
+            if info.change_mask().contains(pipewire::device::DeviceChangeMask::PROPS) {
+                d.form_factor = info.props().and_then(|p| p.get("device.form-factor")).map(str::to_string);
+            }
             i.changed();
         })
         .param(move |_seq, kind, index, _next, pod| {
