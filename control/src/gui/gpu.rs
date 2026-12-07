@@ -1,6 +1,7 @@
 //! Which GPU the GUI renders on: the user's saved choice if it is still there
-//! and can present to the window, else by rank (integrated, discrete,
-//! virtual / other, CPU), the first that can present.
+//! and can present to the window; else the GPU that drives the display (by
+//! rank when several do: integrated, then discrete); else by rank (integrated,
+//! discrete, virtual / other, CPU), the first that can present.
 
 use std::io;
 use std::path::Path;
@@ -34,15 +35,55 @@ pub fn rank(t: wgpu::DeviceType) -> u8 {
     }
 }
 
-/// The index of the adapter to use among (key, rank, can present), or `None`
-/// when none can present.
-pub fn choose(cands: &[(AdapterKey, u8, bool)], saved: Option<&AdapterKey>) -> Option<usize> {
+/// An adapter as the selector sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cand {
+    pub key: AdapterKey,
+    pub rank: u8,
+    /// It supports the window's surface.
+    pub present: bool,
+    /// Its GPU drives a connected display.
+    pub drives_display: bool,
+}
+
+/// The adapter to draw on: the one chosen in Preferences if it can present;
+/// else among the GPUs driving a connected display, by rank (integrated
+/// first); else by rank among all that can present. `None`: none can.
+pub fn pick(cands: &[Cand], saved: Option<&AdapterKey>) -> Option<usize> {
     if let Some(k) = saved
-        && let Some(i) = cands.iter().position(|(key, _, ok)| key == k && *ok)
+        && let Some(i) = cands.iter().position(|c| &c.key == k && c.present)
     {
         return Some(i);
     }
-    (0..cands.len()).filter(|&i| cands[i].2).min_by_key(|&i| cands[i].1)
+    let best = |f: &dyn Fn(&Cand) -> bool| (0..cands.len()).filter(|&i| cands[i].present && f(&cands[i])).min_by_key(|&i| cands[i].rank);
+    best(&|c| c.drives_display).or_else(|| best(&|_| true))
+}
+
+/// (PCI vendor, device) of the GPUs with a connected display, from
+/// `/sys/class/drm`.
+pub fn display_gpus() -> Vec<(u32, u32)> {
+    display_gpus_in(std::path::Path::new("/sys/class/drm"))
+}
+
+pub fn display_gpus_in(root: &Path) -> Vec<(u32, u32)> {
+    let hex = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok());
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else { return out };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        // Connectors are named "<card>-<connector>" (card2-eDP-1).
+        let Some((card, _)) = name.split_once('-') else { continue };
+        if !card.starts_with("card") || std::fs::read_to_string(e.path().join("status")).map(|s| s.trim() != "connected").unwrap_or(true) {
+            continue;
+        }
+        let dev = root.join(card).join("device");
+        if let (Some(v), Some(d)) = (hex(dev.join("vendor")), hex(dev.join("device")))
+            && !out.contains(&(v, d))
+        {
+            out.push((v, d));
+        }
+    }
+    out
 }
 
 /// The saved choice (`[gpu]` with `vendor`, `device`, `backend`).
@@ -70,6 +111,12 @@ mod tests {
 
     fn key(v: u32) -> AdapterKey {
         AdapterKey { vendor: v, device: 1, backend: "vulkan".into() }
+    }
+
+    /// (key, rank, can present), no display information.
+    fn choose(cands: &[(AdapterKey, u8, bool)], saved: Option<&AdapterKey>) -> Option<usize> {
+        let c: Vec<Cand> = cands.iter().map(|(k, r, p)| Cand { key: k.clone(), rank: *r, present: *p, drives_display: false }).collect();
+        pick(&c, saved)
     }
 
     #[test]
@@ -105,6 +152,60 @@ mod tests {
     fn nothing_presentable_is_none() {
         assert_eq!(choose(&[(key(1), 0, false), (key(2), 3, false)], None), None);
         assert_eq!(choose(&[], None), None);
+    }
+
+    fn cand(v: u32, rank: u8, present: bool, drives: bool) -> Cand {
+        Cand { key: key(v), rank, present, drives_display: drives }
+    }
+
+    #[test]
+    fn the_gpu_driving_the_display_renders() {
+        // This laptop: the panel (eDP-1) is on the NVIDIA card; Intel drives nothing.
+        let cands = [cand(0x8086, 0, true, false), cand(0x10de, 1, true, true)];
+        assert_eq!(pick(&cands, None), Some(1));
+        // Hybrid mode: the panel on Intel.
+        let cands = [cand(0x8086, 0, true, true), cand(0x10de, 1, true, false)];
+        assert_eq!(pick(&cands, None), Some(0));
+        // Displays on both: the iGPU first, then the dGPU.
+        let cands = [cand(0x10de, 1, true, true), cand(0x8086, 0, true, true)];
+        assert_eq!(pick(&cands, None), Some(1));
+        // The display's GPU can't present: the ranking over the others.
+        let cands = [cand(0x8086, 0, true, false), cand(0x10de, 1, false, true)];
+        assert_eq!(pick(&cands, None), Some(0));
+        // Nothing known about displays (no sysfs): the ranking.
+        let cands = [cand(0x10de, 1, true, false), cand(0x8086, 0, true, false)];
+        assert_eq!(pick(&cands, None), Some(1));
+        // A GPU chosen in Preferences wins if it can present.
+        let cands = [cand(0x8086, 0, true, false), cand(0x10de, 1, true, true)];
+        assert_eq!(pick(&cands, Some(&key(0x8086))), Some(0));
+    }
+
+    #[test]
+    fn display_gpus_from_sysfs() {
+        let root = std::env::temp_dir().join(format!("sa-drm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let card = |name: &str, vendor: &str, device: &str| {
+            std::fs::create_dir_all(root.join(name).join("device")).unwrap();
+            std::fs::write(root.join(name).join("device/vendor"), format!("{vendor}\n")).unwrap();
+            std::fs::write(root.join(name).join("device/device"), format!("{device}\n")).unwrap();
+        };
+        let conn = |name: &str, status: &str| {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("status"), format!("{status}\n")).unwrap();
+        };
+        card("card1", "0x8086", "0x7d67");
+        card("card2", "0x10de", "0x2c58");
+        conn("card1-DP-1", "disconnected");
+        conn("card2-eDP-1", "connected");
+        conn("card2-HDMI-A-1", "disconnected");
+        std::fs::create_dir_all(root.join("renderD128")).unwrap();
+        assert_eq!(display_gpus_in(&root), vec![(0x10de, 0x2c58)]);
+        conn("card1-DP-2", "connected");
+        let mut both = display_gpus_in(&root);
+        both.sort();
+        assert_eq!(both, vec![(0x10de, 0x2c58), (0x8086, 0x7d67)]);
+        assert!(display_gpus_in(&root.join("missing")).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

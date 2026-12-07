@@ -38,7 +38,7 @@ Live: the X4 on its stereo profile, speakers mode chosen by auto, serial 58. All
   - `spatial-audio` becomes a Rust program with the same commands, flags, help text, messages and exit codes.
   - Python for building is fine: `generate.py` stays, and so do the plugin test scripts. `tests/check_cli.py` goes with the command it tests and becomes Rust tests.
 - **Data-oriented, efficient.** PipeWire is reached through the `pipewire` crate (pipewire-rs), and files are watched with the `inotify` crate.
-- **GPU:** selectable among the adapters found, ranked integrated, then discrete, then virtual / other, then CPU. The default is the first in that order that can present to the window. The screen (eDP-1) is driven by the NVIDIA card now; the user kept integrated first.
+- **GPU:** selectable among all the adapters found. The default is the GPU that drives the display; when several drive displays, the iGPU first, then the dGPU (user, 2026-12-07: "dGPU is the one driving the display here so dGPU has to render it"). Without display information, the ranking: integrated, discrete, virtual / other, CPU, the first that can present. On this laptop the screen (eDP-1) is driven by the NVIDIA card, so the GUI renders there.
 - **Programs:** one crate with a shared library and two programs, `spatial-audio` (no GUI) and `spatial-audio-gui`.
 - **Install:** `generate.py` builds and installs both, plus a `.desktop` menu entry.
 - **Version:** the plugin and the new crate both go to 2.3.0, tagged `v2.3.0` after asking. Accepted: the version bump changes the plugin's build hash, so the plugin is reinstalled (output bit-identical), PipeWire is restarted, and the HRTF tables are rebuilt once.

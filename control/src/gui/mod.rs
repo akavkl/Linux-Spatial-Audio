@@ -38,18 +38,24 @@ fn gpu_entries(rs: &egui_wgpu::RenderState) -> Vec<gpu::GpuEntry> {
 pub fn run() -> Result<(), String> {
     let paths = Paths::from_env();
     let saved = gpu::load_pref(&paths.settings.with_file_name("gui.ini"));
+    let displays = gpu::display_gpus();
     let selector: egui_wgpu::NativeAdapterSelectorMethod = Arc::new(move |adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>| {
-        let cands: Vec<(gpu::AdapterKey, u8, bool)> = adapters
+        let cands: Vec<gpu::Cand> = adapters
             .iter()
             .map(|a| {
                 let i = a.get_info();
-                (gpu::key_of(&i), gpu::rank(i.device_type), surface.is_none_or(|s| a.is_surface_supported(s)))
+                gpu::Cand {
+                    key: gpu::key_of(&i),
+                    rank: gpu::rank(i.device_type),
+                    present: surface.is_none_or(|s| a.is_surface_supported(s)),
+                    drives_display: displays.contains(&(i.vendor, i.device)),
+                }
             })
             .collect();
-        match gpu::choose(&cands, saved.as_ref()) {
+        match gpu::pick(&cands, saved.as_ref()) {
             Some(i) => {
                 let info = adapters[i].get_info();
-                eprintln!("spatial-audio-gui: drawing on {} ({:?}, {})", info.name, info.device_type, cands[i].0.backend);
+                eprintln!("spatial-audio-gui: drawing on {} ({:?}, {})", info.name, info.device_type, cands[i].key.backend);
                 Ok(adapters[i].clone())
             }
             None => {
