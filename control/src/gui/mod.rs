@@ -78,3 +78,5 @@ pub fn run() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())
 }
+pub mod view3d;
+pub mod speakers_tab;

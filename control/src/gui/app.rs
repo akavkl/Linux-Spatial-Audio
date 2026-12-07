@@ -10,7 +10,7 @@ use crate::cli::status_text;
 use crate::devtype::device_type;
 use crate::gui::gpu::{self, GpuEntry};
 use crate::gui::model::{Model, Scope, active_text};
-use crate::gui::{settings_panel, status_tab};
+use crate::gui::{settings_panel, speakers_tab, status_tab};
 use crate::ini::{Settings, write_edits};
 use crate::pw::{Cmd, Graph};
 use crate::state::{Kv, Paths, read_statuses};
@@ -72,6 +72,7 @@ pub struct App {
     pref_note: String,
     /// Text being typed into the text fields, per settings key.
     bufs: [String; 8],
+    view: speakers_tab::ViewState,
 }
 
 impl App {
@@ -97,6 +98,7 @@ impl App {
             show_prefs: false,
             pref_note: String::new(),
             bufs: Default::default(),
+            view: speakers_tab::ViewState::default(),
         };
         let start = match app.active.get("device") {
             Some(d) if !d.is_empty() => Scope::Device(d.to_string()),
@@ -323,9 +325,7 @@ impl App {
         });
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Settings => settings_panel::show(ui, &mut self.model, &mut self.bufs),
-            Tab::Speakers => {
-                ui.label("Speaker calibration comes with milestone 4.");
-            }
+            Tab::Speakers => speakers_tab::show(ui, &mut self.model, &mut self.view),
             Tab::Objects => {
                 ui.label("Master Objects comes with milestone 5.");
             }
