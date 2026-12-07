@@ -15,17 +15,21 @@ runtime from the device's channels; this script provides
   - building and installing the plugin (~/.local/lib/ladspa/master-ambisonics.so,
     replaced atomically), the PipeWire config (two filter-chain modules,
     60-spatial-audio.conf), the WirePlumber script (from
-    wireplumber/spatial-audio.lua) and the spatial-audio command
-    (~/.local/bin); v1's script and config are removed.
+    wireplumber/spatial-audio.lua), and the Rust programs of control/: the
+    spatial-audio command and the spatial-audio-gui GUI (~/.local/bin), with
+    the GUI's menu entry (~/.local/share/applications/spatial-audio.desktop);
+    v1's script and config are removed.
 
 Directions are PipeWire's own (spa/param/audio/raw.h), azimuth positive to the
 left, except TSL/TSR: raw.h lists elevation 0 for these "top side" speakers;
 they are placed at elevation 30 (ITU-R BS.2051 U+090/U-090).
 
 Run: python3 generate.py [--check] [--build] [--intrinsics]
-  (no option)   build and install everything; restart PipeWire to apply
+  (no option)   build and install everything; restart PipeWire to apply (the
+                command and the GUI need no restart)
   --check       self-test the reference maths only; write and build nothing
-  --build       write positions.rs and build the plugin (no install)
+  --build       write positions.rs, build the plugin, the command and the GUI
+                (no install)
   --intrinsics  the hand-written AVX2/FMA kernel (runtime CPU check, portable
                 fallback) instead of the default portable kernel
                 auto-vectorized for this CPU (-C target-cpu=native)
@@ -50,8 +54,13 @@ PW_CONF = os.path.join(HOME, ".config/pipewire/pipewire.conf.d/60-spatial-audio.
 WP_SCRIPT = os.path.join(HOME, ".local/share/wireplumber/scripts/spatial-audio.lua")
 WP_CONF = os.path.join(HOME, ".config/wireplumber/wireplumber.conf.d/60-spatial-audio.conf")
 LUA_TEMPLATE = os.path.join(PROJECT, "wireplumber", "spatial-audio.lua")
-CLI_SRC = os.path.join(PROJECT, "bin", "spatial-audio")
+# The command and the GUI (Rust, control/); nothing at runtime is Python.
+CONTROL = os.path.join(PROJECT, "control")
+BUILT_CLI = os.path.join(CONTROL, "target", "release", "spatial-audio")
+BUILT_GUI = os.path.join(CONTROL, "target", "release", "spatial-audio-gui")
 CLI_DEST = os.path.join(HOME, ".local/bin/spatial-audio")
+GUI_DEST = os.path.join(HOME, ".local/bin/spatial-audio-gui")
+DESKTOP_DEST = os.path.join(HOME, ".local/share/applications/spatial-audio.desktop")
 # v1's files, removed on install so only one script and one config are active.
 V1_FILES = [
     os.path.join(HOME, ".config/pipewire/pipewire.conf.d/60-master-ambisonics.conf"),
@@ -764,6 +773,28 @@ def build_plugin(intrinsics, target_dir=None):
     return os.path.join(target_dir, "release", "libmaster_ambisonics.so") if target_dir else BUILT_SO
 
 
+def build_control():
+    """Build the command and the GUI (release, tuned for this CPU)."""
+    env = dict(os.environ)
+    env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -C target-cpu=native").strip()
+    subprocess.run(["cargo", "build", "--release", "--manifest-path", os.path.join(CONTROL, "Cargo.toml")], env=env, check=True)
+    return BUILT_CLI, BUILT_GUI
+
+
+def desktop_entry():
+    """The GUI's menu entry (StartupWMClass = the GUI's app id)."""
+    return "\n".join([
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Linux Spatial Audio",
+        "Comment=Modes, overrides and speaker calibration for the PipeWire Master",
+        "Exec=%s" % GUI_DEST,
+        "Icon=audio-speakers",
+        "Categories=AudioVideo;Audio;Settings;",
+        "StartupWMClass=spatial-audio",
+    ]) + "\n"
+
+
 def install_plugin(built):
     os.makedirs(os.path.dirname(PLUGIN_SO), exist_ok=True)
     tmp = PLUGIN_SO + ".tmp"
@@ -917,6 +948,8 @@ def main():
     write(POSITIONS_RS, positions_rs())
     built = build_plugin("--intrinsics" in sys.argv)
     print("built %s" % built)
+    built_cli, built_gui = build_control()
+    print("built %s and %s" % (built_cli, built_gui))
     if "--build" in sys.argv:
         return
     # Build first: if it fails, the running configuration is left untouched.
@@ -924,7 +957,9 @@ def main():
     write(PW_CONF, pipewire_conf())
     install_file(LUA_TEMPLATE, WP_SCRIPT)
     write(WP_CONF, WP_CONF_TEXT)
-    install_file(CLI_SRC, CLI_DEST, 0o755)
+    install_file(built_cli, CLI_DEST, 0o755)
+    install_file(built_gui, GUI_DEST, 0o755)
+    write(DESKTOP_DEST, desktop_entry())
     for old in V1_FILES:
         if os.path.exists(old):
             os.remove(old)

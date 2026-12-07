@@ -3,7 +3,7 @@ at the same time and compare the output with the bed router x input.
 
 Needs something playing into the Master. It finds the device the Master plays
 into (from the links of master_position.output), reads that device's angle and
-LFE settings with the spatial-audio command's parser, predicts the output with
+LFE settings as the plugin's config.rs does, predicts the output with
 generate.py's bed_matrix (1:1 for channels the device has, VBAP for the rest),
 records both for a few seconds, and prints:
   - the level of each of the 35 positions at the Master's input,
@@ -22,8 +22,6 @@ usage: python3 -I tests/check_recording.py [seconds]   (default 6)
 """
 import array
 import ctypes as C
-import importlib.machinery
-import types
 import json
 import math
 import os
@@ -51,17 +49,71 @@ dev = props[dev_id]
 dev_pos = [p for p in dev.get("audio.position", "").replace(",", " ").replace("[", " ").replace("]", " ").split()
            if p in g.IDX]
 
-# The device's settings, read with the spatial-audio command's own parser.
-_loader = importlib.machinery.SourceFileLoader(
-    "spatial_audio_cli", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "spatial-audio"))
-cli = types.ModuleType(_loader.name)
-_loader.exec_module(cli)
+# The device's settings, read as the plugin's config.rs reads them: [global]
+# first, then the device's own section on top (angles combine per position).
+HOME = os.path.expanduser("~")
+SETTINGS = os.environ.get("SPATIAL_AUDIO_SETTINGS", os.path.join(HOME, ".config/spatial-audio/settings.ini"))
+ACTIVE = os.environ.get("SPATIAL_AUDIO_CONFIG", os.path.join(HOME, ".local/state/wireplumber/spatial-audio-active"))
+
+
+def read_kv(path):
+    """key=value lines of a keyfile, ignoring sections and comments."""
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith(("#", ";", "[")) and "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip()
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def read_settings(path=SETTINGS):
+    """{section: {key: value}} of settings.ini."""
+    sections, cur = {}, None
+    try:
+        with open(path) as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    cur = s[1:-1].strip()
+                    sections.setdefault(cur, {})
+                elif cur is not None and s and not s.startswith(("#", ";")) and "=" in s:
+                    k, v = s.split("=", 1)
+                    sections[cur][k.strip()] = v.strip()
+    except FileNotFoundError:
+        pass
+    return sections
+
+
+_settings = read_settings()
+_sections = [_settings.get("global", {}), _settings.get('device "%s"' % dev["node.name"], {})]
 angles = {}
-for item in (cli.setting(dev["node.name"], "angles", "") or "").split(","):
-    parts = [x.strip() for x in item.split(":")]
-    if len(parts) >= 2 and parts[0] in g.POS:
-        angles[parts[0]] = (float(parts[1]), float(parts[2]) if len(parts) > 2 else g.POS[parts[0]][1])
-lfe_db = float(cli.setting(dev["node.name"], "lfe_gain_db", "0") or 0)
+for sec in _sections:
+    for item in (sec.get("angles") or "").split(","):
+        parts = [x.strip() for x in item.split(":")]
+        name = parts[0].upper()
+        if len(parts) < 2 or name not in g.POS:
+            continue
+        try:
+            az = float(parts[1])
+        except ValueError:
+            continue                      # config.rs: warned and ignored
+        try:
+            el = float(parts[2])
+        except (IndexError, ValueError):
+            el = g.POS[name][1]           # config.rs: the standard elevation
+        angles[name] = (az, el)
+lfe_db = 0.0
+for sec in _sections:
+    if "lfe_gain_db" in sec:
+        try:
+            lfe_db = float(sec["lfe_gain_db"])
+        except ValueError:
+            lfe_db = 0.0                  # config.rs: unreadable reads as 0
 R = g.bed_matrix(set(dev_pos), angles, lfe_db)
 print("Master plays into %s (%s), angles %s, lfe_gain_db %g" % (dev["node.name"], " ".join(dev_pos), angles or "standard", lfe_db))
 
@@ -167,15 +219,15 @@ def predict(swap=False):
 
 STATUS = read_status = None
 st_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "spatial-audio", "master.status")
-live_mode = cli.read_kv(st_path).get("mode", "")
+live_mode = read_kv(st_path).get("mode", "")
 PLUGIN = os.path.expanduser("~/.local/lib/ladspa/master-ambisonics.so")
 
 
 def render_offline(swap=False):
     """The recorded Master input through the installed plugin (live settings)."""
     work = tempfile.mkdtemp(prefix="master-offline-")
-    os.environ["SPATIAL_AUDIO_CONFIG"] = cli.ACTIVE
-    os.environ["SPATIAL_AUDIO_SETTINGS"] = cli.SETTINGS
+    os.environ["SPATIAL_AUDIO_CONFIG"] = ACTIVE
+    os.environ["SPATIAL_AUDIO_SETTINGS"] = SETTINGS
     os.environ["XDG_RUNTIME_DIR"] = work          # keep the live status files untouched
     lib = C.CDLL(PLUGIN)
 
