@@ -79,7 +79,7 @@ Dependencies:
   - New: removing a key, and applying several edits in one atomic write.
   - The file is re-read at the moment of writing, and only the edited keys change. A hand edit or a command run while the GUI is open is kept unless it touched the same key.
 - `lists`: `position_list`, `item_value`, `parse_items`, `merge_items`, with the Python messages.
-- `state`: the paths (`SPATIAL_AUDIO_SETTINGS`, `SPATIAL_AUDIO_CONFIG`, `XDG_RUNTIME_DIR` or `/tmp`, as the command reads them), the active facts, and the three plugin status files as fixed structs.
+- `state`: the paths (`SPATIAL_AUDIO_SETTINGS`, `SPATIAL_AUDIO_CONFIG`, `XDG_RUNTIME_DIR` or `/tmp`, as the command reads them), the active facts, and the three plugin status files as a fixed array. Their values stay text: `status` prints them verbatim and the settle rules compare them as text, as Python does; only the serial is parsed.
 - `apply`: one settle state machine, the rules of the Python `settle()`:
   - the running plugins are taken once at the start; if PipeWire can't be asked, all three count;
   - wait until every status file present shows the new active serial;
@@ -97,6 +97,7 @@ Dependencies:
   - It sends object values as one Props message, a params Struct of (String `obj:<Control> <n>`, Float value) pairs, with Float as `pw-cli` sends numbers like `1.0` (`spa/utils/json-pod.h`).
   - The inotify file descriptor is an IO source on the same loop, and timeouts are loop timers, so file and graph events arrive in one place, without polling.
   - The GUI runs the loop on one background thread: commands go in through a `pipewire::channel`, a snapshot with a generation counter comes out, plus a wake callback (`request_repaint`). The command runs the same code in the foreground.
+  - A lost connection (the core's error event) marks the graph disconnected and is retried every 2 s. Each poke from the GUI is acknowledged, so the GUI can show the "isn't reachable" note as the command does.
 - `cli`: every command of the Python one: status, mode, latency, hrtf, angles, virtual, target, distance, level, object.
 - `gui`: the eframe app, app id `spatial-audio`.
 
