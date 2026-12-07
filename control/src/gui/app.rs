@@ -734,6 +734,79 @@ pub(crate) mod tests {
         assert!(!a.has_edits(), "showing a value must not edit it");
     }
 
+    /// Clicks field `field` of the Speakers table (row by row: azimuth,
+    /// elevation, distance, level) in the whole window and types `text`
+    /// keystroke by keystroke, as the live window received it (2026-12-07):
+    /// key and text, empty IME pre-edits and repaints without input, release.
+    fn type_into(name: &str, field: usize, text: &str) -> (Env, App) {
+        let e = env(name);
+        std::fs::write(&e.paths.settings, format!("[device \"{X4}\"]\nmode = speakers\nangles = FL:30:0, FR:-30:0\ndistances = FL:1, FR:1\n")).unwrap();
+        let mut a = app(&e);
+        a.set_tab(Tab::Speakers);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let spins = |a: &mut App, events: Vec<egui::Event>| -> Vec<egui::Pos2> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180.0, 760.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| a.show(ui));
+            out.textures_delta.clear();
+            let mut v: Vec<egui::Pos2> = out
+                .platform_output
+                .accesskit_update
+                .map(|u| {
+                    u.nodes
+                        .iter()
+                        .filter(|(_, n)| n.role() == egui::accesskit::Role::SpinButton)
+                        .filter_map(|(_, n)| n.bounds())
+                        .map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort_by(|p, q| (p.y, p.x).partial_cmp(&(q.y, q.x)).unwrap());
+            v
+        };
+        let click = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let key = |k, pressed| egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers: Default::default() };
+        let preedit = || egui::Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None });
+        spins(&mut a, vec![]);
+        let all = spins(&mut a, vec![]);
+        assert_eq!(all.len(), 8, "{all:?}");
+        let at = all[field];
+        spins(&mut a, vec![egui::Event::PointerMoved(at)]);
+        spins(&mut a, vec![click(at, true)]);
+        spins(&mut a, vec![click(at, false)]);
+        for c in text.chars() {
+            let k = egui::Key::from_name(&c.to_string()).unwrap_or(egui::Key::Period);
+            spins(&mut a, vec![key(k, true), egui::Event::Text(c.to_string())]);
+            spins(&mut a, vec![preedit()]);
+            spins(&mut a, vec![]);
+            spins(&mut a, vec![]);
+            spins(&mut a, vec![key(k, false)]);
+        }
+        spins(&mut a, vec![]);
+        (e, a)
+    }
+
+    #[test]
+    fn typing_a_distance_in_the_window_keeps_every_digit() {
+        // "1" first: the text changes while the value (1 m) does not.
+        let (_e, a) = type_into("typing-dist", 2, "12.5");
+        let fl = crate::config::position_index("FL").unwrap();
+        assert_eq!(a.model().held().dist[fl], 12.5);
+    }
+
+    #[test]
+    fn typing_an_azimuth_that_breaks_the_pair_keeps_every_digit() {
+        // Live (2026-12-07): FL's azimuth typed as 1 broke the FL/FR pair, the
+        // pair warning appeared above the table, and the field lost its focus.
+        let (_e, a) = type_into("typing-az", 0, "12");
+        let fl = crate::config::position_index("FL").unwrap();
+        assert_eq!(a.model().held().az[fl], 12.0);
+    }
+
     #[test]
     fn scope_switch_with_edits_asks() {
         let e = env("switch");

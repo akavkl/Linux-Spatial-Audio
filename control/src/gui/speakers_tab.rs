@@ -68,6 +68,14 @@ fn notes(ui: &mut egui::Ui, model: &Model) {
 fn table(ui: &mut egui::Ui, model: &mut Model) {
     let dd = model.display_dist();
     let h = *model.held();
+    // An explicit scope: the pair warnings above come and go while a value is
+    // typed (an azimuth that breaks a pair), and the automatic ids of every
+    // field after them would change with them, taking the field's focus after
+    // the first digit (seen live, 2026-12-07).
+    ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique("spatial-audio-speaker-table")), |ui| table_rows(ui, model, &dd, &h));
+}
+
+fn table_rows(ui: &mut egui::Ui, model: &mut Model, dd: &[f64; N_POS], h: &crate::gui::model::Layout) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Grid::new("speakers").striped(true).num_columns(5).spacing([10.0, 6.0]).show(ui, |ui| {
             for t in ["Speaker", "Azimuth", "Elevation", "Distance", "Level"] {
@@ -301,6 +309,61 @@ mod tests {
         let mut h = Model::load(Scope::Device("dev".into()), "", Some(&active_text("dev", "FL,FR", "headphones")));
         h.set_angle(fl, 30.6, 0.0);
         assert!(pair_warnings(&h).is_empty(), "headphones mode renders no virtual speakers on pairs");
+    }
+
+    /// One frame; the accessibility tree's spin buttons (DragValues) by their
+    /// place on screen, top to bottom, left to right.
+    fn frame_spins(ctx: &egui::Context, model: &mut Model, state: &mut ViewState, events: Vec<egui::Event>) -> Vec<egui::Pos2> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| show(ui, model, state));
+        });
+        out.textures_delta.clear();
+        let mut spins: Vec<egui::Pos2> = out
+            .platform_output
+            .accesskit_update
+            .map(|u| {
+                u.nodes
+                    .iter()
+                    .filter(|(_, n)| n.role() == egui::accesskit::Role::SpinButton)
+                    .filter_map(|(_, n)| n.bounds())
+                    .map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        spins.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap());
+        spins
+    }
+
+    fn key(k: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers: Default::default() }
+    }
+
+    #[test]
+    fn typing_a_distance_keeps_every_digit() {
+        let fl = position_index("FL").unwrap();
+        let settings = "[device \"dev\"]\nmode = speakers\nangles = FL:30:0, FR:-30:0\ndistances = FL:1, FR:1\n";
+        let mut model = Model::load(Scope::Device("dev".into()), settings, Some(&active_text("dev", "FL,FR", "speakers")));
+        let mut state = ViewState::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        frame_spins(&ctx, &mut model, &mut state, vec![]);
+        let spins = frame_spins(&ctx, &mut model, &mut state, vec![]);
+        assert_eq!(spins.len(), 8, "FL and FR rows: azimuth, elevation, distance, level");
+        let dist = spins[2]; // FL's distance
+        frame_spins(&ctx, &mut model, &mut state, vec![egui::Event::PointerMoved(dist)]);
+        frame_spins(&ctx, &mut model, &mut state, vec![button(dist, true)]);
+        frame_spins(&ctx, &mut model, &mut state, vec![button(dist, false)]);
+        for (k, c) in [(egui::Key::Num2, "2"), (egui::Key::Period, "."), (egui::Key::Num5, "5")] {
+            frame_spins(&ctx, &mut model, &mut state, vec![key(k, true), egui::Event::Text(c.into())]);
+            frame_spins(&ctx, &mut model, &mut state, vec![key(k, false)]);
+        }
+        frame_spins(&ctx, &mut model, &mut state, vec![]);
+        assert_eq!(model.held().dist[fl], 2.5, "typed 2.5 into FL's distance");
     }
 
     #[test]
