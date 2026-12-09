@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux Spatial Audio: build and configure the PipeWire Master (v2 in progress).
+"""Linux Spatial Audio: build and configure the PipeWire Master (v2).
 
 v2 renders for whatever output the Master plays into (see docs/plan-v2.md):
 headphones, speakers with HRTF virtual speakers, or pass-through, for any
@@ -13,8 +13,8 @@ runtime from the device's channels; this script provides
   - matrix-plugin/src/positions.rs (the 35 PipeWire positions and their
     directions), which the plugin compiles in;
   - building and installing the plugin (~/.local/lib/ladspa/master-ambisonics.so,
-    replaced atomically), the PipeWire config (two filter-chain modules,
-    60-spatial-audio.conf), the WirePlumber script (from
+    replaced atomically), the PipeWire config (three filter-chain modules:
+    the Master, Master Ambisonics and Master Objects; 60-spatial-audio.conf), the WirePlumber script (from
     wireplumber/spatial-audio.lua), and the Rust programs of control/: the
     spatial-audio command and the spatial-audio-gui GUI (~/.local/bin), with
     the GUI's menu entry (~/.local/share/applications/spatial-audio.desktop);

@@ -235,15 +235,16 @@ One `.so`, three kinds, one shared renderer:
   is its only channel.
 - **User settings → plugin.** `~/.config/spatial-audio/settings.ini` is plain INI:
   - a `[global]` section and `[device "<node.name>"]` sections;
-  - keys `mode`, `angles`, `virtual`, `latency_ms`, `hrtf`, `lfe_gain_db` (`target` removed in v2.3.0: there is no target layout, user, 2026-12-07).
+  - keys `mode`, `angles`, `virtual`, `latency_ms`, `hrtf`, `lfe_gain_db` (`target` removed in v2.3.0: there is no target layout, user, 2026-12-07); added later: `object_max_distance` and `object_min_distance` (M6), `distances` and `levels` (v2.2.0, device sections only) (note, 2026-12-10).
 
   The plugin's worker reads it, parsing it by hand without crates, and merges it with the device
   facts. The `spatial-audio` CLI (pure Python, installed to `~/.local/bin`) writes the file
-  atomically, then pokes metadata (`pw-metadata -n spatial-audio`). The script turns that poke
+  atomically, then pokes metadata (`pw-metadata -n spatial-audio`; since v2.3.0 the command is Rust
+  and reaches PipeWire through libpipewire, without `pw-metadata`: note, 2026-12-10). The script turns that poke
   into a Serial bump, so the change applies at once. Hand edits apply within about a second through
   the mtime poll.
 - **CLI subcommands:** `status`, `mode`, `angles`, `virtual`, `latency`, `hrtf`,
-  `object`.
+  `object` (added later: `distance` and `level`, v2.2.0; note, 2026-12-10).
 - **Status:** `$XDG_RUNTIME_DIR/spatial-audio/<label>.status`, plus `Applied` and `latency` output
   ports.
 - **Tests:** `SPATIAL_AUDIO_CONFIG` and `SPATIAL_AUDIO_SETTINGS` override the paths.
