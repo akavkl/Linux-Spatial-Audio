@@ -109,16 +109,11 @@ def f32(x):
 SERIAL = [0]
 
 
-def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra=(), headroom=False, rates=None, device=()):
+def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra=(), headroom=False, rates=None, device=(), pause=0.0):
     """Write both config files with a fresh serial; returns the serial.
-    `device`: lines for the device's own section (`[device "check"]`)."""
+    `device`: lines for the device's own section (`[device "check"]`).
+    `pause`: seconds between writing the two files (`configure_race_check`)."""
     SERIAL[0] += 1
-    with open(ACTIVE + ".tmp", "w") as f:
-        f.write("[spatial-audio-active]\nserial=%d\ndevice=check\npositions=%s\ntype=speakers\n"
-                % (SERIAL[0], ",".join(positions)))
-        if rates:
-            f.write("allowed_rates=%s\n" % ",".join(map(str, rates)))
-    os.replace(ACTIVE + ".tmp", ACTIVE)
     lines = ["[global]", "mode = %s" % mode, "lfe_gain_db = %r" % lfe_gain_db]
     if angles:
         lines.append("angles = " + ", ".join("%s:%r:%r" % (n, a, e) for n, (a, e) in angles.items()))
@@ -128,9 +123,27 @@ def configure(positions, angles=None, lfe_gain_db=0.0, mode="passthrough", extra
         lines.append("test_no_headroom = 1")
     if device:
         lines += ['[device "check"]'] + list(device)
+    # The settings first, keeping their previous mtime (set on the temporary
+    # file before the rename), then the active file with the serial, which the
+    # checks time every switch by. The worker also rebuilds when its 1 s poll
+    # sees a file's mtime change (hand edits); in this order the poll sees a
+    # change only once both files are written, so it can neither pair the new
+    # serial with the old settings nor switch to the new settings under the
+    # old serial. Production writers keep this order too (settings.ini, then
+    # the script's serial).
     with open(SETTINGS + ".tmp", "w") as f:
         f.write("\n".join(lines) + "\n")
+    if os.path.exists(SETTINGS):
+        st = os.stat(SETTINGS)
+        os.utime(SETTINGS + ".tmp", ns=(st.st_atime_ns, st.st_mtime_ns))
     os.replace(SETTINGS + ".tmp", SETTINGS)
+    time.sleep(pause)
+    with open(ACTIVE + ".tmp", "w") as f:
+        f.write("[spatial-audio-active]\nserial=%d\ndevice=check\npositions=%s\ntype=speakers\n"
+                % (SERIAL[0], ",".join(positions)))
+        if rates:
+            f.write("allowed_rates=%s\n" % ",".join(map(str, rates)))
+    os.replace(ACTIVE + ".tmp", ACTIVE)
     return SERIAL[0]
 
 
@@ -507,6 +520,29 @@ def distance_check():
 
 
 distance_check()
+
+
+# The plugin's worker rebuilds when Serial changes, and also when its 1 s poll
+# sees a config file's mtime change (hand edits). configure() must not let that
+# poll pair the new serial with the old settings: once Applied reports a
+# serial, the design in place is that serial's configuration, even when the
+# writer is held up between its two files (as CPU load can do) for longer
+# than the poll's period.
+def configure_race_check():
+    stereo = g.STANDARD_LAYOUTS["stereo"]
+    d_fl = int(math.floor(1.0 / SOUND * RATE + 0.5))        # FL at 2 m, FR at 3 m
+    inst = Inst("master")
+    inst.apply(configure(stereo, mode="speakers", extra=["virtual = none"]))
+    lat0 = int(inst.ctrl[2].value)
+    serial = configure(stereo, mode="speakers", extra=["virtual = none"], device=["distances = FL:2, FR:3"], pause=1.2)
+    inst.apply(serial)
+    lat = int(inst.ctrl[2].value)
+    assert lat == lat0 + d_fl, "serial %d applied with latency %d: the design in place is not that serial's (expected %d)" % (serial, lat, lat0 + d_fl)
+    inst.free()
+    print("configure: held up 1.2 s between its two files, Applied %d still means that configuration (latency %d)" % (serial, lat))
+
+
+configure_race_check()
 
 
 # A design with compensation delays swapped in right after a design without
