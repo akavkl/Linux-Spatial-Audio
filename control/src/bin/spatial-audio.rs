@@ -14,6 +14,7 @@ fn main() {
     let paths = Paths::from_env();
     let mut live = RealLive::new(&paths);
     let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
-    let code = run(&args, &paths, &mut live, &mut Io { out: &mut out, err: &mut err });
+    let mut inp = std::io::stdin().lock();
+    let code = run(&args, &paths, &mut live, &mut Io { out: &mut out, err: &mut err, inp: &mut inp });
     std::process::exit(code);
 }

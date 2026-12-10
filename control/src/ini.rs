@@ -298,6 +298,35 @@ pub fn update<T>(path: &Path, f: impl FnOnce(&Settings) -> (Vec<Edit>, T)) -> io
     written.map(|()| out)
 }
 
+/// Writes `target` (a file beside the settings: an EQ curve), or with None
+/// removes it, holding the settings directory's lock as `update` does: a
+/// unique temporary file renamed onto it.
+pub fn write_beside(settings: &Path, target: &Path, bytes: Option<&[u8]>) -> io::Result<()> {
+    let settings = resolve(settings)?;
+    let dir = settings.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+    std::fs::create_dir_all(&dir)?;
+    let lock = File::open(&dir)?;
+    lock.lock()?;
+    let Some(bytes) = bytes else {
+        return match std::fs::remove_file(target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        };
+    };
+    let tdir = target.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(tdir)?;
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (tmp, mut file) = temp_file(tdir, &name)?;
+    let written = file.write_all(bytes).and_then(|()| {
+        drop(file);
+        std::fs::rename(&tmp, target)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Applies the edits to the file as it is now (missing: empty): `update`.
 pub fn write_edits(path: &Path, edits: &[Edit]) -> io::Result<()> {
     update(path, |_| (edits.to_vec(), ()))

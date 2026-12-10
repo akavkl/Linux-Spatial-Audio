@@ -90,9 +90,15 @@ impl Live for Stub {
 
 /// (exit code, stdout, stderr)
 fn cmd(f: &Files, live: &mut Stub, args: &str) -> (i32, String, String) {
+    cmd_in(f, live, args, "")
+}
+
+/// `cmd` with `input` on standard input.
+fn cmd_in(f: &Files, live: &mut Stub, args: &str, input: &str) -> (i32, String, String) {
     let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(&args, &f.paths, live, &mut Io { out: &mut out, err: &mut err });
+    let mut inp = input.as_bytes();
+    let code = run(&args, &f.paths, live, &mut Io { out: &mut out, err: &mut err, inp: &mut inp });
     (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
 }
 
@@ -415,6 +421,87 @@ fn hrtf_refuses_a_path_that_is_not_utf8() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.ends_with("x.sofa\" is not valid UTF-8, and settings.ini is UTF-8 text\n"), "{err}");
     assert!(!f.paths.settings.exists(), "nothing written");
+}
+
+fn curve_file(f: &Files, kind: &str, name: &str) -> PathBuf {
+    f.root.join("eq").join("dev").join(kind).join(format!("{name}.txt"))
+}
+
+#[test]
+fn eq_sets_the_type_and_the_toggle() {
+    let f = Files::new("eq-type");
+    let (code, out, _) = cmd(&f, &mut quiet(), "eq parametric --device dev");
+    assert_eq!((code, out.lines().next()), (0, Some("dev: eq parametric")));
+    cmd(&f, &mut quiet(), "eq --all on --device dev");
+    let s = f.settings();
+    assert!(s.contains("eq = parametric") && s.contains("eq_all = on"), "{s}");
+    assert_eq!(plugin(&f, "dev").eq, Some(spatial_audio::eq::Kind::Parametric));
+    let (_, shown, _) = cmd(&f, &mut quiet(), "eq --device dev");
+    assert!(shown.starts_with("dev: eq parametric, all channels on"), "{shown}");
+    cmd(&f, &mut quiet(), "eq off --all off --device dev");
+    let s = f.settings();
+    assert!(!s.contains("eq =") && !s.contains("eq_all"), "{s}");
+    let (code, _, err) = cmd(&f, &mut quiet(), "eq loud --device dev");
+    assert_eq!((code, err.as_str()), (1, "eq: 'loud' is not off, graphic or parametric\n"));
+    let (code, _, err) = cmd(&f, &mut quiet(), "eq graphic --global");
+    assert_eq!(code, 1);
+    assert!(err.contains("per device only"), "{err}");
+}
+
+#[test]
+fn eq_curve_writes_reads_and_removes() {
+    let f = Files::new("eq-curve");
+    cmd(&f, &mut quiet(), "eq parametric --device dev");
+    // Words: one line, the device's active type.
+    let (code, out, _) = cmd(&f, &mut quiet(), "eq-curve FL --device dev Filter: ON PK Fc 100 Hz Gain 3 dB Q 1");
+    assert_eq!((code, out.lines().next()), (0, Some("dev: eq-curve FL parametric: 1 filter")));
+    assert_eq!(std::fs::read_to_string(curve_file(&f, "parametric", "FL")).unwrap(), "Filter: ON PK Fc 100 Hz Gain 3 dB Q 1\n");
+    // A paste on standard input, kept as written.
+    let paste = "Preamp: -2 dB\nFilter 1: ON LSC Fc 105 Hz Gain 2 dB Q 0.7\nFilter 2: ON PK Fc 900 Hz Gain -1 dB Q 1.4\n";
+    let (code, out, _) = cmd_in(&f, &mut quiet(), "eq-curve sl - --device dev", paste);
+    assert_eq!(code, 0);
+    assert!(out.contains("warning: Preamp -2 dB is not applied") && out.contains("dev: eq-curve SL parametric: 2 filters"), "{out}");
+    assert_eq!(std::fs::read_to_string(curve_file(&f, "parametric", "SL")).unwrap(), paste);
+    // A file, as a GraphicEQ for all channels.
+    let g = f.root.join("g.txt");
+    f.write(&g, "GraphicEQ: 20 1; 20000 -1\n");
+    let (code, out, _) = cmd(&f, &mut quiet(), &format!("eq-curve all --graphic --file {} --device dev", g.display()));
+    assert_eq!((code, out.lines().next()), (0, Some("dev: eq-curve all graphic: 2 points")));
+    assert_eq!(std::fs::read_to_string(curve_file(&f, "graphic", "all")).unwrap(), "GraphicEQ: 20 1; 20000 -1\n");
+    // Shown as written.
+    let (_, shown, _) = cmd(&f, &mut quiet(), "eq-curve SL --device dev");
+    assert_eq!(shown, format!("dev: eq-curve SL parametric:\n{paste}"));
+    // Removed.
+    cmd(&f, &mut quiet(), "eq-curve SL standard --device dev");
+    assert!(!curve_file(&f, "parametric", "SL").exists());
+    let (_, shown, _) = cmd(&f, &mut quiet(), "eq-curve SL --device dev");
+    assert_eq!(shown, "dev: eq-curve SL parametric: none\n");
+}
+
+#[test]
+fn a_curve_with_nothing_playable_is_refused_with_status_1() {
+    let f = Files::new("eq-refused");
+    let (code, out, err) = cmd(&f, &mut quiet(), "eq-curve FL --parametric --device dev GraphicEQ: 20 1; 20000 1");
+    assert_eq!(code, 1);
+    assert!(out.contains("warning: ignored (a GraphicEQ line in a ParametricEQ curve)"), "{out}");
+    assert_eq!(err, "eq-curve: nothing in it plays as a parametric curve\n");
+    assert!(!curve_file(&f, "parametric", "FL").exists(), "nothing written");
+    let (code, _, err) = cmd(&f, &mut quiet(), "eq-curve XX --parametric --device dev Filter: ON PK Fc 1 Hz Gain 1 dB Q 1");
+    assert_eq!(code, 1);
+    assert!(err.contains("unknown position"), "{err}");
+    let (code, _, err) = cmd(&f, &mut quiet(), "eq-curve FL --device dev Filter: ON PK Fc 100 Hz Gain 3 dB Q 1");
+    assert_eq!(code, 1, "no type set and none given");
+    assert!(err.contains("--graphic or --parametric"), "{err}");
+}
+
+#[test]
+fn status_shows_the_eq_line() {
+    let f = Files::new("status-eq");
+    f.write(&f.paths.active, "[spatial-audio-active]\ndevice=dev\npositions=FL,FR\nserial=3\ntype=speakers\n");
+    let st = "plugin=master\nserial=3\nmode=passthrough\nrendering=x\noutputs=FL,FR\nlatency_samples=0\n";
+    f.status("master", &format!("{st}eq=parametric FL\n"));
+    let (_, out, _) = cmd(&f, &mut quiet(), "status");
+    assert!(out.contains("  latency:   0 samples (PipeWire last read -)\n  eq:        parametric FL\n"), "{out}");
 }
 
 #[test]

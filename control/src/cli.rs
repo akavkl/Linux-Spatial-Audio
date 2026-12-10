@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::apply::{MSG_NOTHING, MSG_REACTIVATE, MSG_TIMEOUT, MSG_UNREACHABLE, Outcome, Settle, TIMEOUT};
 use crate::fmt::{g, repr};
-use crate::ini::{Edit, Settings, section_name, update, write_edits};
+use crate::eq::Kind;
+use crate::ini::{Edit, Settings, section_name, update, write_beside, write_edits};
 use crate::lists::{angle_item, merge_items, number, parse_items, position_list};
 use crate::positions::{IS_LFE, NAMES};
 use crate::pw::{OBJ_CONTROLS, ObjValues, Session, next_commit};
@@ -57,6 +58,18 @@ usage:
       to the LFE outputs (without one, to the speakers without a crossover).
       Sets the speakers named and keeps the others; "standard" clears the
       list. Per device only (no --global).
+  spatial-audio eq [off | graphic | parametric] [--all on|off] [--device NAME]
+      Per-speaker EQ: which type plays on the device (off: none), and --all
+      on for one curve on every channel. Per device only (no --global).
+  spatial-audio eq-curve (NAME | all) [--graphic | --parametric]
+                         [--file PATH | - | TEXT... | standard] [--device NAME]
+      A channel's curve (or the all-channels one) of a type (default: the
+      device's), in EqualizerAPO / AutoEQ text, kept as written: from a file,
+      from standard input (-, a paste) or as words (one line), e.g.
+      "GraphicEQ: 20 2; 150 2; 400 -3" or "Filter 1: ON PK Fc 100 Hz Gain -3
+      dB Q 2". Lines that are not curve lines are ignored with a warning, and
+      Preamp is not applied; a curve with nothing that plays is refused.
+      "standard" removes it; without a value: show it.
   Without a value: show the setting. Default device: the one the Master
   plays into now.
   spatial-audio object N [X Y Z] [--gain G] [--ramp MS] [--distance on|off]
@@ -101,6 +114,8 @@ pub trait Live {
 pub struct Io<'a> {
     pub out: &'a mut dyn Write,
     pub err: &'a mut dyn Write,
+    /// Standard input (`eq-curve NAME -`: a pasted curve).
+    pub inp: &'a mut dyn std::io::Read,
 }
 
 /// PipeWire and inotify for real: connected on first use (a failed connection
@@ -203,6 +218,9 @@ pub fn status_text(paths: &Paths, settings: &Settings) -> String {
         }
         if let Some(v) = st.get("bass").filter(|v| !v.is_empty()) {
             out += &format!("  bass:      {v}\n");
+        }
+        if let Some(v) = st.get("eq").filter(|v| !v.is_empty()) {
+            out += &format!("  eq:        {v}\n");
         }
         if let Some(cached) = st.get("sh_cached_rates") {
             let todo = st.get("sh_prebuild_rates").unwrap_or("");
@@ -436,6 +454,156 @@ impl Cmd<'_, '_> {
         Ok(self.apply_change())
     }
 
+    /// The device a per-device command acts on (`--device NAME`, else the
+    /// active one; `--global` refused), and the other arguments.
+    fn device_only(&self, args: Vec<String>, what: &str) -> Result<(String, Vec<String>), String> {
+        if args.iter().any(|a| a == "--global") {
+            return Err(format!("{what} is set per device only (no --global)"));
+        }
+        if !args.iter().any(|a| a == "--device") && self.active_device().is_none() {
+            return Err("no active device known; use --device NAME".into());
+        }
+        let (dev, args) = self.target_device(args)?;
+        Ok((dev.unwrap_or_default(), args))
+    }
+
+    /// The device's `eq` type as the plugin reads it.
+    fn eq_type(&self, dev: &str) -> Option<Kind> {
+        match self.settings().get(&section_name(Some(dev)), "eq").map(|v| v.trim().to_ascii_lowercase()) {
+            Some(v) if v == "graphic" => Some(Kind::Graphic),
+            Some(v) if v == "parametric" => Some(Kind::Parametric),
+            _ => None,
+        }
+    }
+
+    /// `eq [off | graphic | parametric] [--all on|off]`.
+    fn eq(&mut self, args: Vec<String>) -> Res {
+        let (dev, mut args) = self.device_only(args, "eq")?;
+        let mut all = None;
+        if let Some(i) = args.iter().position(|a| a == "--all") {
+            all = Some(match args.get(i + 1).map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return Err("--all on|off".into()),
+            });
+            args.drain(i..(i + 2).min(args.len()));
+        }
+        let kind = match args.first().map(String::as_str) {
+            None => None,
+            Some("off") => Some(None),
+            Some("graphic") => Some(Some(Kind::Graphic)),
+            Some("parametric") => Some(Some(Kind::Parametric)),
+            Some(x) => return Err(format!("eq: {} is not off, graphic or parametric", repr(x))),
+        };
+        if args.len() > 1 {
+            return Err("usage: spatial-audio eq [off | graphic | parametric] [--all on|off] [--device NAME]".into());
+        }
+        let section = section_name(Some(&dev));
+        if kind.is_none() && all.is_none() {
+            let s = self.settings();
+            let curves = |k: Kind| -> String {
+                let names: Vec<&str> = NAMES
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| crate::config::eq_file_in(&self.paths.settings, &dev, k, Some(*i)).exists())
+                    .map(|(_, n)| *n)
+                    .chain(crate::config::eq_file_in(&self.paths.settings, &dev, k, None).exists().then_some("all"))
+                    .collect();
+                if names.is_empty() { "none".into() } else { names.join(",") }
+            };
+            let t = self.eq_type(&dev).map_or("off", |k| k.name());
+            let a = if s.get(&section, "eq_all").is_some_and(|v| matches!(v.trim(), "on" | "true" | "yes" | "1")) { "on" } else { "off" };
+            self.say(&format!("{dev}: eq {t}, all channels {a}; curves: parametric {}, graphic {}", curves(Kind::Parametric), curves(Kind::Graphic)));
+            return Ok(0);
+        }
+        let mut edits = Vec::new();
+        let device = Some(dev.clone());
+        match kind {
+            Some(None) => edits.push(Edit::Remove { device: device.clone(), key: "eq".into() }),
+            Some(Some(k)) => edits.push(Edit::Set { device: device.clone(), key: "eq".into(), value: k.name().into() }),
+            None => {}
+        }
+        match all {
+            Some(true) => edits.push(Edit::Set { device: device.clone(), key: "eq_all".into(), value: "on".into() }),
+            Some(false) => edits.push(Edit::Remove { device, key: "eq_all".into() }),
+            None => {}
+        }
+        write_edits(&self.paths.settings, &edits).map_err(|e| format!("cannot write {}: {e}", self.paths.settings.display()))?;
+        let t = self.eq_type(&dev).map_or("off", |k| k.name());
+        self.say(&format!("{dev}: eq {t}"));
+        Ok(self.apply_change())
+    }
+
+    /// `eq-curve (NAME | all) [--graphic | --parametric] [--file PATH | - | TEXT... | standard]`.
+    fn eq_curve(&mut self, args: Vec<String>) -> Res {
+        let usage = "usage: spatial-audio eq-curve (NAME | all) [--graphic | --parametric] [--file PATH | - | TEXT... | standard] [--device NAME]";
+        let (dev, mut args) = self.device_only(args, "eq-curve")?;
+        let mut kind = None;
+        for (flag, k) in [("--graphic", Kind::Graphic), ("--parametric", Kind::Parametric)] {
+            if let Some(i) = args.iter().position(|a| a == flag) {
+                args.remove(i);
+                kind = Some(k);
+            }
+        }
+        let mut file = None;
+        if let Some(i) = args.iter().position(|a| a == "--file") {
+            file = Some(args.get(i + 1).cloned().ok_or("--file needs a PATH")?);
+            args.drain(i..i + 2);
+        }
+        if args.is_empty() {
+            return Err(usage.into());
+        }
+        let name = args.remove(0);
+        let pos = if name.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            Some(position_list(&name)?.first().copied().ok_or(usage)?)
+        };
+        let label = pos.map_or("all", |i| NAMES[i]);
+        let kind = kind.or_else(|| self.eq_type(&dev)).ok_or("eq-curve: say --graphic or --parametric (the device has no `eq` type)")?;
+        let path = crate::config::eq_file_in(&self.paths.settings, &dev, kind, pos);
+        let text = match (file, args.as_slice()) {
+            (Some(p), []) => Some(String::from_utf8_lossy(&std::fs::read(&p).map_err(|e| format!("cannot read {p}: {e}"))?).into_owned()),
+            (None, [x]) if x == "-" => {
+                let mut b = Vec::new();
+                self.io.inp.read_to_end(&mut b).map_err(|e| format!("cannot read standard input: {e}"))?;
+                Some(String::from_utf8_lossy(&b).into_owned())
+            }
+            (None, [x]) if x == "standard" => None,
+            (None, []) => {
+                let shown = std::fs::read(&path).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+                match shown {
+                    Some(t) => {
+                        let _ = write!(self.io.out, "{dev}: eq-curve {label} {}:\n{t}", kind.name());
+                    }
+                    None => self.say(&format!("{dev}: eq-curve {label} {}: none", kind.name())),
+                }
+                return Ok(0);
+            }
+            (None, words) => Some(words.join(" ") + "\n"),
+            _ => return Err(usage.into()),
+        };
+        let what = match &text {
+            Some(t) => {
+                let c = crate::eq::parse(kind, t);
+                for w in &c.warnings {
+                    self.say(&format!("warning: {w}"));
+                }
+                if c.is_empty() {
+                    return Err(format!("eq-curve: nothing in it plays as a {} curve", kind.name()));
+                }
+                match kind {
+                    Kind::Graphic => format!("{} point{}", c.points.len(), if c.points.len() == 1 { "" } else { "s" }),
+                    Kind::Parametric => format!("{} filter{}", c.filters.len(), if c.filters.len() == 1 { "" } else { "s" }),
+                }
+            }
+            None => "standard".into(),
+        };
+        write_beside(&self.paths.settings, &path, text.as_deref().map(str::as_bytes)).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        self.say(&format!("{dev}: eq-curve {label} {}: {what}", kind.name()));
+        Ok(self.apply_change())
+    }
+
     /// `distance` and `level`: a per-device NAME:VALUE list; the speakers
     /// named are set, the others kept.
     fn items(&mut self, args: Vec<String>, key: &str, what: &str, lo: f64, hi: f64) -> Res {
@@ -591,6 +759,8 @@ pub fn run(args: &[String], paths: &Paths, live: &mut dyn Live, io: &mut Io) -> 
         "distance" => c.items(rest, "distances", "distance", MIN_DISTANCE_M, f64::INFINITY),
         "level" => c.items(rest, "levels", "level", MIN_LEVEL_DB, 0.0),
         "crossover" => c.items(rest, "crossover", "crossover", CROSSOVER_RANGE.0, CROSSOVER_RANGE.1),
+        "eq" => c.eq(rest),
+        "eq-curve" => c.eq_curve(rest),
         "object" => c.object(rest),
         other => Err(format!("unknown command {}; see spatial-audio --help", repr(other))),
     };
