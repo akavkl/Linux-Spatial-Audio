@@ -215,6 +215,49 @@ fn the_all_channels_toggle_plays_one_curve_everywhere() {
     }
 }
 
+/// With bass management each channel's curve runs on its whole output: the
+/// sub's on the bass bus it plays, a small speaker's on its high-passed share.
+fn the_eq_runs_on_bass_managements_output() {
+    let x = noise(24000, 4);
+    let input = [(FL, &x[..]), (SL, &x[..])];
+    let xo = "mode = passthrough\ncrossover = FL:80, FR:80, FC:80, SL:80, SR:80, RL:80, RR:80\n";
+    let plain = render("FL,FR,FC,LFE,SL,SR,RL,RR", xo, &input, 1024);
+    curves("parametric", &[("LFE", "Filter 1: ON PK Fc 60 Hz Gain -6 dB Q 1.0\n"), ("FL", PK_FL)]);
+    let eq = render("FL,FR,FC,LFE,SL,SR,RL,RR", &format!("{xo}eq = parametric\n"), &input, 1024);
+    let sub = [peaking(60.0, -6.0, 1.0)];
+    assert!(worst(&plain[LFE], &apply(&sub, &plain[LFE])).0 > 1e-3, "the bus carries what the sub's curve changes");
+    for (o, chain) in [(FL, vec![peaking(1000.0, 6.0, 1.0), peaking(80.0, -4.0, 2.0)]), (LFE, sub.to_vec())] {
+        let (e, k) = worst(&eq[o], &apply(&chain, &plain[o]));
+        assert!(e < 1e-5, "{}: off by {e} at sample {k}", NAMES[o]);
+    }
+    assert!(eq[SL] == plain[SL], "a channel without a curve plays as before");
+    assert!(status().contains("bass=") && status().contains("eq=parametric"), "the status:\n{}", status());
+}
+
+/// What cannot play is flat, and the status says why: a GraphicEQ line in a
+/// ParametricEQ curve; a filter at or above half the rate, dropped at that
+/// rate only.
+fn a_curve_that_cannot_play_is_flat_with_a_warning() {
+    let x = noise(12000, 5);
+    let input = [(FL, &x[..]), (FR, &x[..])];
+    let plain = render("FL,FR", "mode = passthrough\n", &input, 1024);
+    curves("parametric", &[("FL", "GraphicEQ: 20 3; 20000 3\n"), ("FR", "Filter 1: ON PK Fc 1000 Hz Gain 6 dB Q 1.0\nFilter 2: ON PK Fc 30000 Hz Gain 6 dB Q 1.0\n")]);
+    let eq = render("FL,FR", "mode = passthrough\neq = parametric\n", &input, 1024);
+    assert!(eq[FL] == plain[FL], "nothing in FL's curve plays: flat");
+    let st = status();
+    assert!(st.contains("eq=parametric FR\n") && st.contains("eq FL: nothing in it plays"), "{st}");
+    assert!(st.contains("eq FR: the filter at 30000 Hz is at or above half the rate (48000 Hz): dropped"), "{st}");
+    let (e, k) = worst(&eq[FR], &apply(&[peaking(1000.0, 6.0, 1.0)], &plain[FR]));
+    assert!(e < 1e-5, "FR's 1 kHz filter plays: off by {e} at sample {k}");
+    // At 96 kHz the 30 kHz filter plays (the status written at instantiate).
+    let desc = unsafe { &*ladspa_descriptor(0) };
+    let h = unsafe { (desc.instantiate.unwrap())(desc, 96000) };
+    assert!(!h.is_null());
+    let st = status();
+    unsafe { (desc.cleanup.unwrap())(h) };
+    assert!(st.contains("eq=parametric FR\n") && !st.contains("dropped"), "at 96 kHz:\n{st}");
+}
+
 fn headphones_ears_get_their_own_curve() {
     // HRTF tables: optimised builds only (unoptimised they take minutes), as no_alloc.rs.
     if cfg!(debug_assertions) || !std::path::Path::new("/usr/share/libmysofa/default.sofa").exists() {
@@ -424,6 +467,8 @@ fn per_speaker_eq() {
     exact_in_any_call_size();
     a_design_change_keeps_the_eq();
     an_eq_edit_crossfades_old_to_new();
+    the_eq_runs_on_bass_managements_output();
+    a_curve_that_cannot_play_is_flat_with_a_warning();
     a_new_instance_has_a_cached_graphic_eq_from_its_first_sample();
     a_new_graphic_eq_plays_flat_then_fades_in();
     headphones_ears_get_their_own_curve();

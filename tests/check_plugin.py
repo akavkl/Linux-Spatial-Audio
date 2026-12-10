@@ -1724,6 +1724,76 @@ if BENCH:
                 inst.free()
             print("  %-15s %6d Hz  %-12s without %7.2f   with crossovers %7.2f" % (label, rate, what, row[0], row[1]))
 
+    # Per-speaker EQ on every channel of 7.1 in pass-through: ParametricEQ (10
+    # filters, as AutoEQ writes them), a GraphicEQ as AutoEQ writes one (its
+    # 127-point grid, the response of a smooth fit: 2859 taps at 48 kHz, 11489
+    # at 192 kHz) and a worst one (+-3 dB in half-octave steps from 20 Hz:
+    # 15642 taps at 48 kHz, the engine's 18432 at 192 kHz); and the AutoEQ-like
+    # GraphicEQ per ear in headphones mode (a plugin without EQ ignores the
+    # curves: the same rows show its cost).
+    def eq_curves(kind, files):
+        base = os.path.join(TMP, "eq", "check")
+        shutil.rmtree(base, ignore_errors=True)
+        os.makedirs(os.path.join(base, kind))
+        for name, text in files.items():
+            with open(os.path.join(base, kind, name + ".txt"), "w") as f:
+                f.write(text)
+
+    def settled(inst, label):
+        path = os.path.join(TMP, "spatial-audio", label + ".status")
+        start = time.time()
+        while any(w in open(path).read() for w in ("being built", "while the HRTF tables are built")):
+            assert time.time() - start < 300, "%s: never built" % label
+            inst.silence(1024)
+            inst.run(1024)
+            time.sleep(0.01)
+        for _ in range(16):     # past an EQ's settle-in and fade-in
+            inst.silence(1024)
+            inst.run(1024)
+
+    peq10 = "".join("Filter %d: ON PK Fc %d Hz Gain %d dB Q 1.4\n" % (k + 1, 40 * 2 ** k, 3 if k % 2 else -3) for k in range(10))
+
+    def fit_db(f):
+        # A 105 Hz shelf +6 dB, a 3 kHz dip, peaks at 6 and 9 kHz (analog magnitudes).
+        db = 10 * math.log10((10 ** (6 / 10) + (f / 105) ** 2) / (1 + (f / 105) ** 2))
+        for fc, gain, q in ((3000, -3, 2), (6000, 4, 4), (9000, -5, 3)):
+            a, x = 10 ** (gain / 40), f / fc
+            db += 10 * math.log10(((1 - x * x) ** 2 + (x * a / q) ** 2) / ((1 - x * x) ** 2 + (x / (a * q)) ** 2))
+        return db
+    def autoeq_like(offset):
+        return "GraphicEQ: " + "; ".join("%d %.1f" % (round(20 * 1.0563 ** k), fit_db(20 * 1.0563 ** k) + offset) for k in range(127)) + "\n"
+    geq = autoeq_like(0.0)
+    geq_worst = "GraphicEQ: " + "; ".join("%.4g %.2f" % (20 * 2 ** (k / 2), 3 * math.sin(k)) for k in range(21)) + "\n"
+    print("\nper-speaker EQ on every channel, 7.1 pass-through, us per 1024-sample block:")
+    for rate in (48000, 192000):
+        for label, chans, what in (("master", seven, "7.1 stream"), ("master_decoder", range(g.NCH), "64 channels")):
+            row = []
+            for kind, text in ((None, None), ("parametric", peq10), ("graphic", geq), ("graphic", geq_worst)):
+                if kind:
+                    eq_curves(kind, {n: text for n in g.STANDARD_LAYOUTS["7.1"]})
+                inst = Inst(label, rate)
+                inst.apply(configure(g.STANDARD_LAYOUTS["7.1"], device=["eq = %s" % kind] if kind else ()))
+                settled(inst, label)
+                feed(inst, chans)
+                row.append(bench(inst))
+                inst.free()
+            print("  %-15s %6d Hz  %-12s without %7.2f   ParametricEQ x10 %7.2f   GraphicEQ %7.2f   worst GraphicEQ %7.2f" % ((label, rate, what) + tuple(row)))
+    if os.path.exists(KEMAR):
+        print("\nper-speaker EQ per ear, headphones (KEMAR, stereo device, every input busy), us per 1024-sample block:")
+        eq_curves("graphic", {"FL": geq, "FR": autoeq_like(0.5)})
+        for rate in (48000, 192000):
+            for label, n_in in (("master", g.NPOS), ("master_decoder", g.NCH)):
+                row = []
+                for dev in ((), ["eq = graphic"]):
+                    inst = Inst(label, rate)
+                    inst.apply(configure(g.STANDARD_LAYOUTS["stereo"], mode="headphones", device=dev))
+                    settled(inst, label)
+                    feed(inst, range(n_in))
+                    row.append(bench(inst))
+                    inst.free()
+                print("  %-15s %6d Hz  without %7.2f   GraphicEQ per ear %7.2f" % (label, rate, row[0], row[1]))
+    shutil.rmtree(os.path.join(TMP, "eq"), ignore_errors=True)
+
     # Convolution engine, headphone-sized: every input to both ears, 530 taps
     # (MIT KEMAR's length at 48 kHz after onset trim), per call of n samples.
     def bench_n(inst, n, reps):

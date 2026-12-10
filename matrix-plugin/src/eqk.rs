@@ -172,9 +172,9 @@ pub fn settle_samples(sections: &[[f64; 5]]) -> usize {
 }
 
 /// A GraphicEQ's minimum-phase FIR at `rate` (real cepstrum, f64): the
-/// curve on a fine grid, designed at the engine's longest filter and trimmed
-/// where its tail falls below -120 dB of its energy; and the largest
-/// deviation (dB) of the FIR's magnitude from the curve between
+/// curve on a fine grid, designed at the engine's longest filter, then cut
+/// to the shortest length within 0.05 dB of the curve (see below); and the
+/// largest deviation (dB) of the FIR's magnitude from the curve between
 /// max(20 Hz, the lowest point) and min(20 kHz, 0.45 x rate).
 pub fn graphic_fir(points: &[(f64, f64)], rate: f64) -> (Vec<f32>, f64) {
     use realfft::RealFftPlanner;
@@ -663,18 +663,23 @@ mod tests {
     }
 
     #[test]
-    fn an_autoeq_curve_is_met_within_0_1_db_at_48k() {
+    fn an_autoeq_curve_is_met_within_0_1_db_at_every_rate() {
         let p = autoeq_like();
-        let (h, dev) = graphic_fir(&p, 48000.0);
-        assert!(dev < 0.1, "deviation {dev} dB");
-        // Measured here, by a direct DFT of the taps, not taken from `dev`.
-        for f in [30.0, 100.0, 1000.0, 3000.0, 10000.0] {
-            let w = 2.0 * std::f64::consts::PI * f / 48000.0;
-            let (re, im) = h.iter().enumerate().fold((0.0, 0.0), |(re, im), (k, &x)| (re + x as f64 * (w * k as f64).cos(), im - x as f64 * (w * k as f64).sin()));
-            let got = 10.0 * (re * re + im * im).log10();
-            assert!((got - crate::eq::graphic_db(&p, f)).abs() < 0.1, "{f} Hz: {got} against {}", crate::eq::graphic_db(&p, f));
+        for rate in [44100.0, 48000.0, 96000.0, 192000.0] {
+            let (h, dev) = graphic_fir(&p, rate);
+            assert!(dev < 0.1, "{rate}: deviation {dev} dB");
+            // Measured here, by a direct DFT of the taps, not taken from `dev`.
+            for f in [30.0, 100.0, 1000.0, 3000.0, 10000.0, 19000.0] {
+                let w = 2.0 * std::f64::consts::PI * f / rate;
+                let (re, im) = h.iter().enumerate().fold((0.0, 0.0), |(re, im), (k, &x)| (re + x as f64 * (w * k as f64).cos(), im - x as f64 * (w * k as f64).sin()));
+                let got = 10.0 * (re * re + im * im).log10();
+                assert!((got - crate::eq::graphic_db(&p, f)).abs() < 0.1, "{rate}, {f} Hz: {got} against {}", crate::eq::graphic_db(&p, f));
+            }
+            assert!(h.len() <= crate::engine::MAX_TAPS, "{rate}: {} taps", h.len());
+            if rate == 48000.0 {
+                assert!(h.len() < crate::engine::MAX_TAPS / 2, "trimmed: {} taps", h.len());
+            }
         }
-        assert!(h.len() <= crate::engine::MAX_TAPS && h.len() < crate::engine::MAX_TAPS / 2, "trimmed: {} taps", h.len());
     }
 
     #[test]

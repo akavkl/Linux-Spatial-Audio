@@ -1,6 +1,6 @@
 [package]
 name = "spatial-audio"
-version = "3.0.3"
+version = "3.0.4"
 edition = "2024"
 description = "The spatial-audio command and GUI for the PipeWire Master (Linux Spatial Audio)"
 publish = false

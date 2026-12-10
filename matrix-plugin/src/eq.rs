@@ -516,6 +516,114 @@ mod tests {
         }
     }
 
+    /// (re, im) for the reference responses (this module is also compiled
+    /// into the control crate, which has no complex type).
+    #[derive(Clone, Copy)]
+    struct Cx(f64, f64);
+
+    impl Cx {
+        fn add(self, o: Cx) -> Cx {
+            Cx(self.0 + o.0, self.1 + o.1)
+        }
+        fn mul(self, o: Cx) -> Cx {
+            Cx(self.0 * o.0 - self.1 * o.1, self.0 * o.1 + self.1 * o.0)
+        }
+        fn div(self, o: Cx) -> Cx {
+            let d = o.0 * o.0 + o.1 * o.1;
+            Cx((self.0 * o.0 + self.1 * o.1) / d, (self.1 * o.0 - self.0 * o.1) / d)
+        }
+        fn scale(self, k: f64) -> Cx {
+            Cx(self.0 * k, self.1 * k)
+        }
+        fn abs(self) -> f64 {
+            self.0.hypot(self.1)
+        }
+    }
+
+    /// The biquad's complex response at `f`.
+    fn digital(c: &[f64; 5], f: f64, rate: f64) -> Cx {
+        let w = 2.0 * PI * f / rate;
+        let z1 = Cx(w.cos(), -w.sin());
+        let z2 = z1.mul(z1);
+        Cx(c[0], 0.0).add(z1.scale(c[1])).add(z2.scale(c[2])).div(Cx(1.0, 0.0).add(z1.scale(c[3])).add(z2.scale(c[4])))
+    }
+
+    /// The analog prototype each type is the bilinear transform of, prewarped
+    /// at fc (the cookbook's derivation; the corner shelves' as Task 1 defined
+    /// them): (numerator, denominator) coefficients of s^2, s and 1, with the
+    /// cookbook's Q from a bandwidth or a shelf slope.
+    fn prototype(f: &Filter, rate: f64) -> ([f64; 3], [f64; 3]) {
+        let w0 = 2.0 * PI * f.fc / rate;
+        let q = match (f.q, f.bw_oct) {
+            (Some(q), _) => q,
+            (None, Some(bw)) => 1.0 / (2.0 * (LN_2 / 2.0 * bw * w0 / w0.sin()).sinh()),
+            _ => 1.0 / SQRT_2,
+        };
+        let (a, g) = (10f64.powf(f.gain_db / 40.0), 10f64.powf(f.gain_db / 20.0));
+        match f.ty {
+            Type::Pk => ([1.0, a / q, 1.0], [1.0, 1.0 / (a * q), 1.0]),
+            Type::Lp | Type::Lpq => ([0.0, 0.0, 1.0], [1.0, 1.0 / q, 1.0]),
+            Type::Hp | Type::Hpq => ([1.0, 0.0, 0.0], [1.0, 1.0 / q, 1.0]),
+            Type::Bp => ([0.0, 1.0 / q, 0.0], [1.0, 1.0 / q, 1.0]),
+            Type::No => ([1.0, 0.0, 1.0], [1.0, 1.0 / q, 1.0]),
+            Type::Ap => ([1.0, -1.0 / q, 1.0], [1.0, 1.0 / q, 1.0]),
+            Type::Ls | Type::Lsc | Type::Hs | Type::Hsc => {
+                let inv_q = match f.q {
+                    Some(q) => 1.0 / q,
+                    None => ((a + 1.0 / a) * (12.0 / f.slope_db.unwrap_or(12.0) - 1.0) + 2.0).sqrt(),
+                };
+                let m = a.sqrt() * inv_q;
+                if matches!(f.ty, Type::Ls | Type::Lsc) { ([a, a * m, a * a], [a, m, 1.0]) } else { ([a * a, a * m, a], [1.0, m, a]) }
+            }
+            Type::Ls6 => ([0.0, 1.0, g], [0.0, 1.0, 1.0]),
+            Type::Hs6 => ([0.0, g, 1.0], [0.0, 1.0, 1.0]),
+            Type::Ls12 => ([1.0, (2.0 * g).sqrt(), g], [1.0, SQRT_2, 1.0]),
+            Type::Hs12 => ([g, (2.0 * g).sqrt(), 1.0], [1.0, SQRT_2, 1.0]),
+        }
+    }
+
+    #[test]
+    fn every_type_matches_its_analog_prototype_in_magnitude_and_phase() {
+        let f = |ty, fc, gain_db, q, bw_oct, slope_db| Filter { ty, fc, gain_db, q, bw_oct, slope_db };
+        let filters = [
+            f(Type::Pk, 1000.0, 6.0, Some(1.0), None, None),
+            f(Type::Pk, 25.0, -9.0, Some(4.3), None, None),
+            f(Type::Pk, 12000.0, -3.0, None, Some(1.0), None),
+            f(Type::Lp, 1000.0, 0.0, None, None, None),
+            f(Type::Lpq, 3000.0, 0.0, Some(2.0), None, None),
+            f(Type::Hp, 80.0, 0.0, None, None, None),
+            f(Type::Hpq, 500.0, 0.0, Some(0.5), None, None),
+            f(Type::Bp, 1000.0, 0.0, Some(2.0), None, None),
+            f(Type::Bp, 2000.0, 0.0, None, Some(0.5), None),
+            f(Type::No, 1000.0, 0.0, Some(2.0), None, None),
+            f(Type::Ap, 700.0, 0.0, Some(0.7), None, None),
+            f(Type::Ls, 200.0, 6.0, None, None, None),
+            f(Type::Hs, 4000.0, -6.0, None, None, Some(9.0)),
+            f(Type::Lsc, 105.0, 5.8, Some(0.7), None, None),
+            f(Type::Lsc, 300.0, -4.0, None, None, Some(6.0)),
+            f(Type::Hsc, 10000.0, 3.0, Some(1.2), None, None),
+            f(Type::Ls6, 200.0, 12.0, None, None, None),
+            f(Type::Hs6, 3000.0, -12.0, None, None, None),
+            f(Type::Ls12, 150.0, -10.0, None, None, None),
+            f(Type::Hs12, 8000.0, 9.0, None, None, None),
+        ];
+        for rate in RATES {
+            for x in &filters {
+                let c = biquad(x, rate).unwrap();
+                let (n, d) = prototype(x, rate);
+                let k = (PI * x.fc / rate).tan();
+                for at in [20.0, 100.0, x.fc / 2.0, x.fc, 2.0 * x.fc, 5000.0, 0.45 * rate].into_iter().filter(|&v| v < 0.5 * rate) {
+                    let s = Cx(0.0, (PI * at / rate).tan() / k);
+                    let s2 = s.mul(s);
+                    let want = s2.scale(n[0]).add(s.scale(n[1])).add(Cx(n[2], 0.0)).div(s2.scale(d[0]).add(s.scale(d[1])).add(Cx(d[2], 0.0)));
+                    let got = digital(&c, at, rate);
+                    let err = got.add(want.scale(-1.0)).abs();
+                    assert!(err < 1e-8 * (1.0 + want.abs()), "{:?} {} Hz at {at} Hz, {rate}: off by {err}", x.ty, x.fc);
+                }
+            }
+        }
+    }
+
     #[test]
     fn above_nyquist_is_none() {
         assert!(biquad(&filter(Type::Pk, 25000.0, 3.0, Some(1.0)), 48000.0).is_none());
