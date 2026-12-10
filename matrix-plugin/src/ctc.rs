@@ -34,11 +34,17 @@ pub fn taps(set: &HrtfSet, rate: f64) -> usize {
 }
 
 /// Amplitude panning (tangent law, clamped to the pair, unit power) of
-/// azimuth `az` between speakers at `a` (left) and `b` (right) azimuths.
+/// azimuth `az` between speakers at `a` (left) and `b` (right) azimuths. The
+/// pair spans the shorter arc between them (a rear pair the back), measured
+/// from its middle towards `a`; a direction outside the arc goes to the
+/// nearer speaker, and one straight opposite the middle to both alike.
 fn pan(az: f64, a: f64, b: f64) -> (f64, f64) {
-    let half = 0.5 * (a - b).abs();
-    let mid = 0.5 * (a + b);
-    let x = crate::geometry::wrap180(az - mid).clamp(-half, half);
+    use crate::geometry::wrap180;
+    let arc = wrap180(a - b); // signed: positive when `a` lies anticlockwise of `b`
+    let half = 0.5 * arc.abs();
+    let mid = wrap180(b + 0.5 * arc);
+    let rel = wrap180(az - mid);
+    let x = if rel.abs() > 180.0 - 1e-9 { 0.0 } else { (rel * arc.signum()).clamp(-half, half) };
     let (t, th) = (x.to_radians().tan(), half.to_radians().tan());
     let (gl, gr) = if th.abs() < 1e-9 { (1.0, 1.0) } else { (th + t, th - t) };
     let n = (gl * gl + gr * gr).sqrt();
@@ -196,5 +202,29 @@ mod tests {
         assert!((l - r).abs() < 1e-12 && (l * l + r * r - 1.0).abs() < 1e-12);
         let (l, r) = pan(110.0, 30.0, -30.0);
         assert!((l - 1.0).abs() < 1e-12 && r.abs() < 1e-12, "clamped to the left speaker");
+    }
+
+    #[test]
+    fn panning_law_on_rear_pairs_and_behind() {
+        // A rear pair (RL/RR at +-110) spans the back: unit power, never a negative gain.
+        for az in [110.0, 135.0, 180.0, -180.0, -150.0, -110.0, 90.0, 0.0, -90.0, 30.0] {
+            let (l, r) = pan(az, 110.0, -110.0);
+            assert!(l >= 0.0 && r >= 0.0 && (l * l + r * r - 1.0).abs() < 1e-12, "{az}: ({l}, {r})");
+        }
+        let (l, r) = pan(110.0, 110.0, -110.0);
+        assert!((l - 1.0).abs() < 1e-12 && r.abs() < 1e-12, "at the left speaker: ({l}, {r})");
+        let (l, r) = pan(-100.0, 110.0, -110.0);
+        assert!(l.abs() < 1e-12 && (r - 1.0).abs() < 1e-12, "beyond the right speaker, towards the front: ({l}, {r})");
+        let (l, r) = pan(-120.0, 110.0, -110.0);
+        assert!(r > l && l > 0.0, "inside the arc, near the right speaker: ({l}, {r})");
+        let (l, r) = pan(180.0, 110.0, -110.0);
+        assert!((l - r).abs() < 1e-12, "the middle of the rear arc: ({l}, {r})");
+        let (l, r) = pan(150.0, 110.0, -110.0);
+        assert!(l > r, "left of the middle behind: ({l}, {r})");
+        // Straight behind a front pair: as near to either speaker, so equal gains.
+        for az in [180.0, -180.0] {
+            let (l, r) = pan(az, 30.0, -30.0);
+            assert!((l - r).abs() < 1e-12, "{az} behind +-30: ({l}, {r})");
+        }
     }
 }

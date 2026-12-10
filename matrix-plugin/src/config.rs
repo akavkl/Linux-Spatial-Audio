@@ -49,6 +49,12 @@ pub const OBJECT_MIN_DISTANCE_RANGE: (f64, f64) = (0.01, 100.0);
 /// not finite (`inf` and `nan` parse as numbers) is ignored with a warning,
 /// so what was there stays (the default, or the `[global]` value under a
 /// device's own); one outside `lo..=hi` is clamped into it, with a warning.
+/// An azimuth in degrees as the same direction in (-180, 180].
+fn wrap_azimuth(az: f64) -> f64 {
+    let w = az.rem_euclid(360.0);
+    if w > 180.0 { w - 360.0 } else { w }
+}
+
 fn number(warnings: &mut Vec<String>, key: &str, v: &str, (lo, hi): (f64, f64)) -> Option<f64> {
     let range = if hi.is_finite() { format!("from {lo} to {hi}") } else { format!("at least {lo}") };
     match v.trim().parse::<f64>() {
@@ -256,14 +262,16 @@ impl Config {
                     "angles" => {
                         for item in v.split(',').filter(|s| !s.trim().is_empty()) {
                             let parts: Vec<&str> = item.split(':').map(str::trim).collect();
-                            // An azimuth that cannot be read or is not finite refuses the item.
-                            let az = parts.get(1).and_then(|a| a.parse::<f64>().ok()).filter(|a| a.is_finite());
+                            // An azimuth that cannot be read or is not finite refuses the item;
+                            // one outside (-180, 180] is the same direction taken modulo 360.
+                            let az = parts.get(1).and_then(|a| a.parse::<f64>().ok()).filter(|a| a.is_finite()).map(wrap_azimuth);
                             match (parts.first().and_then(|n| position_index(n)), az) {
                                 (Some(i), Some(az)) => {
-                                    // No elevation, or one that cannot be read: the standard one.
+                                    // No elevation: the standard one. One that cannot be read
+                                    // is ignored: the elevation already there stays.
                                     let key = format!("angles: elevation of {}", NAMES[i]);
                                     let el = match parts.get(2) {
-                                        Some(e) => number(&mut c.warnings, &key, e, ELEVATION_RANGE).unwrap_or(EL[i]),
+                                        Some(e) => number(&mut c.warnings, &key, e, ELEVATION_RANGE).unwrap_or(c.angles[i].1),
                                         None => EL[i],
                                     };
                                     c.angles[i] = (az, el);
@@ -457,7 +465,7 @@ mod tests {
         let c = Config::from_text(ACTIVE, s);
         assert_eq!(c.angles[fl], (AZ[fl], EL[fl]), "a non-finite azimuth: the item is refused");
         assert_eq!(c.angles[fr], (-30.0, 90.0), "an elevation above 90 is clamped");
-        assert_eq!(c.angles[fc], (5.0, EL[fc]), "an unreadable elevation: the standard one");
+        assert_eq!(c.angles[fc], (5.0, EL[fc]), "an unreadable elevation: the one already there (the standard one)");
         assert_eq!(c.angles[sl], (AZ[sl], EL[sl]), "a NaN azimuth: the item is refused");
         assert_eq!(c.angles[sr], (-100.0, -90.0), "an elevation below -90 is clamped");
         assert_eq!(c.warnings.len(), 5, "{:?}", c.warnings);
@@ -465,6 +473,24 @@ mod tests {
         let c = Config::from_text(ACTIVE, "[global]\nangles = FL:25, FR:-25:90\n");
         assert_eq!((c.angles[fl], c.angles[fr]), ((25.0, EL[fl]), (-25.0, 90.0)));
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn azimuths_are_taken_modulo_360() {
+        let (fl, fr, rc) = ["FL", "FR", "RC"].map(|n| position_index(n).unwrap()).into();
+        let c = Config::from_text(ACTIVE, "[global]\nangles = FL:-330, FR:330, RC:-180\n");
+        assert_eq!((c.angles[fl].0, c.angles[fr].0, c.angles[rc].0), (30.0, -30.0, 180.0));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(Config::from_text(ACTIVE, "[global]\nangles = FR:330\n").angles, Config::from_text(ACTIVE, "[global]\nangles = FR:-30\n").angles);
+    }
+
+    #[test]
+    fn an_unreadable_elevation_keeps_the_one_already_there() {
+        let fl = position_index("FL").unwrap();
+        let s = "[global]\nangles = FL:30:10\n[device \"alsa_output.x\"]\nangles = FL:25:x\n";
+        let c = Config::from_text(ACTIVE, s);
+        assert_eq!(c.angles[fl], (25.0, 10.0), "the [global] elevation stays");
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
     }
 
     #[test]
