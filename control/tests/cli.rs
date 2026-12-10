@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use spatial_audio::apply::{MSG_NOTHING, MSG_REACTIVATE, MSG_UNREACHABLE};
 use spatial_audio::cli::{Io, Live, USAGE, run};
+use spatial_audio::config::{Config, Mode, position_index};
 use spatial_audio::pw::ObjValues;
 use spatial_audio::state::Paths;
 
@@ -128,6 +129,37 @@ fn distance_and_level_lists_like_check_cli() {
     let (code, _, err) = cmd(&f, &mut quiet(), "distance FL:0.1 --device dev");
     assert_eq!((code, err.as_str()), (1, "distance: 'FL:0.1' must be a number 0.2 or more\n"));
     assert_eq!(f.settings(), before, "a refused value writes nothing");
+}
+
+/// What the plugin reads from the settings file for device `dev`.
+fn plugin(f: &Files, dev: &str) -> Config {
+    Config::from_text(&format!("[spatial-audio-active]\nserial=1\ndevice={dev}\npositions=FL,FR\ntype=speakers\n"), &f.settings())
+}
+
+#[test]
+fn a_list_split_over_lines_is_merged_as_the_plugin_reads_it() {
+    // The plugin adds a device's distances up over every line and section;
+    // the command sets FR in that list and writes it as one line.
+    let f = Files::new("split-list");
+    f.write(&f.paths.settings, "[device \"dev\"]\ndistances = FL:2\ndistances = FR:3\n\n[device  \"dev\"]\ndistances = SL:2.5\n");
+    let (code, out, _) = cmd(&f, &mut quiet(), "distance FR:4 --device dev");
+    assert_eq!((code, out.lines().next()), (0, Some("dev: distance FL:2, FR:4, SL:2.5")));
+    let c = plugin(&f, "dev");
+    let sl = position_index("SL").unwrap();
+    assert_eq!((c.distances[0], c.distances[1], c.distances[sl]), (Some(2.0), Some(4.0), Some(2.5)), "{}", f.settings());
+    assert_eq!(cmd(&f, &mut quiet(), "distance --device dev").1, "dev: distance FL:2, FR:4, SL:2.5\n");
+    cmd(&f, &mut quiet(), "distance standard --device dev");
+    assert!(plugin(&f, "dev").distances.iter().all(Option::is_none), "{}", f.settings());
+}
+
+#[test]
+fn a_repeated_key_is_set_where_the_plugin_reads_it() {
+    let f = Files::new("repeated-key");
+    f.write(&f.paths.settings, "[device \"dev\"]\nmode = speakers\nmode = headphones\n\n[device  \"dev\"]\nmode = speakers\n");
+    let (code, _, _) = cmd(&f, &mut quiet(), "mode passthrough --device dev");
+    assert_eq!(code, 0);
+    assert_eq!(plugin(&f, "dev").mode, Mode::Passthrough, "{}", f.settings());
+    assert_eq!(cmd(&f, &mut quiet(), "mode --device dev").1, "dev: mode passthrough\n");
 }
 
 #[test]

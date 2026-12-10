@@ -154,7 +154,7 @@ impl Model {
             }
             l.level[i] = c.levels[i];
         }
-        l.angle_item = angle_items(self.base.device_items(&dev, "angles")).0;
+        l.angle_item = angle_items(&self.base.device_items(&dev, "angles")).0;
         for item in self.base.device_items(&dev, "levels").split(',') {
             if let Some((i, _)) = item_value(item, MIN_LEVEL_DB, 0.0) {
                 l.level_set |= bit(i);
@@ -351,7 +351,7 @@ impl Model {
             let h = &self.held;
             let mut items: Vec<String> =
                 self.present().filter(|&i| h.angle_item & bit(i) != 0).map(|i| format!("{}:{}:{}", NAMES[i], g(h.az[i]), g(h.el[i]))).collect();
-            let (_, bad) = angle_items(self.base.device_items(&dev, "angles"));
+            let (_, bad) = angle_items(&self.base.device_items(&dev, "angles"));
             for item in self.base.device_items(&dev, "angles").split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 if bad.iter().any(|b| b == item) {
                     dropped.push(item.to_string());

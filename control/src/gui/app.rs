@@ -12,7 +12,7 @@ use crate::gui::gpu::{self, GpuEntry};
 use crate::gui::model::{Model, Scope, active_text};
 use crate::gui::objects_tab::{self, ObjHeld};
 use crate::gui::{settings_panel, speakers_tab, status_tab};
-use crate::ini::{Settings, write_edits};
+use crate::ini::{Settings, read_text, write_edits};
 use crate::pw::{Cmd, Graph};
 use crate::state::{Kv, Paths, read_statuses};
 use crate::watch::{ACTIVE, SETTINGS};
@@ -81,7 +81,7 @@ impl App {
     pub fn new(backend: Box<dyn Backend>, paths: Paths, gpus: Vec<GpuEntry>) -> App {
         let (generation, graph) = backend.snapshot();
         let active = Kv::read(&paths.active);
-        let settings_text = std::fs::read_to_string(&paths.settings).unwrap_or_default();
+        let settings_text = read_text(&paths.settings);
         let mut app = App {
             backend,
             paths,
@@ -153,7 +153,7 @@ impl App {
         }
         let files = self.backend.take_files();
         if files & SETTINGS != 0 {
-            self.settings_text = std::fs::read_to_string(&self.paths.settings).unwrap_or_default();
+            self.settings_text = read_text(&self.paths.settings);
             self.model.reload(&self.settings_text);
         }
         if files & ACTIVE != 0 {
@@ -248,7 +248,7 @@ impl App {
             self.result = format!("cannot write {}: {e}", self.paths.settings.display());
             return false;
         }
-        self.settings_text = std::fs::read_to_string(&self.paths.settings).unwrap_or_default();
+        self.settings_text = read_text(&self.paths.settings);
         self.model.discard();
         self.model.reload(&self.settings_text);
         self.refresh_status();
@@ -681,6 +681,33 @@ pub(crate) mod tests {
         frame(&mut a, &ctx);
         assert_eq!(a.model().own(HRTF).as_deref(), Some("/x.sofa"), "the new value is shown");
         assert_eq!(a.model().own(LATENCY).as_deref(), Some("9"), "the held edit stays");
+    }
+
+    /// A settings file with one Latin-1 byte (a degree sign in a comment).
+    fn latin1(latency: &str) -> Vec<u8> {
+        let mut b = format!("[device \"{X4}\"]\n# FL at 30").into_bytes();
+        b.push(0xb0);
+        b.extend_from_slice(format!("\nlatency_ms = {latency}\n").as_bytes());
+        b
+    }
+
+    #[test]
+    fn a_latin1_settings_file_is_read_and_applied() {
+        let e = env("latin1");
+        std::fs::write(&e.paths.settings, latin1("7")).unwrap();
+        let mut a = app(&e);
+        let ctx = egui::Context::default();
+        assert_eq!(a.model().own(LATENCY).as_deref(), Some("7"), "read at start");
+        std::fs::write(&e.paths.settings, latin1("9")).unwrap();
+        e.stub.with(|s| s.files |= SETTINGS);
+        frame(&mut a, &ctx);
+        assert_eq!(a.model().own(LATENCY).as_deref(), Some("9"), "read again after an outside change");
+        a.model_mut().set_key(MODE, "headphones".into());
+        assert!(a.apply(), "{}", a.result_line());
+        let mut want = latin1("9");
+        want.extend_from_slice(b"mode = headphones\n");
+        assert_eq!(std::fs::read(&e.paths.settings).unwrap(), want, "the Latin-1 byte kept");
+        assert_eq!(a.model().own(LATENCY).as_deref(), Some("9"), "read again after Apply");
     }
 
     #[test]
