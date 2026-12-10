@@ -3,7 +3,7 @@
 
 use eframe::egui;
 
-use crate::config::{MIN_DISTANCE_M, MIN_LEVEL_DB, Mode};
+use crate::config::{CROSSOVER_RANGE, MIN_DISTANCE_M, MIN_LEVEL_DB, Mode};
 use crate::gui::model::Model;
 use crate::gui::view3d::{Camera, Frame, View, drag_on_plane, from_xyz, pick, project_all, to_xyz};
 use crate::layouts::PAIR_TOL;
@@ -60,7 +60,7 @@ fn notes(ui: &mut egui::Ui, model: &Model) {
             ui.colored_label(ui.visuals().warn_fg_color, w);
         }
     } else {
-        ui.weak("Distances and levels act in speakers mode only.");
+        ui.weak("Distances and levels act in speakers mode only; crossovers in speakers and pass-through mode.");
     }
     ui.add_space(6.0);
 }
@@ -77,8 +77,8 @@ fn table(ui: &mut egui::Ui, model: &mut Model) {
 
 fn table_rows(ui: &mut egui::Ui, model: &mut Model, dd: &[f64; N_POS], h: &crate::gui::model::Layout) {
     egui::ScrollArea::vertical().show(ui, |ui| {
-        egui::Grid::new("speakers").striped(true).num_columns(5).spacing([10.0, 6.0]).show(ui, |ui| {
-            for t in ["Speaker", "Azimuth", "Elevation", "Distance", "Level"] {
+        egui::Grid::new("speakers").striped(true).num_columns(6).spacing([10.0, 6.0]).show(ui, |ui| {
+            for t in ["Speaker", "Azimuth", "Elevation", "Distance", "Level", "Crossover"] {
                 ui.strong(t);
             }
             ui.end_row();
@@ -124,6 +124,25 @@ fn table_rows(ui: &mut egui::Ui, model: &mut Model, dd: &[f64; N_POS], h: &crate
                         model.reset_level(i);
                     }
                 });
+                // Bass management: a small speaker's crossover; unset, the speaker
+                // plays full range (its field says so; a drag or a number sets it).
+                ui.horizontal(|ui| {
+                    if IS_LFE[i] {
+                        ui.weak("plays the bass");
+                        return;
+                    }
+                    let set = h.xover_set & b != 0;
+                    let mut hz = if set { h.xover[i] } else { CROSSOVER_RANGE.0 };
+                    let field = egui::DragValue::new(&mut hz).range(CROSSOVER_RANGE.0..=CROSSOVER_RANGE.1).clamp_existing_to_range(false).speed(1.0);
+                    let field = if set { field.suffix(" Hz") } else { field.custom_formatter(|_, _| "full range".to_string()) };
+                    let hint = "below it, what the speaker would play goes to the LFE outputs (without one, to the speakers without a crossover)";
+                    if ui.add(field).on_hover_text(hint).changed() {
+                        model.set_crossover(i, hz);
+                    }
+                    if set && ui.small_button("↺").on_hover_text("full range").clicked() {
+                        model.reset_crossover(i);
+                    }
+                });
                 ui.end_row();
             }
         });
@@ -137,6 +156,9 @@ fn table_rows(ui: &mut egui::Ui, model: &mut Model, dd: &[f64; N_POS], h: &crate
             }
             if ui.button("Reset levels").clicked() {
                 model.reset_all_levels();
+            }
+            if ui.button("Reset crossovers").clicked() {
+                model.reset_all_crossovers();
             }
         });
     });
@@ -353,7 +375,7 @@ mod tests {
         ctx.enable_accesskit();
         frame_spins(&ctx, &mut model, &mut state, vec![]);
         let spins = frame_spins(&ctx, &mut model, &mut state, vec![]);
-        assert_eq!(spins.len(), 8, "FL and FR rows: azimuth, elevation, distance, level");
+        assert_eq!(spins.len(), 10, "FL and FR rows: azimuth, elevation, distance, level, crossover");
         let dist = spins[2]; // FL's distance
         frame_spins(&ctx, &mut model, &mut state, vec![egui::Event::PointerMoved(dist)]);
         frame_spins(&ctx, &mut model, &mut state, vec![button(dist, true)]);
@@ -364,6 +386,33 @@ mod tests {
         }
         frame_spins(&ctx, &mut model, &mut state, vec![]);
         assert_eq!(model.held().dist[fl], 2.5, "typed 2.5 into FL's distance");
+    }
+
+    /// An unset crossover shows "full range" in its field; typing a number
+    /// there sets it (bass management).
+    #[test]
+    fn typing_a_crossover_into_full_range_sets_it() {
+        let fl = position_index("FL").unwrap();
+        let settings = "[device \"dev\"]\nmode = passthrough\n";
+        let mut model = Model::load(Scope::Device("dev".into()), settings, Some(&active_text("dev", "FL,FR,LFE", "speakers")));
+        let mut state = ViewState::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        frame_spins(&ctx, &mut model, &mut state, vec![]);
+        let spins = frame_spins(&ctx, &mut model, &mut state, vec![]);
+        assert_eq!(spins.len(), 14, "FL and FR: five fields each; LFE: no crossover");
+        let xo = spins[4]; // FL's crossover
+        frame_spins(&ctx, &mut model, &mut state, vec![egui::Event::PointerMoved(xo)]);
+        frame_spins(&ctx, &mut model, &mut state, vec![button(xo, true)]);
+        frame_spins(&ctx, &mut model, &mut state, vec![button(xo, false)]);
+        for (k, c) in [(egui::Key::Num8, "8"), (egui::Key::Num0, "0")] {
+            frame_spins(&ctx, &mut model, &mut state, vec![key(k, true), egui::Event::Text(c.into())]);
+            frame_spins(&ctx, &mut model, &mut state, vec![key(k, false)]);
+        }
+        frame_spins(&ctx, &mut model, &mut state, vec![key(egui::Key::Enter, true)]);
+        frame_spins(&ctx, &mut model, &mut state, vec![]);
+        let h = model.held();
+        assert_eq!((h.xover[fl], h.xover_set >> fl & 1), (80.0, 1), "typed 80 into FL's crossover");
     }
 
     #[test]

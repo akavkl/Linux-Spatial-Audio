@@ -780,7 +780,7 @@ pub(crate) mod tests {
     }
 
     /// Clicks field `field` of the Speakers table (row by row: azimuth,
-    /// elevation, distance, level) in the whole window and types `text`
+    /// elevation, distance, level, crossover) in the whole window and types `text`
     /// keystroke by keystroke, as the live window received it (2026-12-07):
     /// key and text, empty IME pre-edits and repaints without input, release.
     fn type_into(name: &str, field: usize, text: &str) -> (Env, App) {
@@ -818,7 +818,7 @@ pub(crate) mod tests {
         let preedit = || egui::Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None });
         spins(&mut a, vec![]);
         let all = spins(&mut a, vec![]);
-        assert_eq!(all.len(), 8, "{all:?}");
+        assert_eq!(all.len(), 10, "FL and FR: azimuth, elevation, distance, level, crossover: {all:?}");
         let at = all[field];
         spins(&mut a, vec![egui::Event::PointerMoved(at)]);
         spins(&mut a, vec![click(at, true)]);

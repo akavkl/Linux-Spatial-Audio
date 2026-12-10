@@ -138,6 +138,51 @@ fn distance_and_level_lists_like_check_cli() {
     assert_eq!(f.settings(), before, "a refused value writes nothing");
 }
 
+#[test]
+fn crossover_merges_like_distance() {
+    let f = Files::new("xover");
+    f.write(&f.paths.settings, "[device \"dev\"]\ncrossover = FL:80, FR:abc, SL:300\n");
+    let (code, out, _) = cmd(&f, &mut quiet(), "crossover SR:100 --device dev");
+    assert_eq!(code, 0);
+    assert!(out.contains("dropped unreadable item FR:abc"), "{out}");
+    // A value out of range stays as written: the plugin clamps it (SL:300 plays at 250).
+    assert!(f.settings().contains("crossover = FL:80, SL:300, SR:100"), "{}", f.settings());
+    let (_, shown, _) = cmd(&f, &mut quiet(), "crossover --device dev");
+    assert_eq!(shown, "dev: crossover FL:80, SL:300, SR:100\n");
+    let c = plugin(&f, "dev");
+    assert_eq!((c.crossover[0], c.crossover[1]), (Some(80.0), None), "what the plugin reads");
+}
+
+#[test]
+fn crossover_standard_clears_the_list() {
+    let f = Files::new("xover-standard");
+    f.write(&f.paths.settings, "[global]\nmode = speakers\n\n[device \"dev\"]\ncrossover = FL:80, FR:80\n");
+    let (code, out, _) = cmd(&f, &mut quiet(), "crossover standard --device dev");
+    assert_eq!((code, out.lines().next()), (0, Some("dev: crossover standard")));
+    assert!(!f.settings().contains("crossover = FL"), "{}", f.settings());
+    let (_, shown, _) = cmd(&f, &mut quiet(), "crossover --device dev");
+    assert_eq!(shown, "dev: crossover standard\n");
+    assert_eq!(plugin(&f, "dev").crossover[0], None);
+}
+
+#[test]
+fn crossover_out_of_range_is_refused_with_status_1() {
+    let f = Files::new("xover-range");
+    for (arg, msg) in [
+        ("FL:300", "crossover: 'FL:300' must be a number from 40 to 250\n"),
+        ("FL:20", "crossover: 'FL:20' must be a number from 40 to 250\n"),
+        ("FL:nan", "crossover: 'FL:nan' must be a number from 40 to 250\n"),
+        ("LFE:80", "crossover: 'LFE:80': LFE-type positions play the bass and take no crossover\n"),
+    ] {
+        let (code, _, err) = cmd(&f, &mut quiet(), &format!("crossover {arg} --device dev"));
+        assert_eq!((code, err.as_str()), (1, msg), "{arg}");
+    }
+    let (code, _, err) = cmd(&f, &mut quiet(), "crossover FL:80 --global");
+    assert_eq!(code, 1);
+    assert!(err.contains("is set per device only (no --global)"), "{err}");
+    assert!(!f.paths.settings.exists(), "refused before anything was written");
+}
+
 /// What the plugin reads from the settings file for device `dev`.
 fn plugin(f: &Files, dev: &str) -> Config {
     Config::from_text(&format!("[spatial-audio-active]\nserial=1\ndevice={dev}\npositions=FL,FR\ntype=speakers\n"), &f.settings())
@@ -370,6 +415,19 @@ fn hrtf_refuses_a_path_that_is_not_utf8() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.ends_with("x.sofa\" is not valid UTF-8, and settings.ini is UTF-8 text\n"), "{err}");
     assert!(!f.paths.settings.exists(), "nothing written");
+}
+
+#[test]
+fn status_shows_bass_management() {
+    let f = Files::new("status-bass");
+    f.write(&f.paths.active, "[spatial-audio-active]\ndevice=dev\npositions=FL,FR,LFE\nserial=3\ntype=speakers\n");
+    let st = "plugin=master\nserial=3\nmode=passthrough\nrendering=x\noutputs=FL,FR,LFE\nlatency_samples=0\n";
+    f.status("master", &format!("{st}bass=FL,FR -> LFE (80 Hz)\n"));
+    let (code, out, _) = cmd(&f, &mut quiet(), "status");
+    assert_eq!(code, 0);
+    assert!(out.contains("  latency:   0 samples (PipeWire last read -)\n  bass:      FL,FR -> LFE (80 Hz)\n"), "{out}");
+    f.status("master", st);
+    assert!(!cmd(&f, &mut quiet(), "status").1.contains("bass:"));
 }
 
 #[test]

@@ -3,7 +3,7 @@
 //! connected device as structs of arrays over the 35 positions. Effective
 //! values come from the plugin's own `config.rs`.
 
-use crate::config::{Config, ELEVATION_RANGE, LFE_GAIN_DB_RANGE, MIN_DISTANCE_M, MIN_LEVEL_DB, Mode, OBJECT_MAX_DISTANCE_RANGE, OBJECT_MIN_DISTANCE_RANGE};
+use crate::config::{CROSSOVER_RANGE, Config, ELEVATION_RANGE, LFE_GAIN_DB_RANGE, MIN_DISTANCE_M, MIN_LEVEL_DB, Mode, OBJECT_MAX_DISTANCE_RANGE, OBJECT_MIN_DISTANCE_RANGE};
 use crate::fmt::g;
 use crate::ini::{Edit, Settings, apply_edits, section_name};
 use crate::layouts::mirrored;
@@ -49,11 +49,25 @@ pub struct Layout {
     pub angle_item: u64,
     pub dist_set: u64,
     pub level_set: u64,
+    /// Crossover in Hz, valid where `xover_set` has the bit (bass management).
+    pub xover: [f64; N_POS],
+    pub xover_set: u64,
 }
 
 impl Default for Layout {
     fn default() -> Layout {
-        Layout { az: [0.0; N_POS], el: [0.0; N_POS], dist: [0.0; N_POS], level: [0.0; N_POS], present: 0, angle_item: 0, dist_set: 0, level_set: 0 }
+        Layout {
+            az: [0.0; N_POS],
+            el: [0.0; N_POS],
+            dist: [0.0; N_POS],
+            level: [0.0; N_POS],
+            present: 0,
+            angle_item: 0,
+            dist_set: 0,
+            level_set: 0,
+            xover: [0.0; N_POS],
+            xover_set: 0,
+        }
     }
 }
 
@@ -89,11 +103,12 @@ pub struct Model {
     inherited_angles: [(f64, f64); N_POS],
     held: Layout,
     held_keys: [Option<Held>; KEYS.len()],
-    /// Bit i: position i's angle, distance, level is edited (held until
-    /// Apply); the other positions follow the file.
+    /// Bit i: position i's angle, distance, level, crossover is edited (held
+    /// until Apply); the other positions follow the file.
     dirty_angles: u64,
     dirty_dists: u64,
     dirty_levels: u64,
+    dirty_xovers: u64,
 }
 
 impl Model {
@@ -112,6 +127,7 @@ impl Model {
             dirty_angles: 0,
             dirty_dists: 0,
             dirty_levels: 0,
+            dirty_xovers: 0,
         };
         m.reload(settings_text);
         m
@@ -147,6 +163,10 @@ impl Model {
                 l.dist_set |= bit(i);
             }
             l.level[i] = c.levels[i];
+            if let Some(x) = c.crossover[i] {
+                l.xover[i] = x;
+                l.xover_set |= bit(i);
+            }
         }
         for item in self.base.device_items(&dev, "angles").split(',') {
             if let Some(i) = angle_item(item) {
@@ -173,6 +193,9 @@ impl Model {
             }
             if self.dirty_levels & b != 0 {
                 (l.level[i], l.level_set) = (held.level[i], take_bit(l.level_set, held.level_set, b));
+            }
+            if self.dirty_xovers & b != 0 {
+                (l.xover[i], l.xover_set) = (held.xover[i], take_bit(l.xover_set, held.xover_set, b));
             }
         }
         self.held = l;
@@ -251,6 +274,24 @@ impl Model {
         self.dirty_levels |= bit(i);
     }
 
+    /// Held as the plugin takes it (clamped into 40-250 Hz); the subs
+    /// (LFE-type positions) play the bass and take none.
+    pub fn set_crossover(&mut self, i: usize, hz: f64) {
+        if IS_LFE[i] {
+            return;
+        }
+        self.held.xover[i] = written(hz.clamp(CROSSOVER_RANGE.0, CROSSOVER_RANGE.1));
+        self.held.xover_set |= bit(i);
+        self.dirty_xovers |= bit(i);
+    }
+
+    /// Full range: no crossover.
+    pub fn reset_crossover(&mut self, i: usize) {
+        self.held.xover[i] = 0.0;
+        self.held.xover_set &= !bit(i);
+        self.dirty_xovers |= bit(i);
+    }
+
     pub fn reset_level(&mut self, i: usize) {
         self.held.level[i] = 0.0;
         self.held.level_set &= !bit(i);
@@ -277,6 +318,12 @@ impl Model {
     pub fn reset_all_levels(&mut self) {
         for i in self.present() {
             self.reset_level(i);
+        }
+    }
+
+    pub fn reset_all_crossovers(&mut self) {
+        for i in self.present() {
+            self.reset_crossover(i);
         }
     }
 
@@ -307,13 +354,13 @@ impl Model {
     }
 
     pub fn has_edits(&self) -> bool {
-        self.held_keys.iter().any(Option::is_some) || self.dirty_angles | self.dirty_dists | self.dirty_levels != 0
+        self.held_keys.iter().any(Option::is_some) || self.dirty_angles | self.dirty_dists | self.dirty_levels | self.dirty_xovers != 0
     }
 
     pub fn discard(&mut self) {
         self.held = self.applied;
         self.held_keys = Default::default();
-        (self.dirty_angles, self.dirty_dists, self.dirty_levels) = (0, 0, 0);
+        (self.dirty_angles, self.dirty_dists, self.dirty_levels, self.dirty_xovers) = (0, 0, 0, 0);
     }
 
     /// The held edits as settings writes on `current`, the file as it is when
@@ -349,6 +396,12 @@ impl Model {
         if self.dirty_levels != 0 {
             let (v, bad) = merge_items(&current.device_items(&dev, "levels"), &changes(self.dirty_levels, h.level_set, &h.level), MIN_LEVEL_DB, 0.0);
             put("levels", (!v.is_empty()).then_some(v));
+            dropped.extend(bad);
+        }
+        if self.dirty_xovers != 0 {
+            // Items already there keep any finite value: the plugin clamps a crossover.
+            let (v, bad) = merge_items(&current.device_items(&dev, "crossover"), &changes(self.dirty_xovers, h.xover_set, &h.xover), f64::NEG_INFINITY, f64::INFINITY);
+            put("crossover", (!v.is_empty()).then_some(v));
             dropped.extend(bad);
         }
         (edits, dropped)
@@ -501,6 +554,29 @@ mod tests {
         assert!(out.contains("distances = FL:2, FR:2.5, SL:3"), "{out}");
         assert!(out.contains("levels = FL:-1, SR:-2"), "{out}");
         assert_eq!(dropped, vec!["XX:3".to_string(), "bogus".into()]);
+    }
+
+    #[test]
+    fn crossover_edits_are_held_per_position() {
+        let base = "[device \"dev\"]\ncrossover = FL:80, FR:90\n";
+        let mut m = model(base);
+        let (fl, fr) = (p("FL"), p("FR"));
+        assert_eq!((m.held().xover[fl], m.held().xover_set & bit(fl) != 0), (80.0, true));
+        m.set_crossover(fl, 300.0);
+        m.set_crossover(p("LFE"), 80.0);
+        assert_eq!(m.held().xover[fl], 250.0, "held within 40-250, as the plugin takes it");
+        assert_eq!(m.held().xover_set & bit(p("LFE")), 0, "the sub takes no crossover");
+        // Meanwhile the command sets FR's and SL's; Apply writes FL's only.
+        let outside = "[device \"dev\"]\ncrossover = FL:80, FR:95, SL:70\n";
+        m.reload(outside);
+        assert_eq!(m.held().xover[fr], 95.0, "the held layout shows the command's change");
+        let c = after(&m, outside);
+        assert_eq!((c.crossover[fl], c.crossover[fr], c.crossover[p("SL")]), (Some(250.0), Some(95.0), Some(70.0)));
+        m.reset_crossover(fr);
+        let c = after(&m, outside);
+        assert_eq!((c.crossover[fl], c.crossover[fr]), (Some(250.0), None), "reset: full range");
+        m.discard();
+        assert_eq!(m.held().xover[fl], 80.0, "discarded");
     }
 
     #[test]

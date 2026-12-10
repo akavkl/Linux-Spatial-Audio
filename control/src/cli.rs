@@ -10,7 +10,7 @@ use crate::apply::{MSG_NOTHING, MSG_REACTIVATE, MSG_TIMEOUT, MSG_UNREACHABLE, Ou
 use crate::fmt::{g, repr};
 use crate::ini::{Edit, Settings, section_name, update, write_edits};
 use crate::lists::{angle_item, merge_items, number, parse_items, position_list};
-use crate::positions::NAMES;
+use crate::positions::{IS_LFE, NAMES};
 use crate::pw::{OBJ_CONTROLS, ObjValues, Session, next_commit};
 use crate::state::{Kv, PLUGINS, Paths, read_statuses};
 use crate::watch::Watcher;
@@ -50,6 +50,13 @@ usage:
       Speakers mode: a level trim per speaker in dB, from 0 to -20, e.g.
       SL:-3. Sets the speakers named and keeps the others; "standard" clears
       the list. Per device only (no --global).
+  spatial-audio crossover [NAME:HZ,... | standard] [--device NAME]
+      Bass management (pass-through and speakers mode): the crossover of each
+      small speaker in Hz, from 40 to 250 (at most 120 with virtual
+      speakers), e.g. FL:80,FR:80. Below it, what the speaker would play goes
+      to the LFE outputs (without one, to the speakers without a crossover).
+      Sets the speakers named and keeps the others; "standard" clears the
+      list. Per device only (no --global).
   Without a value: show the setting. Default device: the one the Master
   plays into now.
   spatial-audio object N [X Y Z] [--gain G] [--ramp MS] [--distance on|off]
@@ -75,6 +82,7 @@ const MODES: [&str; 4] = ["auto", "headphones", "speakers", "passthrough"];
 const DEFAULT_HRTF: &str = "/usr/share/libmysofa/default.sofa";
 const MIN_DISTANCE_M: f64 = crate::config::MIN_DISTANCE_M;
 const MIN_LEVEL_DB: f64 = crate::config::MIN_LEVEL_DB;
+const CROSSOVER_RANGE: (f64, f64) = crate::config::CROSSOVER_RANGE;
 
 /// What the command needs from PipeWire and the files, behind a trait so the
 /// tests can stand in for it.
@@ -192,6 +200,9 @@ pub fn status_text(paths: &Paths, settings: &Settings) -> String {
         }
         if let Some(v) = st.get("speaker_correction").filter(|v| !v.is_empty()) {
             out += &format!("  correction: {v}\n");
+        }
+        if let Some(v) = st.get("bass").filter(|v| !v.is_empty()) {
+            out += &format!("  bass:      {v}\n");
         }
         if let Some(cached) = st.get("sh_cached_rates") {
             let todo = st.get("sh_prebuild_rates").unwrap_or("");
@@ -448,9 +459,23 @@ impl Cmd<'_, '_> {
             return Ok(self.apply_change());
         }
         let new: Vec<(usize, Option<f64>)> = parse_items(&args.join(" "), what, lo, hi)?.into_iter().map(|(i, v)| (i, Some(v))).collect();
+        // Crossovers: the subs play the bass, they are not high-passed. The
+        // plugin clamps a crossover out of range (an out-of-range distance or
+        // level it ignores), so the items already there keep any finite value.
+        let keep = if key == "crossover" {
+            // `parse_items` gave one entry per item, in order.
+            if let Some(k) = new.iter().position(|(i, _)| IS_LFE[*i]) {
+                let joined = args.join(" ");
+                let item = joined.split(',').map(str::trim).filter(|x| !x.is_empty()).nth(k).unwrap_or_default();
+                return Err(format!("crossover: {}: LFE-type positions play the bass and take no crossover", repr(item)));
+            }
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            (lo, hi)
+        };
         // Merged into the list as it is when written (`update`: one writer at a time).
         let (value, dropped) = update(&self.paths.settings, |s| {
-            let (value, dropped) = merge_items(&s.device_items(&dev, key), &new, lo, hi);
+            let (value, dropped) = merge_items(&s.device_items(&dev, key), &new, keep.0, keep.1);
             (vec![Edit::Set { device: Some(dev.clone()), key: key.into(), value: value.clone() }], (value, dropped))
         })
         .map_err(|e| format!("cannot write {}: {e}", self.paths.settings.display()))?;
@@ -565,6 +590,7 @@ pub fn run(args: &[String], paths: &Paths, live: &mut dyn Live, io: &mut Io) -> 
         "virtual" => c.list_setting(rest, "virtual", "auto", &["auto", "none"]),
         "distance" => c.items(rest, "distances", "distance", MIN_DISTANCE_M, f64::INFINITY),
         "level" => c.items(rest, "levels", "level", MIN_LEVEL_DB, 0.0),
+        "crossover" => c.items(rest, "crossover", "crossover", CROSSOVER_RANGE.0, CROSSOVER_RANGE.1),
         "object" => c.object(rest),
         other => Err(format!("unknown command {}; see spatial-audio --help", repr(other))),
     };
