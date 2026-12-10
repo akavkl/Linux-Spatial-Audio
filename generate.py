@@ -745,9 +745,13 @@ def positions_rs():
 
 
 def write(path, text):
+    """Through a temporary file renamed over `path`: an interrupted run leaves
+    the old file or the new one, never part of one (a cut-off drop-in)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
         f.write(text)
+    os.replace(tmp, path)
     print("wrote %s (%d bytes)" % (path, len(text)))
 
 

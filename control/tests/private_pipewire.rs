@@ -240,6 +240,36 @@ sys.argv = ['generate.py']
 g.main()
 ";
 
+/// `INSTALL`, interrupted (as by Ctrl-C or a full disk): the first file
+/// written into `pipewire.conf.d/` gets half its text, then the run stops.
+const INTERRUPTED_INSTALL: &str = "\
+import sys
+project, so, cli, gui, positions = sys.argv[1:6]
+sys.path.insert(0, project)
+import generate as g
+g.build_plugin = lambda intrinsics, target_dir=None: so
+g.build_control = lambda: (cli, gui)
+g.POSITIONS_RS = positions
+class Interrupted(Exception):
+    pass
+class Half:
+    def __init__(self, f):
+        self.f = f
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self.f.close()
+    def write(self, text):
+        self.f.write(text[:len(text) // 2])
+        raise Interrupted('half of ' + self.f.name)
+def interrupted_open(path, mode='r', *args, **kwargs):
+    f = open(path, mode, *args, **kwargs)
+    return Half(f) if 'w' in mode and '/pipewire.conf.d/' in str(path) else f
+g.open = interrupted_open
+sys.argv = ['generate.py']
+g.main()
+";
+
 /// The private daemon's socket name (`session-pipewire.conf`).
 const REMOTE: &str = "session-0";
 
@@ -585,6 +615,20 @@ fn the_script_and_generated_config_in_a_private_session() {
     }
     assert!(std::fs::read_to_string(&positions).unwrap().contains("pub const"), "positions.rs written where it was sent");
     assert_eq!(std::fs::metadata(&project_positions).unwrap().modified().unwrap(), positions_mtime, "the project's positions.rs untouched");
+
+    // An interrupted run leaves each file whole (the old one or the new one):
+    // here the PipeWire config's write stops half-way.
+    let conf = home.join(".config/pipewire/pipewire.conf.d/60-spatial-audio.conf");
+    let before = std::fs::read(&conf).unwrap();
+    let o = s
+        .cmd("python3")
+        .args(["-I", "-X", &format!("pycache_prefix={}", dir.join("pycache").display()), "-c", INTERRUPTED_INSTALL])
+        .args([&project, &plugin, &cli, &gui, &positions])
+        .output()
+        .expect("python3 runs");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("Interrupted: half of"), "the run is interrupted in a config write: {err}");
+    assert!(std::fs::read(&conf).unwrap() == before, "the PipeWire config is whole after an interrupted run");
 
     // A private PipeWire with what generate.py wrote, and WirePlumber with the
     // script it installed (no hardware monitors, no session bus).
