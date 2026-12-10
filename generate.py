@@ -513,6 +513,15 @@ class Hull:
                 if flat:
                     nb = flat
             self.redist[ii] = [(r, 1.0 / math.sqrt(len(nb))) for r in nb]
+        # An extra imaginary point among other imaginary ones has no real
+        # neighbour, so its share would vanish (whole directions silent): it
+        # takes the gains the hull without the extra points gives its direction
+        # (as the plugin's geometry.rs does).
+        if extra_imag and any(not self.redist[nu + k] for k in range(len(self.imag))):
+            base = type(self)(real_dirs)
+            for k, im in enumerate(self.imag):
+                if not self.redist[nu + k]:
+                    self.redist[nu + k] = [(r, g) for r, g in enumerate(base.pan(*im)) if g != 0.0]
 
     def pan(self, az, el):
         """VBAP gains for the real speakers, unit power."""

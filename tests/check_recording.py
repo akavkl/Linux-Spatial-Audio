@@ -373,7 +373,11 @@ def live_object_controls():
 
 
 st_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "spatial-audio", STATUS_NAME)
-live_mode = read_kv(st_path).get("mode", "")
+live_status = read_kv(st_path)
+live_mode = live_status.get("mode", "")
+# The beds' headroom (a fold of more inputs than the device has) is not in the
+# bed router: with it engaged the prediction runs through the plugin instead.
+live_headroom = float(live_status.get("headroom_db", "0") or 0)
 PLUGIN = os.path.expanduser("~/.local/lib/ladspa/master-ambisonics.so")
 objects = live_object_controls() if SINK == "objects" else []
 if objects:
@@ -450,7 +454,7 @@ def render_offline(mirror=False):
     return out
 
 
-if SINK == "master" and live_mode not in ("headphones", "speakers"):
+if SINK == "master" and live_mode not in ("headphones", "speakers") and live_headroom == 0.0:
     print("\nlive mode: %s -> prediction = bed router x Master input" % (live_mode or "pass-through"))
     predict = predict_beds
 else:
