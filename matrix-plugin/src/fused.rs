@@ -408,7 +408,7 @@ impl BassState {
 }
 
 #[inline(always)]
-fn fma(a: f64, b: f64, c: f64) -> f64 {
+pub(crate) fn fma(a: f64, b: f64, c: f64) -> f64 {
     #[cfg(target_feature = "fma")]
     {
         a.mul_add(b, c)
@@ -423,7 +423,7 @@ fn fma(a: f64, b: f64, c: f64) -> f64 {
 /// Only one multiply-add on each recursive path (z1 -> y -> z1, y -> z2 ->
 /// z1): the terms in x are added off them.
 #[inline(always)]
-fn section(c: &[[f64; LANES]; 5], z: &mut [[f64; LANES]; 2], x: &[f64; LANES]) -> [f64; LANES] {
+pub(crate) fn section(c: &[[f64; LANES]; 5], z: &mut [[f64; LANES]; 2], x: &[f64; LANES]) -> [f64; LANES] {
     let mut y = [0.0f64; LANES];
     for l in 0..LANES {
         y[l] = fma(c[0][l], x[l], z[0][l]);

@@ -23,6 +23,8 @@ mod design;
 mod engine;
 #[allow(dead_code)] // until the EQ runs (per-speaker EQ, Task 5)
 mod eq;
+#[allow(dead_code)] // until the EQ runs (per-speaker EQ, Task 5)
+mod eqk;
 mod fused;
 #[doc(hidden)]
 pub mod ffi; // public only so the Rust tests can call the plugin through its C ABI
