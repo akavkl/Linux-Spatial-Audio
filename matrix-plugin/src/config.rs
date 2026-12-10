@@ -194,9 +194,19 @@ fn device_section(section: &str) -> Option<&str> {
 
 impl Config {
     pub fn load() -> Config {
-        let active = std::fs::read_to_string(active_path()).unwrap_or_default();
-        let settings = std::fs::read_to_string(settings_path()).unwrap_or_default();
-        Config::from_text(&active, &settings)
+        let read = |p: PathBuf| std::fs::read(p).unwrap_or_default();
+        Config::from_bytes(&read(active_path()), &read(settings_path()))
+    }
+
+    /// The files' bytes as `load` reads them. Bytes that are not UTF-8 (a
+    /// comment saved in a Latin-1 locale) read as U+FFFD, with a warning; the
+    /// rest of the file still applies.
+    pub fn from_bytes(active: &[u8], settings: &[u8]) -> Config {
+        let mut c = Config::from_text(&String::from_utf8_lossy(active), &String::from_utf8_lossy(settings));
+        if std::str::from_utf8(settings).is_err() {
+            c.warnings.push("settings.ini is not UTF-8: the bytes that are not were read as \u{FFFD}".into());
+        }
+        c
     }
 
     pub fn from_text(active: &str, settings: &str) -> Config {
@@ -473,6 +483,16 @@ mod tests {
         let c = Config::from_text(ACTIVE, "[global]\nangles = FL:25, FR:-25:90\n");
         assert_eq!((c.angles[fl], c.angles[fr]), ((25.0, EL[fl]), (-25.0, 90.0)));
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn settings_that_are_not_utf8_still_apply() {
+        // A comment saved in Latin-1 (the locale here is en_IN.ISO8859-1).
+        let s = b"[device \"alsa_output.x\"]\n# FL at 30\xb0\nmode = headphones\n";
+        let c = Config::from_bytes(ACTIVE.as_bytes(), s);
+        assert_eq!(c.mode, Mode::Headphones);
+        assert!(c.warnings.iter().any(|w| w.contains("UTF-8")), "{:?}", c.warnings);
+        assert!(Config::from_bytes(ACTIVE.as_bytes(), b"[global]\nmode = headphones\n").warnings.is_empty());
     }
 
     #[test]

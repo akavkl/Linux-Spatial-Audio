@@ -269,6 +269,23 @@ fn prebuild(path: &str, rate: u32, cancel: &dyn Fn() -> bool) -> Result<bool, St
 
 /// `error`: why `design` is a fallback for `cfg` (the instance's first design
 /// was rejected), if it is: shown in the status until a design is built.
+/// The configuration of the stereo fallback: plain stereo (pass-through on
+/// FL/FR), which needs no HRTF tables and suits speakers and headphones alike.
+pub fn stereo_fallback() -> Config {
+    Config::from_text("", "[global]\nmode = passthrough\n")
+}
+
+/// What an instance renders when `cfg` is rejected with `e` and it has no
+/// design of its own to keep: the device's design without its speaker
+/// distances and levels when those are what was rejected, else the stereo
+/// fallback, so the Master still plays. With the error, saying which.
+pub fn fallback(kind: Kind, cfg: &Config, rate: u32, e: &str, allow_slow: bool) -> Option<(Arc<Design>, String)> {
+    if let Some(d) = cfg.without_correction().and_then(|c| build(kind, &c, rate, allow_slow).ok()) {
+        return Some((d, format!("{e}; rendering without the speaker distances and levels")));
+    }
+    build(kind, &stereo_fallback(), rate, allow_slow).ok().map(|d| (d, format!("{e}; rendering the stereo fallback")))
+}
+
 pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Option<String>) -> std::io::Result<JoinHandle<()>> {
     // What the status file shows now (written by `instantiate`), read here and
     // not in the thread: PipeWire may call `activate` before the new thread
@@ -277,6 +294,8 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
     let mut shown_headroom = shared.headroom_centi_db.load(Ordering::Relaxed);
     let mut shown_replaced = shared.replaced.load(Ordering::Relaxed);
     thread::Builder::new().name(format!("spatial-{}", shared.label)).spawn(move || {
+        // A build in progress stops when the instance is cleaned up.
+        unsafe { hrtf::cancel_builds_on(&shared.shutdown) };
         let mut last_serial = cfg.serial;
         // The serial of the active file the design in place was built from: the
         // 1 s poll can build a newer file than run() has asked for yet.
@@ -336,6 +355,26 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                         shown_error = None;
                         rejected = None;
                     }
+                    Err(e) if e == hrtf::CANCELLED => {} // the instance is being cleaned up
+                    // The design in place was never completed (a fallback, or a
+                    // stand-in waiting for tables): nothing of this instance's own
+                    // to keep, so the fallback is built for real and plays.
+                    Err(e) if shown.1.pending || shown_error.is_some() => match fallback(shared.kind, &cfg, shared.rate, &e, true) {
+                        Some((d, fe)) => {
+                            pb = Prebuild::plan(&shared, &cfg, &d);
+                            write_status(&shared, &cfg, Some(&d), Some(&fe), &pb.lines());
+                            let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
+                            unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
+                            shown = (cfg, d);
+                            shown_error = Some(fe);
+                            rejected = None;
+                        }
+                        None => {
+                            pb = Prebuild::default();
+                            write_status(&shared, &cfg, None, Some(&e), "");
+                            rejected = Some((cfg, e));
+                        }
+                    },
                     Err(e) => {
                         pb = Prebuild::default();
                         write_status(&shared, &cfg, None, Some(&e), "");
@@ -436,6 +475,18 @@ pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stereo_fallback_is_plain_stereo() {
+        // A rejected configuration without distances or levels (a headphones
+        // device here) falls back to plain stereo: no filters, no tables.
+        let cfg = Config::from_text("[a]\nserial=1\ndevice=hp\npositions=FL,FR\ntype=headphones\n", "[global]\nmode = headphones\n");
+        assert!(cfg.without_correction().is_none());
+        let (d, msg) = fallback(Kind::Master, &cfg, 48000, "rejected", false).expect("a fallback");
+        assert!(d.rendering.contains("pass-through"), "{}", d.rendering);
+        assert!(d.fir.is_none() && d.feeds.is_none() && !d.pending);
+        assert_eq!(msg, "rejected; rendering the stereo fallback");
+    }
 
     fn set(kind: Kind, device: &str) -> Box<RenderSet> {
         let cfg = Config::from_text(

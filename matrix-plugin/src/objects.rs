@@ -425,6 +425,16 @@ impl Objects {
         std::mem::take(&mut self.replaced)
     }
 
+    /// The audio state as a new instance's (a pause activates the instance
+    /// again): the delay rings silent, the shelves at rest, every object
+    /// counted silent. Positions, gains and glides stay. Not real time: it
+    /// writes every ring (a few MB at large `object_max_distance`).
+    pub fn start_over(&mut self) {
+        self.ring.iter_mut().for_each(|x| *x = 0.0);
+        self.shelf_z = [[[0.0; 2]; 2]; MAX_OBJECTS];
+        self.silent = [self.ring_len; MAX_OBJECTS];
+    }
+
     /// The constant latency the objects sink adds (samples).
     pub fn latency(&self) -> usize {
         self.interp.half
@@ -793,6 +803,27 @@ mod tests {
     /// A test signal without zeros.
     fn ramp_signal(n: usize) -> Vec<f32> {
         (0..n).map(|k| ((k * 37 + 11) % 101) as f32 / 101.0 - 0.5).collect()
+    }
+
+    #[test]
+    fn starting_over_drops_the_sound_in_the_delay_lines() {
+        // 10 m away with Distance on: ~1400 samples of travel delay still hold
+        // the burst when a pause activates the instance again.
+        let mut r = Rig::new();
+        r.set(0, [0.0, 0.0, -10.0], 1.0, 0.0, true);
+        r.silence(4096);
+        r.run(&vec![0.5f32; 256]);
+        r.o.start_over();
+        for call in 0..8 {
+            let sc = r.run(&[0.0f32; 1024]);
+            assert!(sc.iter().all(|ch| ch.iter().all(|&v| v == 0.0)), "call {call}: sound from before the pause");
+        }
+        // Positions stay: the object still plays, as far away (its travel
+        // delay, ~1420 samples, puts the sound in the second call).
+        r.silence(2048);
+        r.run(&vec![0.5f32; 1024]);
+        let sc = r.run(&vec![0.5f32; 1024]);
+        assert!(sc[0].iter().any(|&v| v != 0.0), "the object plays after the pause");
     }
 
     #[test]

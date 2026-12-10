@@ -179,12 +179,17 @@ pub unsafe fn input_pass<const N_IN: usize, const HIST: bool>(p: &mut InputPass)
     debug_assert!(p.ins.len() >= N_IN && p.n <= MAX_N && p.clean.len() >= N_IN * CLEAN_STRIDE);
     let n = p.n;
     let mut active = 0u64;
+    let clean_base = p.clean.as_mut_ptr();
     for c in 0..N_IN {
         let x = unsafe { std::slice::from_raw_parts(p.ins[c], n) };
         let mut s = if HIST { p.hist.push_scan(c, x, &mut p.bits[c]) } else { scan(x) };
         if s.non_finite {
             // The rare path: `push_scan` wrote nothing; the clean copy goes in.
-            let dst = &mut p.clean[c * CLEAN_STRIDE..c * CLEAN_STRIDE + n];
+            // Its region comes from one base pointer: re-borrowing the whole
+            // `clean` slice per input would invalidate the pointers kept in
+            // `ins` for the inputs before it.
+            assert!((c + 1) * CLEAN_STRIDE <= p.clean.len());
+            let dst = unsafe { std::slice::from_raw_parts_mut(clean_base.add(c * CLEAN_STRIDE), n) };
             p.replaced += sanitize(x, dst);
             s = if HIST { p.hist.push_scan(c, dst, &mut p.bits[c]) } else { scan(dst) };
             p.ins[c] = dst.as_ptr();
@@ -252,6 +257,22 @@ pub struct Headroom {
     pub gain: f32,
     pub target: f32,
     pub step: f32,
+}
+
+/// One sample of the headroom's glide towards its target; the gain to apply.
+/// A step too small to change the gain in f32 (under half an ulp; then at
+/// most ~0.03 dB remain) ends the glide at the target instead of stalling.
+#[inline(always)]
+fn glide(h: &mut Headroom) -> f32 {
+    if h.gain != h.target {
+        let next = h.gain + h.step;
+        h.gain = if (h.step > 0.0 && next >= h.target) || (h.step < 0.0 && next <= h.target) || next == h.gain {
+            h.target
+        } else {
+            next
+        };
+    }
+    h.gain
 }
 
 /// The output pass's headroom variant: unity (outputs untouched), steady
@@ -331,13 +352,7 @@ unsafe fn out_tile<const N_OUT: usize, const SD: bool, const FADE: bool, const S
         let h = &mut *p.hr;
         let mut gs = [0.0f32; TILE];
         for gk in gs[..tl].iter_mut() {
-            if h.gain != h.target {
-                h.gain += h.step;
-                if (h.step > 0.0 && h.gain >= h.target) || (h.step < 0.0 && h.gain <= h.target) || h.step == 0.0 {
-                    h.gain = h.target;
-                }
-            }
-            *gk = h.gain;
+            *gk = glide(h);
         }
         for j in 0..N_OUT {
             let yy = unsafe { std::slice::from_raw_parts_mut(y[j].add(t), tl) };
@@ -489,6 +504,22 @@ pub fn out_fn(n_live: usize, sd: bool, fade: bool, sdo: bool, hr: u8) -> OutFn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_glide_too_fine_for_f32_still_ends_at_its_target() {
+        // 0.9995 -> 1.0 over 0.5 s at 48 kHz: each step is below half an ulp
+        // of the gain, so adding it changes nothing.
+        let mut h = Headroom { gain: 0.9995, target: 1.0, step: 5e-4 / 24000.0 };
+        for _ in 0..48000 {
+            glide(&mut h);
+        }
+        assert_eq!((h.gain, hr_mode(&h)), (1.0, HR_UNITY));
+        let mut h = Headroom { gain: 0.25, target: 0.2504, step: 4e-4 / 96000.0 };
+        for _ in 0..192000 {
+            glide(&mut h);
+        }
+        assert_eq!(h.gain, 0.2504f32);
+    }
     use crate::engine::{History, RING};
     use crate::limiter::Limiter;
     use crate::positions::N_POS;

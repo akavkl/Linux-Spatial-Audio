@@ -444,6 +444,19 @@ impl Hull {
             let g = 1.0 / (nb.len() as f64).sqrt();
             redist.push(nb.into_iter().map(|r| (r, g)).collect());
         }
+        // An extra imaginary point among other imaginary ones has no real
+        // neighbour, so its share would vanish (whole directions silent, e.g.
+        // every dropped virtual target behind a stereo pair that does not
+        // mirror). It takes the gains the hull without the extra points gives
+        // its direction instead; the others keep their neighbours.
+        if !extra.is_empty() && redist.iter().any(Vec::is_empty) {
+            let base = Hull::with_imaginary(real, &[]);
+            for (r, im) in redist.iter_mut().zip(&imag) {
+                if r.is_empty() {
+                    *r = base.pan(im.0, im.1).into_iter().enumerate().filter(|&(_, g)| g != 0.0).collect();
+                }
+            }
+        }
         Hull { n_real, imag, mesh, members, redist }
     }
 

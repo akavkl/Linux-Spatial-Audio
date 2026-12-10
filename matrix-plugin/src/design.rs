@@ -733,6 +733,9 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
     let mut pairs = Vec::new();
     let mut taps = 0;
     for (k, (&t, &(a, b))) in v.virt.iter().zip(&v.pairs).enumerate() {
+        if hrtf::build_cancelled() {
+            return Err(hrtf::CANCELLED.to_string());
+        }
         let w = ctc::filters(&set, rate as f64, [cfg.angles[a], cfg.angles[b]], cfg.angles[t]);
         taps = w[0].len();
         for (out, mut taps) in [a, b].into_iter().zip(w) {
@@ -979,6 +982,33 @@ mod tests {
             let c = with("FL,FR", &format!("mode = speakers\nlatency_ms = {max_ms}"), "");
             if let Ok(d) = get(Kind::Master, &c, rate, false) {
                 assert!(d.gain_delay + d.comp.max_delay() as usize + engine::MAX_N <= engine::RING, "{rate}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_asymmetric_pair_silences_no_direction() {
+        // Speakers mode on stereo with FR at -28: no mirrored pair, so every
+        // virtual target is dropped into the hull as an imaginary speaker. Every
+        // bed input still has unit power and no scene direction falls silent.
+        let c = Config::from_text("[a]\nserial=1\ndevice=d\npositions=FL,FR\ntype=speakers\n", "[global]\nmode=speakers\nangles = FR:-28\n");
+        let v = crate::virt::choose(&c).unwrap();
+        assert!(v.virt.is_empty() && !v.dropped.is_empty());
+        let (g, _, _) = bed_matrix_v(&c, &v);
+        for i in (0..N_POS).filter(|&i| !IS_LFE[i]) {
+            let p: f64 = (0..N_POS).map(|o| g[o * N_POS + i].powi(2)).sum();
+            assert!((p - 1.0).abs() < 1e-9, "{}: power {p}", NAMES[i]);
+        }
+        let (d, _, _) = scene_matrix_v(&c, &v);
+        let power = |az: f64, el: f64| {
+            let y = crate::sh::sh(az, el);
+            (0..N_POS).map(|o| (0..NCH).map(|k| d[o * NCH + k] * y[k]).sum::<f64>().powi(2)).sum::<f64>()
+        };
+        let front = power(0.0, 0.0);
+        for el in [-60.0, -30.0, 0.0, 30.0, 60.0, 90.0] {
+            for az in (-6..6).map(|k| 30.0 * k as f64) {
+                let rel = 10.0 * (power(az, el) / front).log10();
+                assert!(rel > -12.0, "({az}, {el}): {rel:.1} dB below the front");
             }
         }
     }

@@ -323,6 +323,30 @@ fn onset_samples(ir: &[f64], fft: &mut Fft, mp: &mut Fft, up: &mut Fft) -> f64 {
 
 /// Loads and analyses a SOFA file (seconds of CPU for a 710-direction set).
 pub fn analyse(path: &str) -> Result<HrtfSet, String> {
+    without_panics(path, || analyse_unguarded(path))
+}
+
+/// `f`, with a panic turned into an error for `path`: the analysis runs while
+/// `SETS` is held, and an unusual SOFA file (directions in one plane, an odd
+/// rate) must not poison the lock that every new instance reads.
+fn without_panics<T>(path: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+        Err(format!("{path}: the HRTF analysis failed: {}", msg.unwrap_or_else(|| "a panic".into())))
+    })
+}
+
+/// A cache lock for the readers that must not wait: `None` while another
+/// thread holds it; a lock poisoned by an earlier panic is still used.
+fn try_lock_cache<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+fn analyse_unguarded(path: &str) -> Result<HrtfSet, String> {
     let sofa = mysofa::load(path)?;
     let fs = sofa.rate;
     let n = sofa.n;
@@ -361,6 +385,9 @@ pub fn analyse(path: &str) -> Result<HrtfSet, String> {
     let mut cube = vec![0f64; bins];
     let mut prefix = vec![0f64; bins + 1];
     for (p, &src) in keep.iter().enumerate() {
+        if build_cancelled() {
+            return Err(CANCELLED.to_string());
+        }
         for ear in 0..2 {
             let o = (src * 2 + ear) * n;
             for (d, &s) in ir.iter_mut().zip(&sofa.ir[o..o + n]) {
@@ -396,6 +423,9 @@ pub fn analyse(path: &str) -> Result<HrtfSet, String> {
     let f_lf = 2.0 * fs / n as f64;
     let j_lf = freqs.iter().position(|&f| f >= f_lf).unwrap_or(0);
     for p in 0..n_measured {
+        if build_cancelled() {
+            return Err(CANCELLED.to_string());
+        }
         for ear in 0..2 {
             let row = &mut mag_db[(p * 2 + ear) * k..(p * 2 + ear + 1) * k];
             let v = row[j_lf];
@@ -715,7 +745,7 @@ pub struct ShFit {
 ///    diffuse response is sum |c|^2 / (2n + 1), made equal to the targets'),
 ///    then cut once more.
 pub fn build_headphone_sh(set: &HrtfSet, rate: f64) -> Result<HeadphoneSh, String> {
-    build_headphone_sh_with(set, rate, &|| false)
+    build_headphone_sh_with(set, rate, &build_cancelled)
 }
 
 /// `build_headphone_sh` that gives up with `Err(CANCELLED)` soon after
@@ -1035,6 +1065,30 @@ impl Source {
 /// The error a cancelled build returns.
 pub const CANCELLED: &str = "cancelled";
 
+thread_local! {
+    /// The shutdown flag of the plugin instance whose worker runs on this
+    /// thread (null elsewhere): the long builds stop with `CANCELLED` once it
+    /// is set, so `cleanup` (PipeWire's main thread) never waits for them.
+    static SHUTDOWN: std::cell::Cell<*const std::sync::atomic::AtomicBool> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Makes the long builds on this thread stop once `flag` is set.
+///
+/// # Safety
+/// `flag` must stay valid for as long as this thread runs builds (a worker
+/// passes its instance's `Shared`, which it holds until it ends).
+pub unsafe fn cancel_builds_on(flag: *const std::sync::atomic::AtomicBool) {
+    SHUTDOWN.with(|c| c.set(flag));
+}
+
+/// Whether the build running on this thread should stop (never, off a worker).
+pub fn build_cancelled() -> bool {
+    SHUTDOWN.with(|c| {
+        let p = c.get();
+        !p.is_null() && unsafe { (*p).load(std::sync::atomic::Ordering::Acquire) }
+    })
+}
+
 fn remember_set(c: &mut SetCache, path: &str, m: Option<SystemTime>, s: Arc<HrtfSet>) {
     c.push((path.to_string(), m, s));
     if c.len() > 2 {
@@ -1099,7 +1153,7 @@ pub fn set_with_source(path: &str) -> Result<(Arc<HrtfSet>, Source), String> {
 /// 2026-12-05): a few ms, and HRTF rendering from the first sample.
 pub fn set_if_cached(path: &str) -> Option<(Arc<HrtfSet>, Source)> {
     let m = mtime(path);
-    let mut c = SETS.try_lock().ok()?;
+    let mut c = try_lock_cache(&SETS)?;
     if let Some(e) = c.iter().find(|(p, t, _)| p == path && *t == m) {
         return Some((e.2.clone(), Source::Memory));
     }
@@ -1111,7 +1165,7 @@ pub fn set_if_cached(path: &str) -> Option<(Arc<HrtfSet>, Source)> {
 /// Headphone SH filters if in memory or on disk, without building or waiting.
 pub fn headphone_sh_if_cached(path: &str, rate: u32) -> Option<(Arc<HeadphoneSh>, Source)> {
     let m = mtime(path);
-    let mut c = SHS.try_lock().ok()?;
+    let mut c = try_lock_cache(&SHS)?;
     if let Some(e) = c.iter().find(|(p, t, r, _)| p == path && *t == m && *r == rate) {
         return Some((e.3.clone(), Source::Memory));
     }
@@ -1446,6 +1500,26 @@ mod tests {
     }
 
     /// Cold-build times (run with `cargo test --release cold_build -- --ignored --nocapture`).
+    #[test]
+    fn a_poisoned_cache_lock_still_serves_cached_sets() {
+        set(KEMAR).unwrap();
+        // A panic while the lock is held (an analysis that panicked) poisons it.
+        let _ = std::thread::spawn(|| {
+            let _held = SETS.lock();
+            panic!("a panic while analysing");
+        })
+        .join();
+        assert!(SETS.is_poisoned());
+        assert!(set_if_cached(KEMAR).is_some(), "instances must still find the cached set");
+    }
+
+    #[test]
+    fn a_panic_in_the_analysis_is_an_error() {
+        let r: Result<(), String> = without_panics("x.sofa", || panic!("points are coplanar"));
+        let e = r.unwrap_err();
+        assert!(e.contains("x.sofa") && e.contains("points are coplanar"), "{e}");
+    }
+
     #[test]
     #[ignore]
     fn cold_build_timing() {

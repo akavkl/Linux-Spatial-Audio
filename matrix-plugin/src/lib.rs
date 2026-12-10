@@ -44,7 +44,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{JoinHandle, Thread};
 
 use config::Config;
-use design::Kind;
+use design::{Design, Kind};
 use engine::{History, Mixed};
 use fused::{Bits, GRAN, GWORDS, Headroom, InputPass, OutPass, Silence};
 use kernel::{Plan, TILE};
@@ -261,6 +261,8 @@ struct Instance {
     /// A new set whose filter state is being prepared (`engine::State::prepare`)
     /// before its crossfade, else null.
     preparing: *mut RenderSet,
+    /// A set done with that waits for the worker's `retired` slot (at most one).
+    retiring: *mut RenderSet,
     /// Time of the next sample (`engine::CLOCK_START` + samples rendered).
     clock: u64,
     fade_pos: usize,
@@ -324,17 +326,10 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
     let design = match worker::build(kind, &cfg, rate_hz, false) {
         Ok(d) => d,
         Err(e) => {
-            // A new instance has no previous design to keep. If the device's
-            // speaker distances or levels are what was rejected: its design
-            // without them. Else plain stereo, so the Master still plays.
-            // Either way the status keeps the error until the setting is fixed.
-            let uncorrected = cfg.without_correction().and_then(|c| worker::build(kind, &c, rate_hz, false).ok());
-            let (fallback, what) = match uncorrected {
-                Some(d) => (Some(d), "rendering without the speaker distances and levels"),
-                None => (worker::build(kind, &Config::from_text("", ""), rate_hz, false).ok(), "rendering the stereo fallback"),
-            };
-            let e = format!("{e}; {what}");
-            let Some(d) = fallback else {
+            // A new instance has no previous design to keep: `worker::fallback`
+            // (the design without the speaker distances and levels, or plain
+            // stereo). The status keeps the error until the setting is fixed.
+            let Some((d, e)) = worker::fallback(kind, &cfg, rate_hz, &e, false) else {
                 worker::write_status(&shared, &cfg, None, Some(&e), "");
                 return ptr::null_mut();
             };
@@ -358,6 +353,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         current: RenderSet::boxed(design, cfg.serial, n_in),
         fading: ptr::null_mut(),
         preparing: ptr::null_mut(),
+        retiring: ptr::null_mut(),
         clock: engine::CLOCK_START,
         fade_pos: 0,
         fade_len: ((FADE_S * rate) as usize).max(1),
@@ -398,6 +394,11 @@ unsafe extern "C" fn connect_port(h: ffi::Handle, port: c_ulong, data: *mut f32)
 
 unsafe extern "C" fn activate(h: ffi::Handle) {
     let s = unsafe { &mut *(h as *mut Instance) };
+    // A pause (filter-graph's impl_reset, after it flushed the streams)
+    // activates the same instance again: as LADSPA says, start over.
+    if s.clock != engine::CLOCK_START {
+        start_over(s);
+    }
     s.limiter.reset();
     // filter-graph reads the latency port right after activate.
     let lat = s.ports[s.n_in + N_POS + 2];
@@ -408,6 +409,32 @@ unsafe extern "C" fn activate(h: ffi::Handle) {
     s.shared.reported_latency.store(latency, Ordering::Release);
     if let Some(t) = &s.worker_thread {
         t.unpark();
+    }
+}
+
+/// The signal state as a new instance's, keeping the designs: the clock
+/// and the history from the start, fresh convolution states (the set being
+/// prepared prepares again), no crossfade (the fading set is freed: this
+/// runs in `activate`, on PipeWire's main thread, never with `run()`), the
+/// headroom and quiet counters as after silence, the objects' delay lines
+/// cleared. Nothing played before the pause comes out after it.
+fn start_over(s: &mut Instance) {
+    s.clock = engine::CLOCK_START;
+    s.hist.restart();
+    unsafe { worker::free(s.fading) };
+    s.fading = ptr::null_mut();
+    s.fade_pos = 0;
+    for set in [s.current, s.preparing] {
+        if let Some(set) = unsafe { set.as_mut() } {
+            set.fir = set.design.fir.as_ref().map(engine::State::new);
+            set.ready = set.fir.is_none() && set.max_delay <= set.design.gain_delay;
+        }
+    }
+    s.quiet = [u32::MAX; 64];
+    s.hr = Headroom { gain: 1.0, target: 1.0, step: 0.0 };
+    s.hr_key = (0, 0);
+    if let Some(o) = s.objects.as_mut() {
+        o.start_over();
     }
 }
 
@@ -822,14 +849,10 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
     }
     // A new design: prepare it while the current one plays (a newer one
     // replaces a set still being prepared), then crossfade to it.
-    if s.fading.is_null() && s.shared.retired.load(Ordering::Acquire).is_null() {
-        let p = s.shared.pending.swap(ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            if !s.preparing.is_null() {
-                s.shared.retired.store(s.preparing, Ordering::Release);
-            }
-            s.preparing = p;
-        }
+    if take_pending(&s.shared, &mut s.preparing, s.fading, &mut s.retiring)
+        && let Some(t) = &s.worker_thread
+    {
+        t.unpark();
     }
     if !s.preparing.is_null() && s.fading.is_null() && unsafe { (*s.preparing).ready } {
         s.fading = s.current;
@@ -915,7 +938,7 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
             active
         };
         if s.headroom {
-            update_headroom(s, n_in, &live[..n_live]);
+            update_headroom(s, &cur.design, n_in, &live[..n_live]);
         }
         let mut t = 0;
         while t < sub {
@@ -987,8 +1010,11 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         done += sub;
     }
     if !s.fading.is_null() && s.fade_pos >= s.fade_len {
-        // Only the worker frees memory.
-        s.shared.retired.store(s.fading, Ordering::Release);
+        if retire(&s.shared, s.fading, &mut s.retiring)
+            && let Some(t) = &s.worker_thread
+        {
+            t.unpark();
+        }
         s.fading = ptr::null_mut();
     }
     s.clock += n as u64;
@@ -1007,7 +1033,9 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
 /// never starts louder than it settles. Exactly 1.0 (outputs untouched) when
 /// nothing folds. Sets the target once per sub-block, after the input pass
 /// updated the quiet counters; the output pass glides and applies it.
-fn update_headroom(s: &mut Instance, n_in: usize, live: &[u8]) {
+/// `d`: the current set's design, passed in from `run()`'s own reference to
+/// the set (re-deriving it from `s.current` here would alias that `&mut`).
+fn update_headroom(s: &mut Instance, d: &Design, n_in: usize, live: &[u8]) {
     let mut mask = 0u64;
     for (i, &q) in s.quiet.iter().enumerate().take(n_in) {
         if q < s.hold {
@@ -1018,7 +1046,6 @@ fn update_headroom(s: &mut Instance, n_in: usize, live: &[u8]) {
     if key == s.hr_key {
         return;
     }
-    let d = &unsafe { &*s.current }.design;
     let mut worst = 0.0f32;
     for &o in live {
         let row = &d.energy[o as usize * n_in..(o as usize + 1) * n_in];
@@ -1044,6 +1071,45 @@ fn update_headroom(s: &mut Instance, n_in: usize, live: &[u8]) {
     }
 }
 
+/// Start of a call: a set waiting to retire goes to the worker once its
+/// slot is free; then, with nothing fading or waiting, a new design from the
+/// worker replaces the one being prepared (which retires). True when the
+/// worker should be woken to free a retired set.
+fn take_pending(shared: &Shared, preparing: &mut *mut RenderSet, fading: *mut RenderSet, retiring: &mut *mut RenderSet) -> bool {
+    let mut wake = false;
+    if !retiring.is_null() && shared.retired.load(Ordering::Acquire).is_null() {
+        shared.retired.store(*retiring, Ordering::Release);
+        *retiring = ptr::null_mut();
+        wake = true;
+    }
+    if fading.is_null() && retiring.is_null() && shared.retired.load(Ordering::Acquire).is_null() {
+        let p = shared.pending.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !p.is_null() {
+            if !preparing.is_null() {
+                shared.retired.store(*preparing, Ordering::Release);
+                wake = true;
+            }
+            *preparing = p;
+        }
+    }
+    wake
+}
+
+/// A set the instance no longer renders goes to the worker (only the worker
+/// frees memory); while the worker's slot is full it waits in `retiring`
+/// (at most one: no new design is taken while one waits). True when the
+/// worker should be woken.
+fn retire(shared: &Shared, set: *mut RenderSet, retiring: &mut *mut RenderSet) -> bool {
+    if shared.retired.load(Ordering::Acquire).is_null() {
+        shared.retired.store(set, Ordering::Release);
+        true
+    } else {
+        debug_assert!(retiring.is_null(), "a second set waiting to retire");
+        *retiring = set;
+        false
+    }
+}
+
 unsafe extern "C" fn cleanup(h: ffi::Handle) {
     let mut s = unsafe { Box::from_raw(h as *mut Instance) };
     s.shared.shutdown.store(true, Ordering::Release);
@@ -1057,7 +1123,53 @@ unsafe extern "C" fn cleanup(h: ffi::Handle) {
         worker::free(s.current);
         worker::free(s.fading);
         worker::free(s.preparing);
+        worker::free(s.retiring);
         worker::free(s.shared.pending.swap(ptr::null_mut(), Ordering::AcqRel));
         worker::free(s.shared.retired.swap(ptr::null_mut(), Ordering::AcqRel));
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    fn set(serial: u32) -> *mut RenderSet {
+        let cfg = Config::from_text("[a]\nserial=1\ndevice=d\npositions=FL,FR\ntype=speakers\n", "[global]\nmode = passthrough\n");
+        RenderSet::boxed(design::get(design::Kind::Master, &cfg, 48000, true).unwrap(), serial, N_POS)
+    }
+
+    #[test]
+    fn no_set_is_lost_when_a_ready_design_fades_in_within_one_call() {
+        let shared = Shared::new(design::Kind::Master, "master", 48000, 1);
+        let (old_current, old_preparing, new) = (set(1), set(2), set(3));
+        unsafe { (*old_preparing).ready = false };
+        shared.pending.store(new, Ordering::Release);
+        let (mut current, mut fading, mut preparing, mut retiring) = (old_current, ptr::null_mut(), old_preparing, ptr::null_mut());
+        // One call of run(): the new design replaces the one being prepared, is
+        // ready at once (no filters), and its crossfade ends in the same call.
+        take_pending(&shared, &mut preparing, fading, &mut retiring);
+        assert_eq!(preparing, new);
+        fading = current;
+        current = preparing;
+        preparing = ptr::null_mut();
+        retire(&shared, fading, &mut retiring);
+        fading = ptr::null_mut();
+        let held = [shared.retired.load(Ordering::Acquire), retiring, current, fading, preparing];
+        for (name, p) in [("the set that was being prepared", old_preparing), ("the faded set", old_current), ("the new set", new)] {
+            assert!(held.contains(&p), "{name} is lost");
+        }
+        // The worker frees the first; the waiting one then takes the slot, and
+        // no new design is taken while a set waits.
+        let third = set(4);
+        shared.pending.store(third, Ordering::Release);
+        unsafe { worker::free(shared.retired.swap(ptr::null_mut(), Ordering::AcqRel)) };
+        assert!(take_pending(&shared, &mut preparing, fading, &mut retiring), "the worker is woken");
+        assert_eq!((shared.retired.load(Ordering::Acquire), retiring, preparing), (old_current, ptr::null_mut(), ptr::null_mut()));
+        assert_eq!(shared.pending.load(Ordering::Acquire), third, "no new design while the slot is full");
+        unsafe {
+            worker::free(shared.retired.swap(ptr::null_mut(), Ordering::AcqRel));
+            worker::free(shared.pending.swap(ptr::null_mut(), Ordering::AcqRel));
+            worker::free(current);
+        }
     }
 }
