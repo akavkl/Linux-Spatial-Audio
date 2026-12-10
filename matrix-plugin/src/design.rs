@@ -90,9 +90,6 @@ pub struct Design {
     pub bass: Option<Bass>,
 }
 
-/// Speakers mode's correction per output: each real speaker is delayed and
-/// turned down as if it stood at the farthest one's distance, then trimmed by
-/// its level setting.
 /// Bass rows at most: the gain path renders them as outputs N_POS.., and the
 /// live mask is 64 bits.
 pub const BUS_MAX: usize = 28;
@@ -133,6 +130,9 @@ pub struct Bass {
     pub capped: bool,
 }
 
+/// Speakers mode's correction per output: each real speaker is delayed and
+/// turned down as if it stood at the farthest one's distance, then trimmed by
+/// its level setting.
 pub struct Compensation {
     /// Samples.
     pub delay: [u32; N_POS],

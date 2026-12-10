@@ -20,8 +20,9 @@
 //!   per sample: sum_diff of the current (SD) and the old (SDO) set, bass
 //!   management's stage of each set that has one (`bass_tile`, one call per
 //!   tile and set, not a variant flag), the crossfade (FADE), the beds'
-//!   headroom (HR: unity, steady, gliding) and the limiter (its peak over all
-//!   live outputs as one 64-wide maximum).
+//!   headroom (HR: unity, steady, gliding) and the limiter (its peak over the
+//!   live outputs as one 64-wide maximum; a bass stage's bass speakers have
+//!   their own, `limit_split`).
 //!
 //! Data layout: granule bits are `[u64; GWORDS]` per channel (bit g: samples
 //! [g GRAN, (g + 1) GRAN) of the sub-block); the output pass works tile-major

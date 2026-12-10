@@ -2,6 +2,8 @@
 //! to an integer device format never hard-clips.
 //!
 //! - One gain for all live outputs: limiting never shifts the spatial image.
+//!   Bass management's bass speakers have their own (user, 2026-12-10: an
+//!   overload of the bass turns only them down; `fused::limit_split`).
 //! - No lookahead: the gain needed for the current sample applies at once
 //!   (instant attack), then recovers with an 80 ms time constant (release).
 //! - Below the threshold (-0.5 dBFS, a margin for inter-sample peaks) the gain

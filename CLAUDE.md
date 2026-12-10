@@ -87,6 +87,13 @@ Keep this file current: update it in the same commit as any change it describes,
 - Not checked live: rates other than 48 and 192 kHz, layouts other than the X4's stereo and 7.1, headphones and pass-through with v3's build, object distance effects (the live checks placed objects with Distance off).
 - The beds' headroom takes each path's energy over the whole digital band, so filter paths (virtual speakers) count less at higher rates: 7.1 noise on the X4's stereo in speakers mode gives -6.79 dB at 48 kHz, -6.29 at 96 kHz, -6.03 at 192 kHz (offline, and live at 48 and 192 kHz, 2026-12-10). For white noise that is the real output power at each rate; for content band-limited to 20 kHz the 192 kHz design reduces about 0.8 dB less. Kept as it is (user, 2026-12-10).
 - Expected, not a fault: test sounds with more channels than the device has engage the beds' headroom (7.1 on stereo: -6.44 dB, from the first sample).
+- Bass management (v3.0.2; the final review, 2026-12-10):
+  - A switch to a design with a bass stage renders both sets for its settle-in plus the 20 ms crossfade (up to about 140 ms at 40 Hz): at 192 kHz in 128-sample quanta the crossfade's overrun risk above lasts that much longer for speakers-mode designs with crosstalk filters. `Applied` shows the new serial from the settle-in's start, before the new design is heard.
+  - The beds' headroom counts the bus (through its low-pass) on the bass speakers' rows, so when the LFE channel plays together with mains whose bass goes to the sub, every output dips a little (-0.08 dB at 80 Hz on 7.1 with every main small, up to about -0.5 dB for larger layouts and higher crossovers). Asked of the user (2026-12-10).
+  - Without a sub, the full-range speakers carry the bus and have their own limiter: an overload of the summed bass turns their whole sound down, not only the bass, while the small speakers keep their level. Asked of the user (2026-12-10).
+  - With virtual speakers the bus takes each virtual speaker's low band through the nominal pan (`ctc::pan`), not the crosstalk filters' actual low band: the summed bass of virtual sources is off by up to about +0.5 dB (RC; RL on 5.1 +0.3 dB; the review's probe). No Rust or Python check covers this path.
+  - More than 28 bus rows refuse the design; a new instance then plays the stereo fallback (the fallback without distances and levels keeps the crossovers).
+  - A bass speaker moves between the joint limiter and its own when a set with a stage starts or ends; if a limiter is engaged at that moment its gain steps.
 - The GUI's start prints an xkbcommon warning about a missing Compose file for the `en_IN.ISO8859-1` locale: the system's locale, harmless.
 
 ## Open items
