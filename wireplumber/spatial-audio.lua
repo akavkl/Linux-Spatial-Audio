@@ -53,7 +53,9 @@ local serial = tonumber ((state:load () or {}).serial or "0") or 0
 local published = nil   -- "<device>|<positions>|<type>|<rates>" last written
 local applied = {}      -- plugin sink bound-id -> serial last set on it
 local routed = {}       -- routed output name -> "<output id>:<device serial>"
-local dithered = nil    -- { id = device bound-id, previous = method }
+-- The device given shaped5, by object.serial (PipeWire reuses bound ids: a
+-- device made again can get the old one's id, but never its serial).
+local dithered = nil    -- { serial = device object.serial, previous = method }
 
 local function node_by_name (name)
   return nodes_om:lookup { Constraint { "node.name", "=", name } }
@@ -61,6 +63,10 @@ end
 
 local function node_by_id (id)
   return nodes_om:lookup { Constraint { "bound-id", "=", id, type = "gobject" } }
+end
+
+local function node_by_serial (serial)
+  return nodes_om:lookup { Constraint { "object.serial", "=", serial } }
 end
 
 -- The classes WirePlumber picks a default sink from.
@@ -156,20 +162,21 @@ local function is_16bit (dev)
 end
 
 local function update_dither (dev)
-  local id = dev and dev ["bound-id"]
-  if dithered and dithered.id ~= id then
-    local old = node_by_id (dithered.id)
+  local serial = dev and dev.properties ["object.serial"]
+  if dithered and dithered.serial ~= serial then
+    -- Gone (its serial is not reused): nothing to restore.
+    local old = node_by_serial (dithered.serial)
     if old then
       old:set_param ("Props", dither_pod (dithered.previous))
       log:info (string.format ("dither restored to %s", dithered.previous))
     end
     dithered = nil
   end
-  if dev and not dithered and is_16bit (dev) then
+  if dev and serial and not dithered and is_16bit (dev) then
     local prev = tostring (props_value (dev, "dither.method") or "none")
     if prev ~= "shaped5" then
       dev:set_param ("Props", dither_pod ("shaped5"))
-      dithered = { id = id, previous = prev }
+      dithered = { serial = serial, previous = prev }
       log:info (string.format ("%s is 16-bit: dither shaped5 (was %s)",
           tostring (dev.properties ["node.name"]), prev))
     end

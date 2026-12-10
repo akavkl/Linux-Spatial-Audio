@@ -243,6 +243,40 @@ g.main()
 /// The private daemon's socket name (`session-pipewire.conf`).
 const REMOTE: &str = "session-0";
 
+/// A `wpexec` script: removes sink16 and makes it again (with its own
+/// dither, rectangular) on one connection at once, so PipeWire gives the new
+/// node the id just freed. Its properties are `session-pipewire.conf`'s.
+const RECREATE_SINK16: &str = r#"
+recreate_om = ObjectManager {
+  Interest { type = "node", Constraint { "node.name", "=", "sink16" } },
+}
+recreate_om:connect ("installed", function (om)
+  local old = om:lookup ()
+  if not old then
+    print ("no sink16")
+    Core.quit ()
+    return
+  end
+  old:request_destroy ()
+  sink16 = Node ("adapter", {
+    ["factory.name"] = "support.null-audio-sink",
+    ["node.name"] = "sink16",
+    ["node.description"] = "Sink S16",
+    ["media.class"] = "Audio/Sink",
+    ["priority.session"] = "100",
+    ["audio.format"] = "S16",
+    ["audio.position"] = "[ FL FR ]",
+    ["dither.method"] = "rectangular",
+    ["object.linger"] = "true",
+  })
+  sink16:activate (Feature.Proxy.BOUND, function (n, e)
+    if e then print ("cannot make sink16: " .. tostring (e)) end
+    Core.quit ()
+  end)
+end)
+recreate_om:activate ()
+"#;
+
 /// v1's files, which generate.py removes (its `V1_FILES`, under HOME).
 const V1_FILES: [&str; 3] = [
     ".config/pipewire/pipewire.conf.d/60-master-ambisonics.conf",
@@ -679,4 +713,28 @@ fn the_script_and_generated_config_in_a_private_session() {
         s.active_has(&[("device", "phones"), ("positions", "FL,FR"), ("type", "headphones")])
     });
     s.wait_routed_to("phones");
+
+    // PipeWire reuses ids: a 16-bit device made again (a USB DAC plugged back)
+    // can get the old node's id. The dither follows the node itself: the new
+    // sink16 gets shaped5, and its own dither back when the Master moves on,
+    // not the old node's. sink16 is made again while the Master plays into no
+    // sink (only the recorder is linked, the default stays sink71), so the
+    // script sees nothing in between.
+    let dither = |s: &PrivateSession| s.props_value("sink16", "dither.method");
+    s.link_master("phones", "playback", &["FL", "FR"], true);
+    s.link_master("sink16", "playback", &["FL", "FR"], false);
+    wait_until("dither shaped5 on sink16 linked by hand", 5, || dither(&s).as_deref() == Some("shaped5"));
+    s.link_master("sink16", "playback", &["FL", "FR"], true);
+    let (old_id, old_serial) = s.nodes()["sink16"].clone();
+    let recreate = dir.join("recreate-sink16.lua");
+    std::fs::write(&recreate, RECREATE_SINK16).unwrap();
+    s.out("timeout", &["10", "wpexec", recreate.to_str().unwrap()]);
+    wait_until("sink16 made again", 5, || s.nodes().get("sink16").is_some_and(|(_, serial)| *serial != old_serial));
+    assert_eq!(s.nodes()["sink16"].0, old_id, "the new sink16 has the old one's id (the case under test)");
+    assert_eq!(dither(&s).as_deref(), Some("rectangular"), "the new sink16's own dither");
+    s.link_master("sink16", "playback", &["FL", "FR"], false);
+    wait_until("dither shaped5 on the new sink16", 5, || dither(&s).as_deref() == Some("shaped5"));
+    s.link_master("sink16", "playback", &["FL", "FR"], true);
+    s.link_master("phones", "playback", &["FL", "FR"], false);
+    wait_until("the new sink16's own dither restored", 5, || dither(&s).as_deref() == Some("rectangular"));
 }
