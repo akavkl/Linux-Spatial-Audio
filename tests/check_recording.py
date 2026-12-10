@@ -8,7 +8,10 @@ other two is recorded as one summed channel; if either carries a signal, the
 check is discarded (exit status 2). The device is the one the Master plays into
 (from the links of master_position.output); Master Ambisonics' and Master
 Objects' outputs must be routed to it. The rate is the device's while it runs,
-and the recorders run at it, so nothing is resampled.
+and the recorders run at it, so nothing is resampled. Before recording, the
+device's name and channel positions in the WirePlumber script's state file
+(which the live and the offline plugin read) must be the device's own, else
+FAIL (exit status 1); its type (headphones or speakers) is printed.
 
 The prediction:
   - the Master in pass-through mode: generate.py's bed_matrix (1:1 for
@@ -142,13 +145,22 @@ def read_settings(path=SETTINGS):
 def number(v, lo, hi):
     """config.rs's number(): None for a value that cannot be read or is not
     finite (ignored there, with a warning), else the value clamped into
-    [lo, hi]. Rust's float parsing refuses '_', which Python's accepts."""
+    [lo, hi]. Rust's float parsing refuses '_' and digits other than ASCII,
+    which Python's accepts."""
     v = v.strip()
     try:
-        x = float(v) if "_" not in v else None
+        x = float(v) if "_" not in v and v.isascii() else None
     except ValueError:
         return None
     return None if x is None or not math.isfinite(x) else min(max(x, lo), hi)
+
+
+def wrap_azimuth(az):
+    """config.rs's wrap_azimuth(): the same direction in (-180, 180] (Rust's
+    rem_euclid is fmod plus 360 below zero)."""
+    r = math.fmod(az, 360.0)
+    w = r + 360.0 if r < 0.0 else r
+    return w - 360.0 if w > 180.0 else w
 
 
 _settings = read_settings()
@@ -163,8 +175,10 @@ for sec in _sections:
         az = number(parts[1], -math.inf, math.inf) if len(parts) > 1 else None
         if name not in g.POS or az is None:
             continue                      # config.rs: refused, with a warning
-        el = number(parts[2], *ELEVATION_RANGE) if len(parts) > 2 else None
-        angles[name] = (az, g.POS[name][1] if el is None else el)
+        # No elevation: the standard one; one that cannot be read is ignored,
+        # so the one already there stays ([global]'s, or the standard one).
+        el = number(parts[2], *ELEVATION_RANGE) if len(parts) > 2 else g.POS[name][1]
+        angles[name] = (wrap_azimuth(az), angles.get(name, g.POS[name])[1] if el is None else el)
 lfe_db = 0.0
 for sec in _sections:
     if "lfe_gain_db" in sec:
@@ -174,6 +188,19 @@ for sec in _sections:
 print("%s plays into %s (%s) at %d Hz" % (NODE, dev["node.name"], " ".join(dev_pos), RATE))
 if SINK == "master":
     print("angles %s, lfe_gain_db %g" % (angles or "standard", lfe_db))
+
+# The device's facts in the WirePlumber script's state file, which the live and
+# the offline plugin both read: a wrong device or layout there would render
+# identically in both, so they are checked against the graph's device here.
+facts = read_kv(ACTIVE)
+fact_pos = [p for p in facts.get("positions", "").split(",") if p]
+graph_pos = "".join(c if c.isalnum() else " " for c in dev.get("audio.position", "")).split()   # as the script reads it
+print("state file: %s (%s) %s, serial %s" % (facts.get("device", "-"), ",".join(fact_pos), facts.get("type", "-"),
+                                             facts.get("serial", "-")))
+if facts.get("device") != dev["node.name"] or fact_pos != graph_pos:
+    print("FAIL: the state file (%s) names %s (%s), but the Master plays into %s (%s)"
+          % (ACTIVE, facts.get("device", "no device"), ",".join(fact_pos), dev["node.name"], ",".join(graph_pos)))
+    sys.exit(1)
 
 
 # ---------------------------------------------------------------- record
@@ -277,20 +304,25 @@ if not active:
     sys.exit("the input of %s is silent: play something into it and rerun" % NODE)
 
 MIRROR = {}
-for i, name in enumerate(NAMES):                          # left/right mirror image of each position
-    az, el = g.POS[name]
-    MIRROR[i] = i if az in (0, 180) else next(j for j, m in enumerate(NAMES) if g.POS[m] == (-az, el))
+for i, name in enumerate(NAMES):                          # left/right mirror image of each position,
+    az, el = g.POS[name]                                  # of the same kind (LLFE/RLFE share BLC/BRC's directions)
+    lfe = name in g.LFE_POSITIONS
+    MIRROR[i] = i if az in (0, 180) else next(j for j, m in enumerate(NAMES)
+                                              if g.POS[m] == (-az, el) and (m in g.LFE_POSITIONS) == lfe)
+assert all(MIRROR[MIRROR[i]] == i for i in MIRROR)
 
 
 def predict_beds(mirror=False):
-    """The bed router x the recorded input (the Master in pass-through mode)."""
+    """The bed router x the recorded input (the Master in pass-through mode).
+    mirror: x the input's mirror image, where each recorded channel plays on
+    its mirror position."""
     R = g.bed_matrix(set(dev_pos), angles, lfe_db)
     M = [R[g.IDX[s]] for s in dev_pos]                   # device channels x 35 inputs
+    feeds = [(MIRROR[i] if mirror else i, xin[i]) for i in active]   # (input, recorded signal it carries)
     out = []
     for s in range(len(dev_pos)):
         y = [0.0] * n_in
-        for i in active:
-            src = xin[MIRROR[i]] if mirror else xin[i]
+        for i, src in feeds:
             gsi = M[s][i]
             if gsi:
                 for k in range(n_in):
