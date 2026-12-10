@@ -165,6 +165,85 @@ pub fn settle_samples(sections: &[[f64; 5]]) -> usize {
     if r <= 0.0 { 0 } else { (21.5 / -r.ln()).ceil() as usize }
 }
 
+/// A GraphicEQ's minimum-phase FIR at `rate` (real cepstrum, f64): the
+/// curve on a fine grid, designed at the engine's longest filter and trimmed
+/// where its tail falls below -120 dB of its energy; and the largest
+/// deviation (dB) of the FIR's magnitude from the curve between
+/// max(20 Hz, the lowest point) and min(20 kHz, 0.45 x rate).
+pub fn graphic_fir(points: &[(f64, f64)], rate: f64) -> (Vec<f32>, f64) {
+    use realfft::RealFftPlanner;
+    use realfft::num_complex::Complex64;
+    let n_max = crate::engine::MAX_TAPS;
+    let m = (4 * n_max).next_power_of_two();
+    let mut planner = RealFftPlanner::<f64>::new();
+    let (fwd, inv) = (planner.plan_fft_forward(m), planner.plan_fft_inverse(m));
+    let bin_hz = rate / m as f64;
+    let ln_gain = std::f64::consts::LN_10 / 20.0;
+    // The real cepstrum of the log magnitude (even), folded onto its causal
+    // half, exponentiated: the minimum-phase spectrum with that magnitude.
+    let mut spec: Vec<Complex64> = (0..m / 2 + 1).map(|k| Complex64::new(crate::eq::graphic_db(points, k as f64 * bin_hz) * ln_gain, 0.0)).collect();
+    let mut cep = vec![0.0f64; m];
+    let _ = inv.process(&mut spec, &mut cep);
+    cep.iter_mut().for_each(|x| *x /= m as f64);
+    cep[1..m / 2].iter_mut().for_each(|x| *x *= 2.0);
+    cep[m / 2 + 1..].iter_mut().for_each(|x| *x = 0.0);
+    let mut min = fwd.make_output_vec();
+    let _ = fwd.process(&mut cep, &mut min);
+    min.iter_mut().for_each(|c| *c = c.exp());
+    let mut h = vec![0.0f64; m];
+    let _ = inv.process(&mut min, &mut h);
+    h.iter_mut().for_each(|x| *x /= m as f64);
+    // The engine's longest filter, then as short as the curve allows: of the
+    // lengths where the tail falls below -60, -70, -80, -90 or -120 dB of
+    // the energy, the shortest whose deviation stays within 0.05 dB (half
+    // the 0.1 dB target); else the whole length, its last taps tapered (less
+    // ripple where the curve needs more time than the engine has).
+    h.truncate(n_max);
+    let (lo, hi) = (points.first().map_or(20.0, |p| p.0).max(20.0), 20000.0f64.min(0.45 * rate));
+    let mut padded = vec![0.0f64; m];
+    let mut sp = fwd.make_output_vec();
+    let mut deviation = |taps: &[f64]| -> f64 {
+        padded.iter_mut().for_each(|x| *x = 0.0);
+        padded[..taps.len()].copy_from_slice(taps);
+        let _ = fwd.process(&mut padded, &mut sp);
+        (1..m / 2 + 1)
+            .map(|k| k as f64 * bin_hz)
+            .zip(&sp[1..])
+            .filter(|(f, _)| (lo..=hi).contains(f))
+            .map(|(f, c)| (20.0 * c.norm().log10() - crate::eq::graphic_db(points, f)).abs())
+            .fold(0.0f64, f64::max)
+    };
+    let total: f64 = h.iter().map(|x| x * x).sum();
+    let trimmed = |floor: f64| {
+        let (mut len, mut tail) = (h.len(), 0.0);
+        while len > 1 && tail + h[len - 1] * h[len - 1] <= floor * total {
+            tail += h[len - 1] * h[len - 1];
+            len -= 1;
+        }
+        len
+    };
+    let mut chosen = None;
+    for floor in [1e-6, 1e-7, 1e-8, 1e-9, 1e-12] {
+        let len = trimmed(floor);
+        if len < n_max {
+            let dev = deviation(&h[..len]);
+            if dev <= 0.05 {
+                chosen = Some((len, dev));
+                break;
+            }
+        }
+    }
+    let (len, dev) = chosen.unwrap_or_else(|| {
+        let w = 256.min(n_max / 8);
+        for i in 0..w {
+            h[n_max - w + i] *= 0.5 * (1.0 + (std::f64::consts::PI * (i as f64 + 1.0) / (w as f64 + 1.0)).cos());
+        }
+        (n_max, deviation(&h))
+    });
+    h.truncate(len);
+    (h.iter().map(|&x| x as f32).collect(), dev)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +345,64 @@ mod tests {
                 assert_ne!(PEQ_TILE[s] as usize, PEQ_TILE[t] as usize, "{s} and {t} sections share a kernel");
             }
         }
+    }
+
+    /// An AutoEQ-like curve: its 127 frequencies, a smooth bass shelf, a
+    /// presence dip and a treble lift.
+    fn autoeq_like() -> Vec<(f64, f64)> {
+        (0..127)
+            .map(|k| {
+                let f = (20.0 * 1.0563f64.powi(k)).round();
+                let bass = 5.0 / (1.0 + (f / 90.0).powi(2));
+                let dip = -3.5 * (-((f / 3000.0).ln() / 0.35).powi(2)).exp();
+                let air = 2.0 / (1.0 + (9000.0 / f).powi(2));
+                (f, ((bass + dip + air) * 10.0).round() / 10.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_autoeq_curve_is_met_within_0_1_db_at_48k() {
+        let p = autoeq_like();
+        let (h, dev) = graphic_fir(&p, 48000.0);
+        assert!(dev < 0.1, "deviation {dev} dB");
+        // Measured here, by a direct DFT of the taps, not taken from `dev`.
+        for f in [30.0, 100.0, 1000.0, 3000.0, 10000.0] {
+            let w = 2.0 * std::f64::consts::PI * f / 48000.0;
+            let (re, im) = h.iter().enumerate().fold((0.0, 0.0), |(re, im), (k, &x)| (re + x as f64 * (w * k as f64).cos(), im - x as f64 * (w * k as f64).sin()));
+            let got = 10.0 * (re * re + im * im).log10();
+            assert!((got - crate::eq::graphic_db(&p, f)).abs() < 0.1, "{f} Hz: {got} against {}", crate::eq::graphic_db(&p, f));
+        }
+        assert!(h.len() <= crate::engine::MAX_TAPS && h.len() < crate::engine::MAX_TAPS / 2, "trimmed: {} taps", h.len());
+    }
+
+    #[test]
+    fn the_filter_is_minimum_phase() {
+        let (h, _) = graphic_fir(&autoeq_like(), 48000.0);
+        let e: f64 = h.iter().map(|&x| (x as f64).powi(2)).sum();
+        let head: f64 = h[..h.len() / 10].iter().map(|&x| (x as f64).powi(2)).sum();
+        assert!(head > 0.99 * e, "energy in the first tenth: {}", head / e);
+        let peak = h.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(h[0].abs() > 0.1 * peak, "it starts at sample 0: {} of {peak}", h[0]);
+    }
+
+    #[test]
+    fn a_narrow_25_hz_feature_at_192k_reports_its_deviation() {
+        let p = [(20.0, 0.0), (24.0, 0.0), (25.0, 10.0), (26.0, 0.0), (20000.0, 0.0)];
+        let (h, dev) = graphic_fir(&p, 192000.0);
+        assert!(dev > 0.1, "deviation {dev} dB");
+        assert_eq!(h.len(), crate::engine::MAX_TAPS, "the longest filter, untrimmed");
+        let (_, dev48) = graphic_fir(&p, 48000.0);
+        assert!(dev48 < dev, "longer in time at 48 kHz: {dev48} against {dev}");
+    }
+
+    #[test]
+    fn flat_curve_is_a_unit_impulse() {
+        let (h, dev) = graphic_fir(&[(20.0, 0.0), (20000.0, 0.0)], 48000.0);
+        assert!((h[0] - 1.0).abs() < 1e-9 && h[1..].iter().all(|x| x.abs() < 1e-9), "{:?}", &h[..h.len().min(4)]);
+        assert!(dev < 1e-6);
+        let (g, _) = graphic_fir(&[(20.0, 6.0), (20000.0, 6.0)], 48000.0);
+        assert!((g[0] - 10f32.powf(6.0 / 20.0)).abs() < 1e-5, "a flat gain is a scaled impulse: {}", g[0]);
     }
 
     #[test]
