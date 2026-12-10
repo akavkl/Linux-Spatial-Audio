@@ -113,6 +113,12 @@ pub struct Config {
     /// small speaker (a device section's `crossover`); `None` = full range.
     pub crossover: [Option<f64>; N_POS],
     pub levels: [f64; N_POS],
+    /// Per-speaker EQ (v3 item 9, a device section's `eq` and `eq_all`): the
+    /// active type, the all-channels toggle, and the active type's curve
+    /// files as read by `load` (a position, or ALL, and the file's text).
+    pub eq: Option<crate::eq::Kind>,
+    pub eq_all: bool,
+    pub eq_text: Vec<(u8, String)>,
     /// Hidden, for tests: a file of filters (`input output tap0 tap1 ...` per
     /// line, channel indices) run through the convolution engine.
     pub test_fir: String,
@@ -163,10 +169,51 @@ fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Modification times of both files, to notice hand edits.
-pub fn stamps() -> (Option<SystemTime>, Option<SystemTime>) {
-    let m = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    (m(active_path()), m(settings_path()))
+/// `eq_text`'s position for the all-channels curve.
+pub const ALL: u8 = 255;
+
+/// Where a device's curves are: `eq/<device>` beside `settings` (the
+/// device's node.name, `%` and `/` escaped as `%25` and `%2F`, and `.` / `..`
+/// / an empty name spelled out, so it is always one directory below `eq/`).
+pub fn eq_dir_in(settings: &std::path::Path, device: &str) -> PathBuf {
+    let name = if device.is_empty() || device.chars().all(|c| c == '.') {
+        device.chars().map(|_| "%2E").collect::<String>() + if device.is_empty() { "%00" } else { "" }
+    } else {
+        device.replace('%', "%25").replace('/', "%2F")
+    };
+    settings.parent().unwrap_or(std::path::Path::new(".")).join("eq").join(name)
+}
+
+/// A curve file: `<eq dir>/<graphic|parametric>/<POS|all>.txt`.
+pub fn eq_file_in(settings: &std::path::Path, device: &str, kind: crate::eq::Kind, pos: Option<usize>) -> PathBuf {
+    let file = pos.map_or("all.txt".to_string(), |i| format!("{}.txt", NAMES[i]));
+    eq_dir_in(settings, device).join(kind.name()).join(file)
+}
+
+/// The three modification times the worker's poll compares: the active
+/// file, `settings`, and the latest under the device's curve directory
+/// (its two type directories and their files: an added, edited or removed
+/// curve).
+pub fn stamps_in(active: &std::path::Path, settings: &std::path::Path, device: &str) -> [Option<SystemTime>; 3] {
+    let m = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mut eq = None;
+    if !device.is_empty() {
+        let dir = eq_dir_in(settings, device);
+        eq = m(&dir);
+        for kind in [crate::eq::Kind::Graphic, crate::eq::Kind::Parametric] {
+            let sub = dir.join(kind.name());
+            eq = eq.max(m(&sub));
+            for e in std::fs::read_dir(&sub).into_iter().flatten().flatten() {
+                eq = eq.max(e.metadata().and_then(|m| m.modified()).ok());
+            }
+        }
+    }
+    [m(active), m(settings), eq]
+}
+
+/// `stamps_in` for the files `load` reads.
+pub fn stamps_for(device: &str) -> [Option<SystemTime>; 3] {
+    stamps_in(&active_path(), &settings_path(), device)
 }
 
 pub fn position_index(name: &str) -> Option<usize> {
@@ -198,9 +245,41 @@ fn device_section(section: &str) -> Option<&str> {
 }
 
 impl Config {
+    /// `load` from these paths: the active file, `settings.ini`, and the
+    /// active type's curve files beside it for the device.
+    pub fn load_from(active: &std::path::Path, settings: &std::path::Path) -> Config {
+        let read = |p: &std::path::Path| std::fs::read(p).unwrap_or_default();
+        let mut c = Config::from_bytes(&read(active), &read(settings));
+        c.read_eq(settings);
+        c
+    }
+
     pub fn load() -> Config {
-        let read = |p: PathBuf| std::fs::read(p).unwrap_or_default();
-        Config::from_bytes(&read(active_path()), &read(settings_path()))
+        Config::load_from(&active_path(), &settings_path())
+    }
+
+    /// The active type's curve files for the device: `all.txt` with the
+    /// toggle, else one per position the device has (read lossily, as
+    /// settings.ini is).
+    fn read_eq(&mut self, settings: &std::path::Path) {
+        let Some(kind) = self.eq else { return };
+        if self.device.is_empty() {
+            return;
+        }
+        let wanted: Vec<(u8, Option<usize>)> = if self.eq_all {
+            vec![(ALL, None)]
+        } else {
+            (0..N_POS).filter(|&i| self.positions >> i & 1 != 0).map(|i| (i as u8, Some(i))).collect()
+        };
+        for (pos, which) in wanted {
+            let path = eq_file_in(settings, &self.device, kind, which);
+            if let Ok(bytes) = std::fs::read(&path) {
+                if std::str::from_utf8(&bytes).is_err() {
+                    self.warnings.push(format!("{} is not UTF-8: the bytes that are not were read as \u{FFFD}", path.display()));
+                }
+                self.eq_text.push((pos, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
     }
 
     /// The files' bytes as `load` reads them. Bytes that are not UTF-8 (a
@@ -228,6 +307,9 @@ impl Config {
             distances: [None; N_POS],
             crossover: [None; N_POS],
             levels: [0.0; N_POS],
+            eq: None,
+            eq_all: false,
+            eq_text: Vec::new(),
             test_fir: String::new(),
             test_virtual_out: false,
             test_no_headroom: false,
@@ -308,7 +390,18 @@ impl Config {
                     }
                     "hrtf" => c.hrtf = v.clone(),
                     "virtual" => c.virtual_ = v.clone(),
-                    "distances" | "levels" | "crossover" if pass == 0 => c.warnings.push(format!("{k}: only in a device section")),
+                    "distances" | "levels" | "crossover" | "eq" | "eq_all" if pass == 0 => c.warnings.push(format!("{k}: only in a device section")),
+                    "eq" => match v.trim().to_ascii_lowercase().as_str() {
+                        "graphic" => c.eq = Some(crate::eq::Kind::Graphic),
+                        "parametric" => c.eq = Some(crate::eq::Kind::Parametric),
+                        "off" => c.eq = None,
+                        _ => c.warnings.push(format!("eq: ignored {v:?} (graphic, parametric or off)")),
+                    },
+                    "eq_all" => match v.trim().to_ascii_lowercase().as_str() {
+                        "on" | "true" | "yes" | "1" => c.eq_all = true,
+                        "off" | "false" | "no" | "0" => c.eq_all = false,
+                        _ => c.warnings.push(format!("eq_all: ignored {v:?} (on or off)")),
+                    },
                     "crossover" => {
                         for item in v.split(',').filter(|s| !s.trim().is_empty()) {
                             let parts: Vec<&str> = item.split(':').map(str::trim).collect();
@@ -504,6 +597,95 @@ mod tests {
         let c = Config::from_text(ACTIVE, "[global]\nangles = FL:25, FR:-25:90\n");
         assert_eq!((c.angles[fl], c.angles[fr]), ((25.0, EL[fl]), (-25.0, 90.0)));
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn eq_keys_follow_the_rules_of_distances() {
+        use crate::eq::Kind;
+        let active = "[a]\nserial=1\ndevice=d\npositions=FL,FR\ntype=speakers\n";
+        let c = Config::from_text(active, "[global]\neq = graphic\neq_all = on\n");
+        assert_eq!((c.eq, c.eq_all), (None, false));
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        let c = Config::from_text(active, "[device \"d\"]\neq = parametric\neq_all = on\n");
+        assert_eq!((c.eq, c.eq_all, c.warnings.len()), (Some(Kind::Parametric), true, 0));
+        let c = Config::from_text(active, "[device \"d\"]\neq = Graphic\neq_all = off\n");
+        assert_eq!((c.eq, c.eq_all), (Some(Kind::Graphic), false));
+        let c = Config::from_text(active, "[device \"d\"]\neq = graphic\neq = loud\neq_all = maybe\n");
+        assert_eq!((c.eq, c.eq_all), (Some(Kind::Graphic), false), "an unreadable value keeps what was there");
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        let c = Config::from_text(active, "[device \"d\"]\neq = graphic\neq = off\n");
+        assert_eq!(c.eq, None);
+    }
+
+    fn eq_test_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("sa-eq-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn load_reads_the_active_types_files() {
+        use crate::eq::Kind;
+        let d = eq_test_dir("load");
+        let (active, settings) = (d.join("active"), d.join("settings.ini"));
+        std::fs::write(&active, "[a]\nserial=1\ndevice=dev\npositions=FL,FR,LFE\ntype=speakers\n").unwrap();
+        let write = |kind: Kind, pos: Option<usize>, text: &[u8]| {
+            let f = eq_file_in(&settings, "dev", kind, pos);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        };
+        let (fl, lfe, sl) = (position_index("FL").unwrap(), position_index("LFE").unwrap(), position_index("SL").unwrap());
+        write(Kind::Parametric, Some(fl), b"Filter: ON PK Fc 100 Hz Gain 3 dB Q 1\n");
+        write(Kind::Parametric, Some(lfe), b"Filter: ON PK Fc 40 Hz Gain -3 dB Q 2 \xff\n");
+        write(Kind::Parametric, Some(sl), b"Filter: ON PK Fc 400 Hz Gain 1 dB Q 1\n");
+        write(Kind::Parametric, None, b"Filter: ON PK Fc 1000 Hz Gain 2 dB Q 1\n");
+        write(Kind::Graphic, Some(fl), b"GraphicEQ: 20 1; 20000 1\n");
+        std::fs::write(&settings, "[device \"dev\"]\neq = parametric\n").unwrap();
+        let c = Config::load_from(&active, &settings);
+        let got: Vec<u8> = c.eq_text.iter().map(|e| e.0).collect();
+        assert_eq!(got, vec![fl as u8, lfe as u8], "the device's positions, the active type only");
+        assert!(c.eq_text[1].1.contains('\u{FFFD}'), "read lossily");
+        assert_eq!(c.warnings.iter().filter(|w| w.contains("UTF-8")).count(), 1, "{:?}", c.warnings);
+        std::fs::write(&settings, "[device \"dev\"]\neq = parametric\neq_all = on\n").unwrap();
+        let c = Config::load_from(&active, &settings);
+        assert_eq!(c.eq_text, vec![(ALL, "Filter: ON PK Fc 1000 Hz Gain 2 dB Q 1\n".to_string())]);
+        std::fs::write(&settings, "[device \"dev\"]\neq = graphic\n").unwrap();
+        assert_eq!(Config::load_from(&active, &settings).eq_text.len(), 1);
+        std::fs::write(&settings, "[device \"dev\"]\n").unwrap();
+        assert!(Config::load_from(&active, &settings).eq_text.is_empty(), "no EQ without `eq`");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stamps_see_an_eq_file_change() {
+        use crate::eq::Kind;
+        let d = eq_test_dir("stamps");
+        let (active, settings) = (d.join("active"), d.join("settings.ini"));
+        std::fs::write(&active, "x").unwrap();
+        std::fs::write(&settings, "x").unwrap();
+        let f = eq_file_in(&settings, "dev", Kind::Graphic, Some(0));
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, "GraphicEQ: 20 1\n").unwrap();
+        // In the future: newer than the directories' own times.
+        let t0 = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(t0).unwrap();
+        let a = stamps_in(&active, &settings, "dev");
+        assert!(a[2].is_some(), "the curve directory is seen");
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(t0 + std::time::Duration::from_secs(30)).unwrap();
+        assert_ne!(stamps_in(&active, &settings, "dev"), a, "a hand edit of a curve");
+        assert_eq!(stamps_in(&active, &settings, "other")[2], None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn device_names_with_a_slash_are_escaped() {
+        let s = std::path::Path::new("/x/settings.ini");
+        assert_eq!(eq_dir_in(s, "alsa_output.usb-X4.iec958-stereo"), std::path::Path::new("/x/eq/alsa_output.usb-X4.iec958-stereo"));
+        assert_eq!(eq_dir_in(s, "a/b%c"), std::path::Path::new("/x/eq/a%2Fb%25c"));
+        assert_eq!(eq_dir_in(s, ".."), std::path::Path::new("/x/eq/%2E%2E"));
+        assert_eq!(eq_file_in(s, "d", crate::eq::Kind::Parametric, None), std::path::Path::new("/x/eq/d/parametric/all.txt"));
+        assert_eq!(eq_file_in(s, "d", crate::eq::Kind::Graphic, Some(3)), std::path::Path::new("/x/eq/d/graphic/LFE.txt"));
     }
 
     #[test]

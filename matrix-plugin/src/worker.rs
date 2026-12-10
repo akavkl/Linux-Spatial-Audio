@@ -341,7 +341,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
         // The serial of the active file the design in place was built from: the
         // 1 s poll can build a newer file than run() has asked for yet.
         let mut built_serial = cfg.serial;
-        let mut last_stamps = config::stamps();
+        let mut last_stamps = config::stamps_for(&cfg.device);
         let mut pending = design.pending;
         let mut shown = (cfg, design);
         // What the status must keep saying when it is rewritten: the error
@@ -373,7 +373,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                 rewrite(&shown, &shown_error, &rejected, &pb.lines());
             }
             let serial = shared.requested.load(Ordering::Acquire);
-            let stamps = config::stamps();
+            let stamps = config::stamps_for(&shown.0.device);
             if serial != last_serial && serial == built_serial && stamps == last_stamps && !pending {
                 // The poll already built this serial from these files: its request
                 // needs no second build (a second, identical design would be
