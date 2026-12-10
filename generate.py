@@ -697,6 +697,41 @@ def bed_matrix(device_positions, angles, lfe_gain_db=0.0, v=None):
     return G if v is None else (G, GV)
 
 
+def bass_dc(device_positions, angles, crossovers, label, lfe_gain_db=0.0):
+    """Bass management (v3 item 8, approach A) in pass-through, at DC, where
+    the crossovers' low-pass and allpass are 1 and their high-pass 0: gains
+    [35 outputs][n_in] of the beds (label "master") or the scene. Small
+    speakers (`crossovers`: {name: Hz}) play nothing; each input's summed gain
+    onto them (its bus) goes to the bass speakers (the device's LFE-type
+    channels, else its full-range speakers), split equally; without a sub,
+    LFE-type inputs go to the full-range speakers, split equally; with no
+    speaker left for the bass it is dropped. The plugin's `design::bass_plan`."""
+    G = bed_matrix(device_positions, angles, lfe_gain_db) if label == "master" else scene_matrix(device_positions, angles)
+    real = [n for n, _ in speaker_set(device_positions, angles)]
+    small = [n for n in real if n in crossovers]
+    if not small:
+        return G
+    subs = [p for p in NAMES if p in device_positions and p in LFE_POSITIONS]
+    fulls = [n for n in real if n not in crossovers]
+    if label == "master" and not subs and fulls:
+        lfe_g = 10.0 ** (lfe_gain_db / 20.0)
+        for i, p in enumerate(NAMES):
+            if p in LFE_POSITIONS:
+                for row in G:
+                    row[i] = 0.0
+                for n in fulls:
+                    G[IDX[n]][i] = lfe_g / len(fulls)
+    targets = subs or fulls
+    D = [row[:] for row in G]
+    for i in range(len(G[0])):
+        bus = sum(G[IDX[s]][i] for s in small)
+        for s in small:
+            D[IDX[s]][i] = 0.0
+        for t in targets:
+            D[IDX[t]][i] += bus / len(targets)
+    return D
+
+
 # ---------------------------------------------------------------- checks
 def self_test():
     # Addition theorem for SN3D: sum_m Y_nm(a) Y_nm(b) = P_n(cos gamma)

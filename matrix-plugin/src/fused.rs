@@ -567,24 +567,23 @@ unsafe fn out_tile<const N_OUT: usize, const SD: bool, const FADE: bool, const S
     // speakers of a set with a bass stage, which sit last in the live list
     // and have their own (user, 2026-12-10).
     if p.n_lim == N_OUT {
-        unsafe { limit(p.lim, y, 0, N_OUT, t, tl) };
+        unsafe { limit(p.lim, &y[..], t, tl) };
     } else {
-        unsafe { limit(p.lim, y, 0, p.n_lim, t, tl) };
-        unsafe { limit(p.lim_bass, y, p.n_lim, N_OUT, t, tl) };
+        unsafe { limit_split(p.lim, p.lim_bass, &y[..], p.n_lim, t, tl) };
     }
 }
 
-/// One limiter over live outputs `a..b` of a tile. At unity, one integer max
-/// of |x| over the tile decides that nothing exceeds the threshold (the order
-/// of |x| bits is that of |x|); only otherwise the per-sample peaks over
-/// those outputs, then gains.
+/// One limiter over the live outputs `y` of a tile. At unity, one integer
+/// max of |x| over the tile decides that nothing exceeds the threshold (the
+/// order of |x| bits is that of |x|); only otherwise the per-sample peaks
+/// over those outputs, then gains.
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
-unsafe fn limit<const N_OUT: usize>(lim: &mut Limiter, y: &[*mut f32; N_OUT], a: usize, b: usize, t: usize, tl: usize) {
+unsafe fn limit(lim: &mut Limiter, y: &[*mut f32], t: usize, tl: usize) {
     if lim.at_unity() {
         let mut m = 0u32;
-        for j in a..b {
-            let yy = unsafe { std::slice::from_raw_parts(y[j].add(t), tl) };
+        for &yj in y {
+            let yy = unsafe { std::slice::from_raw_parts(yj.add(t), tl) };
             for &v in yy {
                 m = m.max(v.to_bits() & 0x7fff_ffff);
             }
@@ -594,21 +593,31 @@ unsafe fn limit<const N_OUT: usize>(lim: &mut Limiter, y: &[*mut f32; N_OUT], a:
         }
     }
     let mut peak = [0.0f32; TILE];
-    for j in a..b {
-        let yy = unsafe { std::slice::from_raw_parts(y[j].add(t), tl) };
+    for &yj in y {
+        let yy = unsafe { std::slice::from_raw_parts(yj.add(t), tl) };
         for k in 0..tl {
             peak[k] = peak[k].max(yy[k].abs());
         }
     }
     let mut g = [1.0f32; TILE];
     if lim.tile_gains(&peak[..tl], &mut g[..tl]) {
-        for j in a..b {
-            let yy = unsafe { std::slice::from_raw_parts_mut(y[j].add(t), tl) };
+        for &yj in y {
+            let yy = unsafe { std::slice::from_raw_parts_mut(yj.add(t), tl) };
             for k in 0..tl {
                 yy[k] *= g[k];
             }
         }
     }
+}
+
+/// The limiters of a set with a bass stage: the first `n_lim` live outputs
+/// share one, the bass speakers after them have their own. Out of line, one
+/// copy for all the output pass's variants (inlined, the split tripled the
+/// limiter's code in each of them: +10.6 MB).
+#[inline(never)]
+unsafe fn limit_split(lim: &mut Limiter, lim_bass: &mut Limiter, y: &[*mut f32], n_lim: usize, t: usize, tl: usize) {
+    unsafe { limit(lim, &y[..n_lim], t, tl) };
+    unsafe { limit(lim_bass, &y[n_lim..], t, tl) };
 }
 
 /// The output pass for one chunk (see the module doc).

@@ -12,7 +12,9 @@ settings.ini alone (rebuilt by the worker's 1 s file poll). Speaker
 distances and levels (speakers mode): every output later and lower as the
 formula says, through the input history's end, from a new instance's first
 sample, with virtual speakers, when changed mid-signal, after a design without
-history, and refused beyond the limit. The HRTF disk
+history, and refused beyond the limit. Bass management: every output's DC
+level per input (master, master_decoder) or object (master_objects) against
+generate.py's bass_dc, for 7.1, 5.1 without LFE and stereo. The HRTF disk
 cache (M7) is checked across separate processes (`--cache-child` runs one
 plugin instance for the parent and reports back); every run uses a private
 cache directory (SPATIAL_AUDIO_CACHE). --bench adds
@@ -1255,6 +1257,63 @@ def objects_check():
 
 
 objects_check()
+
+
+# Bass management (v3 item 8): a DC probe per input (master, master_decoder)
+# or per object (master_objects, at the directions of objects_check). Once
+# the crossovers have settled (LR4: the low-pass and the allpass pass DC at 1,
+# the high-pass blocks it) every output's DC level is generate.py's bass_dc:
+# small speakers 0, full-range speakers their gains, the bass speakers their
+# own gain plus the bus. 7.1 with every speaker small (the bus to LFE), 5.1
+# without LFE with SL/SR small (their bass to FL, FR, FC), stereo all small
+# (the bass dropped).
+def bass_check():
+    dc = 0.1
+    layouts = [
+        ("7.1, every speaker small", g.STANDARD_LAYOUTS["7.1"], {n: 80.0 for n in ("FL", "FR", "FC", "RL", "RR", "SL", "SR")}),
+        ("5.1 without LFE, SL/SR small", ["FL", "FR", "FC", "SL", "SR"], {"SL": 100.0, "SR": 100.0}),
+        ("stereo, both small", g.STANDARD_LAYOUTS["stereo"], {"FL": 120.0, "FR": 120.0}),
+    ]
+    objects = [(-1.0, 0.0, 0.0, 90.0, 0.0), (0.5, 0.5, -0.5, -45.0, 35.26438968), (0.0, 0.0, 2.0, 180.0, 0.0)]
+    for label in ("master", "master_decoder", "master_objects"):
+        inst = Inst(label)
+        status = os.path.join(TMP, "spatial-audio", "%s.status" % label)
+        for what, lay, xo in layouts:
+            inst.apply(configure(lay, device=["crossover = " + ", ".join("%s:%g" % kv for kv in xo.items())]))
+            for _ in range(8):      # past the new stage's settle-in and its crossfade
+                inst.silence(1024)
+                inst.run(1024)
+            line = [l for l in open(status).read().splitlines() if l.startswith("bass=")]
+            assert line, "%s %s: no bass= line in the status" % (label, what)
+            D = g.bass_dc(set(lay), {}, xo, "master" if label == "master" else "scene")
+            if label == "master_objects":
+                probes = []
+                for k, (x, y, z, az, el) in enumerate(objects):
+                    c = 3 + 7 * k
+                    for i, v in enumerate((x, y, z, 0.5, 0.0, 0.0)):
+                        inst.ctrl[c + i].value = v
+                    inst.ctrl[c + 6].value += 1.0
+                    Y = g.sh(az, el)
+                    probes.append((k, [0.5 * sum(D[o][ch] * Y[ch] for ch in range(g.NCH)) for o in range(g.NPOS)]))
+            else:
+                probes = [(i, [D[o][i] for o in range(g.NPOS)]) for i in range(inst.n_in)]
+            worst = 0.0
+            for i, want in probes:
+                for k in range(1024):
+                    inst.ins[i][k] = dc
+                for _ in range(16):
+                    inst.run(1024)
+                for o in range(g.NPOS):
+                    worst = max(worst, abs(inst.outs[o][1023] / dc - want[o]))
+                C.memset(inst.ins[i], 0, 4 * 1024)
+                for _ in range(16):
+                    inst.run(1024)
+            assert worst < 1e-5, "%s %s: DC off the reference by %g" % (label, what, worst)
+            print("bass %-15s %-30s %-44s DC max error %.1e" % (label, what, line[0][5:], worst))
+        inst.free()
+
+
+bass_check()
 
 
 # Samples that are not finite (NaN, inf) from an app: the plugins set such a

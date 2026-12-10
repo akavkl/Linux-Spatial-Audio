@@ -193,20 +193,29 @@ fn the_stage_is_exact_in_any_call_size() {
     }
 }
 
+/// A changed crossover is a new design: the old set plays alone until the
+/// new one (its stage settled, if it has one) fades in over 20 ms, as if it
+/// had always run; to and from a design without a stage too (Review Focus 5).
 fn a_crossover_change_crossfades() {
+    for (from, to) in [("crossover = FL:80\n", "crossover = FL:120\n"), ("crossover = FL:80\n", ""), ("", "crossover = FL:80\n")] {
+        crossfade_case(&format!("mode = passthrough\n{from}"), &format!("mode = passthrough\n{to}"));
+    }
+}
+
+fn crossfade_case(from: &str, to: &str) {
     let n = RATE as usize;
     let x = noise(n);
     let input = [(FL, &x[..])];
-    let a = render("mode = passthrough\ncrossover = FL:80\n", &input, 256);
-    let b = render("mode = passthrough\ncrossover = FL:120\n", &input, 256);
-    // From FL:80 to FL:120 a quarter of the way in.
-    configure(1, "mode = passthrough\ncrossover = FL:80\n");
+    let a = render(from, &input, 256);
+    let b = render(to, &input, 256);
+    // From one to the other a quarter of the way in.
+    configure(1, from);
     let mut m = Master::new(1);
     let mut switch = None;
     let mut at = 0;
     while at < n {
         if at >= n / 4 && m.ports[SERIAL][0] != 2.0 {
-            configure(2, "mode = passthrough\ncrossover = FL:120\n");
+            configure(2, to);
             m.ports[SERIAL][0] = 2.0;
         }
         let len = 256.min(n - at);
@@ -219,19 +228,22 @@ fn a_crossover_change_crossfades() {
         }
     }
     let c = std::mem::take(&mut m.out);
-    let s0 = switch.expect("the new crossover never applied");
+    let s0 = switch.unwrap_or_else(|| panic!("{to:?} never applied"));
     assert!(s0 + 8 * 960 < n, "the switch came too late to check ({s0})");
     for o in [FL, LFE] {
+        if a[o] == b[o] {
+            continue; // nothing to tell apart (LFE without a stage on either side)
+        }
         // The old design alone, sample for sample, until the new one fades in.
         let fade = (s0..n).find(|&k| c[o][k] != a[o][k]).unwrap_or(n);
-        assert!(fade < n - 2 * 960, "output {o}: no crossfade after the switch at {s0}");
+        assert!(fade < n - 2 * 960, "{from:?} -> {to:?}, output {o}: no crossfade after the switch at {s0}");
         // Then the 20 ms crossfade to the new design, as if it had always run.
         let step = 1.0 / 960.0f32;
         for k in fade - 1..n {
             let w = ((k + 1 - fade) as f32 * step).min(1.0) as f64;
             let want = w * b[o][k] as f64 + (1.0 - w) * a[o][k] as f64;
             let e = (c[o][k] as f64 - want).abs();
-            assert!(e < 1e-5, "output {o} at sample {k} ({} after the switch, fading from {fade}): {} against {want}", k - s0, c[o][k]);
+            assert!(e < 1e-5, "{from:?} -> {to:?}, output {o} at sample {k} ({} after the switch, fading from {fade}): {} against {want}", k - s0, c[o][k]);
         }
     }
 }
