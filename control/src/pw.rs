@@ -53,6 +53,15 @@ pub struct Graph {
     pub objects: Option<(u32, ObjValues)>,
 }
 
+/// The Commit to send after `cur` so the plugin applies an object's new
+/// values: it must differ from `cur` and be finite (the plugin counts a
+/// non-finite Commit as unchanged). One more while that is another f32
+/// (below 2^24); from 2^24 up, for a negative and for a non-finite Commit, 1.
+pub fn next_commit(cur: f32) -> f32 {
+    let next = cur + 1.0;
+    if cur >= 0.0 && next.is_finite() && next != cur { next } else { 1.0 }
+}
+
 /// A Props param setting the given objects' controls: one params Struct of
 /// (`obj:<Control> <n>`, Float) pairs, each object's Commit last.
 pub fn props_pod(changes: &[(usize, [f32; 7])]) -> Vec<u8> {

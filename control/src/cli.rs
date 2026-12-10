@@ -1,16 +1,17 @@
 //! The `spatial-audio` command: the Python command's commands, flags, help
 //! text, messages and exit codes, on the shared library.
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::apply::{MSG_NOTHING, MSG_REACTIVATE, MSG_TIMEOUT, MSG_UNREACHABLE, Outcome, Settle, TIMEOUT};
 use crate::fmt::{g, repr};
-use crate::ini::{Edit, Settings, update, write_edits};
-use crate::lists::{merge_items, number, parse_items, position_list};
+use crate::ini::{Edit, Settings, section_name, update, write_edits};
+use crate::lists::{angle_item, merge_items, number, parse_items, position_list};
 use crate::positions::NAMES;
-use crate::pw::{OBJ_CONTROLS, ObjValues, Session};
+use crate::pw::{OBJ_CONTROLS, ObjValues, Session, next_commit};
 use crate::state::{Kv, PLUGINS, Paths, read_statuses};
 use crate::watch::Watcher;
 
@@ -360,24 +361,28 @@ impl Cmd<'_, '_> {
         if !path.is_file() {
             return Err(format!("no such file: {}", path.display()));
         }
-        let path = path.to_string_lossy().to_string();
+        // The plugin reads settings.ini as UTF-8: a path that is not cannot be written there.
+        let path = path.to_str().ok_or_else(|| format!("{path:?} is not valid UTF-8, and settings.ini is UTF-8 text"))?.to_string();
         self.write(dev.as_deref(), "hrtf", &path)?;
         self.say(&format!("{who}: hrtf {path}"));
         Ok(self.apply_change())
     }
 
+    /// The scope's own `angles` list; for a device, also the `[global]` items
+    /// the plugin takes with it (`from_global`).
     fn angles(&mut self, args: Vec<String>) -> Res {
         let (dev, args) = self.target_device(args)?;
         let who = shown(&dev);
         if args.is_empty() {
             let s = self.settings();
-            let v = s.setting(dev.as_deref(), "angles").filter(|v| !v.is_empty()).unwrap_or("standard").to_string();
-            self.say(&format!("{who}: angles {v}"));
+            let own = s.list(&section_name(dev.as_deref()), "angles");
+            let v = if own.is_empty() { "standard" } else { own.as_str() };
+            self.say(&format!("{who}: angles {v}{}", from_global(&s, dev.as_deref())));
             return Ok(0);
         }
         if args[0] == "standard" {
             self.write(dev.as_deref(), "angles", "")?;
-            self.say(&format!("{who}: angles standard"));
+            self.say(&format!("{who}: angles standard{}", from_global(&self.settings(), dev.as_deref())));
             return Ok(self.apply_change());
         }
         let mut items = Vec::new();
@@ -398,7 +403,7 @@ impl Cmd<'_, '_> {
         }
         let value = items.join(", ");
         self.write(dev.as_deref(), "angles", &value)?;
-        self.say(&format!("{who}: angles {value}"));
+        self.say(&format!("{who}: angles {value}{}", from_global(&self.settings(), dev.as_deref())));
         Ok(self.apply_change())
     }
 
@@ -509,8 +514,8 @@ impl Cmd<'_, '_> {
         if let Some(v) = distance {
             cur[5] = v;
         }
-        cur[6] += 1.0;
-        let sent: [f32; 7] = std::array::from_fn(|c| cur[c] as f32);
+        let mut sent: [f32; 7] = std::array::from_fn(|c| cur[c] as f32);
+        sent[6] = next_commit(values[n - 1][6]);
         debug_assert_eq!(OBJ_CONTROLS.len(), 7);
         self.live.set_objects(&[(n - 1, sent)]).map_err(|e| format!("pw-cli failed: {e}"))?;
         self.say(&format!(
@@ -524,6 +529,23 @@ impl Cmd<'_, '_> {
 /// `dev or "global"` in the Python messages.
 fn shown(dev: &Option<String>) -> &str {
     dev.as_deref().filter(|d| !d.is_empty()).unwrap_or("global")
+}
+
+/// For a device, " (and ITEMS from [global])": the `[global]` angles items
+/// for the positions the device's own list leaves out, which the plugin
+/// takes for it; "" when there are none, and for `[global]` itself.
+fn from_global(s: &Settings, device: Option<&str>) -> String {
+    let Some(d) = device else { return String::new() };
+    let own = s.device_items(d, "angles").split(',').filter_map(angle_item).fold(0u64, |m, i| m | 1 << i);
+    let global = s.list("global", "angles");
+    let left: Vec<&str> = global.split(',').map(str::trim).filter(|item| angle_item(item).is_some_and(|i| own >> i & 1 == 0)).collect();
+    if left.is_empty() { String::new() } else { format!(" (and {} from [global])", left.join(", ")) }
+}
+
+/// The command line as text: an argument that is not UTF-8 is refused
+/// (settings.ini, where values go, is UTF-8 text).
+pub fn utf8_args(args: impl IntoIterator<Item = OsString>) -> Result<Vec<String>, String> {
+    args.into_iter().map(|a| a.into_string().map_err(|a| format!("argument {a:?} is not valid UTF-8"))).collect()
 }
 
 /// Runs the command line `args` (without the program name); the exit code.

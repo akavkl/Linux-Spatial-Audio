@@ -4,7 +4,7 @@
 
 use eframe::egui;
 
-use crate::pw::{N_OBJ, ObjValues};
+use crate::pw::{N_OBJ, ObjValues, next_commit};
 
 /// The objects' values with the held edits; bit n of `dirty`: object n edited.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,13 +32,14 @@ impl ObjHeld {
         }
     }
 
-    /// Each edited object's six values and the node's Commit + 1, in object order.
+    /// Each edited object's six values and the Commit after the node's
+    /// (`next_commit`), in object order.
     pub fn changes(&self, current: &ObjValues) -> Vec<(usize, [f32; 7])> {
         (0..N_OBJ)
             .filter(|&n| self.dirty >> n & 1 != 0)
             .map(|n| {
                 let mut v = self.values[n];
-                v[6] = current[n][6] + 1.0;
+                v[6] = next_commit(current[n][6]);
                 (n, v)
             })
             .collect()
@@ -115,6 +116,20 @@ mod tests {
         assert_eq!(h.changes(&cur), vec![(2, [1.5, 0.0, -2.0, 1.0, 0.0, 0.0, 6.0]), (9, [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 2.0])]);
         h.discard(&cur);
         assert_eq!((h.dirty, h.values), (0, cur));
+    }
+
+    #[test]
+    fn the_commit_sent_always_changes_and_is_finite() {
+        // From 2^24 up one more is the same f32; a NaN or infinite Commit left
+        // by an app stays so: the plugin would apply neither.
+        for cur in [16_777_216.0f32, 3.0e38, f32::MAX, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut v = node();
+            v[0][6] = cur;
+            let mut h = ObjHeld::from(&v);
+            h.set(0, 0, 1.0);
+            let sent = h.changes(&v)[0].1[6];
+            assert!(sent.is_finite() && sent != cur, "{cur} -> {sent}");
+        }
     }
 
     #[test]

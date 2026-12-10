@@ -50,6 +50,9 @@ struct Stub {
     /// Run on every poke of spatial-audio.changed (e.g. the script bumping the serial).
     on_change: Option<Box<dyn FnMut()>>,
     wait_panics: bool,
+    /// Run on every wait (e.g. the plugins writing their status meanwhile).
+    on_wait: Option<Box<dyn FnMut()>>,
+    waits: usize,
     objects: Option<(u32, ObjValues)>,
     sent: Rc<RefCell<Vec<Vec<(usize, [f32; 7])>>>>,
 }
@@ -69,6 +72,10 @@ impl Live for Stub {
     }
     fn wait(&mut self, _timeout: Duration) -> u8 {
         assert!(!self.wait_panics, "the command waited");
+        self.waits += 1;
+        if let Some(f) = &mut self.on_wait {
+            f();
+        }
         std::thread::sleep(Duration::from_millis(1));
         0
     }
@@ -219,24 +226,25 @@ fn settle_error_exits_1_after_reactivation() {
 
 #[test]
 fn settle_success_waits_for_the_serial() {
+    // The script bumps the serial and the plugin reports it only after the
+    // poke, while the command waits: it must wait for them, then succeed.
     let f = Files::new("success");
     f.write(&f.paths.active, "serial=5\ndevice=dev\n");
     f.status("master", "serial=5\n");
     let (active, status_dir) = (f.paths.active.clone(), f.paths.status_dir.clone());
-    let mut n = 0;
     let mut live = Stub {
         running: Some(0b001),
         poke_ok: true,
-        on_change: Some(Box::new(move || {
-            n += 1;
+        on_wait: Some(Box::new(move || {
             std::fs::write(&active, "serial=6\ndevice=dev\n").unwrap();
-            let _ = n;
             std::fs::write(status_dir.join("master.status"), "serial=6\nlatency_samples=44\nreported_latency=44\n").unwrap();
         })),
         ..Stub::default()
     };
     let (code, out, err) = cmd(&f, &mut live, "latency 3");
     assert_eq!((code, out.as_str(), err.as_str()), (0, "dev: latency 3 ms\n", ""));
+    assert_eq!(live.waits, 1, "waited until the plugin reported the new serial, then stopped");
+    assert_eq!(live.pokes, ["spatial-audio.changed"], "no re-activation: the latency is unchanged");
 }
 
 #[test]
@@ -287,6 +295,81 @@ fn object_shows_and_sets() {
     assert_eq!((code, err.as_str()), (1, "position needs X Y Z (metres)\n"));
     let (code, _, err) = cmd(&f, &mut quiet(), "object 3");
     assert_eq!((code, err.as_str()), (1, "no master_objects node: is the v2 PipeWire config (with Master Objects) installed?\n"));
+}
+
+#[test]
+fn object_commit_always_changes_and_is_finite() {
+    // From 2^24 up one more is the same f32, and a Commit an app left NaN or
+    // infinite stays so: the plugin would apply neither (it counts a
+    // non-finite Commit as unchanged).
+    let f = Files::new("commit");
+    for cur in [16_777_216.0f32, 3.0e38, f32::MAX, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut values: ObjValues = [[0.0; 7]; 64];
+        values[0][6] = cur;
+        let mut live = Stub { objects: Some((52, values)), ..Stub::default() };
+        assert_eq!(cmd(&f, &mut live, "object 1 1 0 0").0, 0);
+        let sent = live.sent.borrow()[0][0].1[6];
+        assert!(sent.is_finite() && sent != cur, "{cur} -> {sent}");
+    }
+}
+
+#[test]
+fn angles_shows_what_global_still_sets() {
+    // The plugin takes [global]'s angles for the positions the device's own
+    // list leaves out: shown with the device's, also after "standard".
+    let f = Files::new("angles-global");
+    f.write(&f.paths.settings, "[global]\nangles = FR:-20, SL:100\n\n[device \"dev\"]\nangles = FL:25, SL:110\nangles = FC:5\n");
+    assert_eq!(cmd(&f, &mut quiet(), "angles --device dev").1, "dev: angles FL:25, SL:110, FC:5 (and FR:-20 from [global])\n");
+    let (code, out, _) = cmd(&f, &mut quiet(), "angles standard --device dev");
+    assert_eq!((code, out.lines().next()), (0, Some("dev: angles standard (and FR:-20, SL:100 from [global])")));
+    let c = plugin(&f, "dev");
+    let (fr, sl) = (position_index("FR").unwrap(), position_index("SL").unwrap());
+    assert_eq!((c.angles[fr].0, c.angles[sl].0), (-20.0, 100.0), "what the plugin uses");
+    let (_, out, _) = cmd(&f, &mut quiet(), "angles FL:20 --device dev");
+    assert_eq!(out.lines().next(), Some("dev: angles FL:20 (and FR:-20, SL:100 from [global])"));
+    assert_eq!(cmd(&f, &mut quiet(), "angles --global").1, "global: angles FR:-20, SL:100\n");
+    assert_eq!(cmd(&f, &mut quiet(), "angles --device other").1, "other: angles standard (and FR:-20, SL:100 from [global])\n");
+    f.write(&f.paths.settings, "[device \"dev\"]\nangles = FL:25\n");
+    assert_eq!(cmd(&f, &mut quiet(), "angles --device dev").1, "dev: angles FL:25\n", "nothing from [global]: as before");
+}
+
+/// The command itself, with private files and no PipeWire to reach.
+fn binary(f: &Files) -> std::process::Command {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_spatial-audio"));
+    c.env("SPATIAL_AUDIO_SETTINGS", &f.paths.settings)
+        .env("SPATIAL_AUDIO_CONFIG", &f.paths.active)
+        .env("XDG_RUNTIME_DIR", f.root.join("run"))
+        .env("PIPEWIRE_RUNTIME_DIR", f.root.join("run"))
+        .env("PIPEWIRE_REMOTE", "no-such-daemon");
+    c
+}
+
+#[test]
+fn an_argument_that_is_not_utf8_is_refused_with_status_1() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Files::new("not-utf8");
+    let out = binary(&f).args(["mode", "--device"]).arg(std::ffi::OsStr::from_bytes(b"caf\xe9")).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert_eq!(err, "argument \"caf\\xE9\" is not valid UTF-8\n");
+    assert!(!f.paths.settings.exists());
+}
+
+#[test]
+fn hrtf_refuses_a_path_that_is_not_utf8() {
+    // Run from a directory whose name is not UTF-8, the file's absolute path
+    // is not UTF-8 either: settings.ini, which the plugin reads as UTF-8,
+    // cannot name it.
+    use std::os::unix::ffi::OsStrExt;
+    let f = Files::new("hrtf-not-utf8");
+    let dir = f.root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("x.sofa"), "").unwrap();
+    let out = binary(&f).current_dir(&dir).args(["hrtf", "x.sofa", "--device", "dev"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.ends_with("x.sofa\" is not valid UTF-8, and settings.ini is UTF-8 text\n"), "{err}");
+    assert!(!f.paths.settings.exists(), "nothing written");
 }
 
 #[test]
