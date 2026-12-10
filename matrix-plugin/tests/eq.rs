@@ -51,6 +51,20 @@ struct Master {
 }
 
 impl Master {
+    /// Instantiated and activated only: it plays from its very first call.
+    fn start(serial: u32) -> Master {
+        let desc = unsafe { &*ladspa_descriptor(0) };
+        let mut ports: Vec<Vec<f32>> = (0..desc.port_count).map(|_| vec![0.0f32; MAX_CALL]).collect();
+        let h = unsafe { (desc.instantiate.unwrap())(desc, RATE as _) };
+        assert!(!h.is_null());
+        ports[SERIAL][0] = serial as f32;
+        for (p, buf) in ports.iter_mut().enumerate() {
+            unsafe { (desc.connect_port.unwrap())(h, p as _, buf.as_mut_ptr()) };
+        }
+        unsafe { (desc.activate.unwrap())(h) };
+        Master { desc, h, ports, out: vec![Vec::new(); N_POS] }
+    }
+
     fn new(serial: u32) -> Master {
         let desc = unsafe { &*ladspa_descriptor(0) };
         let mut ports: Vec<Vec<f32>> = (0..desc.port_count).map(|_| vec![0.0f32; MAX_CALL]).collect();
@@ -63,7 +77,8 @@ impl Master {
         unsafe { (desc.activate.unwrap())(h) };
         let m = Master { desc, h, ports, out: vec![Vec::new(); N_POS] };
         let t = Instant::now();
-        while m.ports[APPLIED][0] != serial as f32 || !status().contains(&format!("serial={serial}\n")) {
+        // Applied, its status written, and past any stand-in (a GraphicEQ being built).
+        while m.ports[APPLIED][0] != serial as f32 || !status().contains(&format!("serial={serial}\n")) || status().contains("being built") {
             unsafe { (m.desc.run.unwrap())(m.h, 64) };
             assert!(t.elapsed() < Duration::from_secs(120), "serial {serial} never applied:\n{}", status());
             std::thread::sleep(Duration::from_millis(2));
@@ -326,6 +341,62 @@ fn exact_in_any_call_size() {
     }
 }
 
+/// A curve this process designed: a new instance has it from its first sample.
+fn a_new_instance_has_a_cached_graphic_eq_from_its_first_sample() {
+    let (line, _) = graphic_line();
+    curves("graphic", &[("FL", &line)]);
+    let x = noise(8192, 8);
+    let input = [(FL, &x[..])];
+    let warm = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = graphic\n", &input, 1024);
+    configure(1, "FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = graphic\n");
+    let m = Master::start(1);
+    assert!(status().contains("eq=graphic FL") && !status().contains("being built"), "at instantiate:\n{}", status());
+    let out = m.play(&input, 1024, None);
+    let r: Vec<f64> = warm[FL].iter().map(|&v| v as f64).collect();
+    let (e, k) = worst(&out[FL], &r);
+    assert!(e < 1e-6, "from the first sample: off by {e} at sample {k}");
+}
+
+/// A curve not designed yet: a new instance plays flat while the worker
+/// builds it (never on PipeWire's main thread), then fades it in; the other
+/// allowed rates are prebuilt onto the disk.
+fn a_new_graphic_eq_plays_flat_then_fades_in() {
+    let line = "GraphicEQ: 20 2; 150 2; 400 -3; 2500 -3; 6000 4; 20000 4\n";
+    curves("graphic", &[("FL", line)]);
+    let x = noise(RATE as usize * 4, 9);
+    let input = [(FL, &x[..])];
+    configure(1, "FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = graphic\n");
+    std::fs::write(dir().join("active"), "[spatial-audio-active]\nserial=1\ndevice=d\npositions=FL,FR,FC,LFE,SL,SR,RL,RR\ntype=speakers\nallowed_rates=48000,96000\n").unwrap();
+    let mut m = Master::start(1);
+    assert!(status().contains("being built"), "at instantiate:\n{}", status());
+    // Calls paced while the worker builds it (played faster than real time,
+    // the signal would end first).
+    let mut at = 0;
+    while at < x.len() {
+        let len = 1024.min(x.len() - at);
+        m.call(&input, at, len);
+        at += len;
+        if status().contains("being built") {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let out = std::mem::take(&mut m.out);
+    drop(m);
+    // Flat until the worker's EQ is exact (at least its FIR's length: an
+    // optimised build may publish it within the first call).
+    assert!(out[FL][..64] == x[..64], "flat while it is built");
+    let cached = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = graphic\n", &input, 1024);
+    let n = x.len();
+    let r: Vec<f64> = cached[FL][n - RATE as usize..].iter().map(|&v| v as f64).collect();
+    let (e, k) = worst(&out[FL][n - RATE as usize..], &r);
+    assert!(e < 1e-6, "faded in: the last second off by {e} at {k}");
+    let t = Instant::now();
+    while !std::fs::read_dir(dir().join("cache")).unwrap().flatten().any(|f| f.file_name().to_string_lossy().ends_with("-96000.geq")) {
+        assert!(t.elapsed() < Duration::from_secs(60), "the 96 kHz FIR was never prebuilt");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn nothing_set_is_as_before() {
     let x = noise(12000, 7);
     curves("parametric", &[("FL", PK_FL)]);
@@ -353,6 +424,8 @@ fn per_speaker_eq() {
     exact_in_any_call_size();
     a_design_change_keeps_the_eq();
     an_eq_edit_crossfades_old_to_new();
+    a_new_instance_has_a_cached_graphic_eq_from_its_first_sample();
+    a_new_graphic_eq_plays_flat_then_fades_in();
     headphones_ears_get_their_own_curve();
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -195,10 +195,11 @@ impl RenderSet {
 }
 
 /// Builds the device's per-speaker EQ into `set` (over its design's live
-/// outputs); returns its status lines: what plays, and the curves' warnings.
-pub fn attach_eq(set: *mut RenderSet, cfg: &Config, rate: u32) -> String {
+/// outputs; `allow_slow` on the worker only); returns its status lines: what
+/// plays, and the curves' warnings.
+pub fn attach_eq(set: *mut RenderSet, cfg: &Config, rate: u32, allow_slow: bool) -> String {
     let s = unsafe { &mut *set };
-    s.eq = crate::eqk::build(cfg, rate, s.design.live);
+    s.eq = crate::eqk::build(cfg, rate, s.design.live, allow_slow);
     s.eq.as_ref().map_or(String::new(), |e| {
         let mut out = format!("eq={}\n", e.describe);
         for w in &e.warnings {
@@ -206,6 +207,24 @@ pub fn attach_eq(set: *mut RenderSet, cfg: &Config, rate: u32) -> String {
         }
         out
     })
+}
+
+/// The GraphicEQ FIRs of `cfg`'s curves at the allowed rates other than
+/// `rate` that are not on disk yet: (rate, the curve's points).
+fn eq_prebuilds(cfg: &Config, rate: u32) -> Vec<(u32, Vec<(f64, f64)>)> {
+    if cfg.eq != Some(crate::eq::Kind::Graphic) {
+        return Vec::new();
+    }
+    let mut todo = Vec::new();
+    for (_, text) in &cfg.eq_text {
+        let c = crate::eq::parse(crate::eq::Kind::Graphic, text);
+        for &r in cfg.allowed_rates.iter().filter(|&&r| r != rate) {
+            if !c.points.is_empty() && !crate::eqk::fir_on_disk(&c.points, r) {
+                todo.push((r, c.points.clone()));
+            }
+        }
+    }
+    todo
 }
 
 /// Frees an EQ the instance is done with. Never called on the audio thread.
@@ -356,7 +375,7 @@ pub fn fallback(kind: Kind, cfg: &Config, rate: u32, e: &str, allow_slow: bool) 
     build(kind, &stereo_fallback(), rate, allow_slow).ok().map(|d| (d, format!("{e}; rendering the stereo fallback")))
 }
 
-pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Option<String>, eq_lines: String) -> std::io::Result<JoinHandle<()>> {
+pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Option<String>, eq_lines: String, eq_pending: bool) -> std::io::Result<JoinHandle<()>> {
     // What the status file shows now (written by `instantiate`), read here and
     // not in the thread: PipeWire may call `activate` before the new thread
     // first runs, and the worker must still see that as a change.
@@ -371,7 +390,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
         // 1 s poll can build a newer file than run() has asked for yet.
         let mut built_serial = cfg.serial;
         let mut last_stamps = config::stamps_for(&cfg.device);
-        let mut pending = design.pending;
+        let mut pending = design.pending || eq_pending;
         let mut shown = (cfg, design);
         // What the status must keep saying when it is rewritten: the error
         // that made the design in place a fallback, or the configuration
@@ -384,10 +403,12 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
         };
         let mut pb = Prebuild::plan(&shared, &shown.0, &shown.1);
         let mut pb_waiting = false;
-        // The per-speaker EQ's status lines of the set published last.
+        // The per-speaker EQ's status lines of the set published last, and
+        // the GraphicEQ FIRs still to prebuild for the other allowed rates.
         let mut eq_lines = eq_lines;
+        let mut eq_todo = eq_prebuilds(&shown.0, shared.rate);
         loop {
-            if !pending && (pb.todo.is_empty() || pb_waiting) {
+            if !pending && (pb.todo.is_empty() || pb_waiting) && eq_todo.is_empty() {
                 thread::park_timeout(Duration::from_secs(1));
             }
             if shared.shutdown.load(Ordering::Acquire) {
@@ -422,7 +443,8 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                     Ok(d) => {
                         pb = Prebuild::plan(&shared, &cfg, &d);
                         let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
-                        eq_lines = attach_eq(set, &cfg, shared.rate);
+                        eq_lines = attach_eq(set, &cfg, shared.rate, true);
+                        eq_todo = eq_prebuilds(&cfg, shared.rate);
                         write_status(&shared, &cfg, Some(&d), None, &format!("{}{eq_lines}", pb.lines()));
                         unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
                         shown = (cfg, d);
@@ -438,7 +460,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                         Some((d, fe)) => {
                             pb = Prebuild::plan(&shared, &cfg, &d);
                             let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
-                            eq_lines = attach_eq(set, &cfg, shared.rate);
+                            eq_lines = attach_eq(set, &cfg, shared.rate, true);
                             write_status(&shared, &cfg, Some(&d), Some(&fe), &format!("{}{eq_lines}", pb.lines()));
                             unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
                             shown = (cfg, d);
@@ -461,6 +483,12 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                 continue;
             }
             // One prebuild step, unless another plugin's worker is prebuilding.
+            // One GraphicEQ FIR for another allowed rate per pass, onto the disk
+            // cache, so a new instance at that rate has its EQ from its first sample.
+            if !pending && let Some((r, points)) = eq_todo.pop() {
+                let _ = crate::eqk::cached_fir(&points, r, true);
+                continue;
+            }
             let Some(&rate) = pb.todo.first() else { continue };
             let _guard = match PREBUILD.try_lock() {
                 Ok(g) => g,

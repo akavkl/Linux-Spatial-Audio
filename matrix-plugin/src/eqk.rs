@@ -312,6 +312,10 @@ pub struct EqRun {
     /// Its curves' warnings and what it plays, for the status.
     pub warnings: Vec<String>,
     pub describe: String,
+    /// A GraphicEQ was left out because its FIR was not built yet (a new
+    /// instance never designs one on PipeWire's main thread): the worker
+    /// builds it and publishes the whole EQ, which then fades in.
+    pub pending: bool,
 }
 
 impl EqRun {
@@ -328,8 +332,10 @@ impl EqRun {
 }
 
 /// The EQ of `cfg` (its active type's curves, read by `Config::load`) over
-/// the design's live outputs `live` at `rate`; None without one.
-pub fn build(cfg: &Config, rate: u32, live: u64) -> Option<Box<EqRun>> {
+/// the design's live outputs `live` at `rate`; None without one. Without
+/// `allow_slow` a GraphicEQ whose FIR is neither in memory nor on disk is
+/// left out (`EqRun::pending`).
+pub fn build(cfg: &Config, rate: u32, live: u64, allow_slow: bool) -> Option<Box<EqRun>> {
     let kind = cfg.eq?;
     if cfg.eq_text.is_empty() {
         return None;
@@ -349,7 +355,7 @@ pub fn build(cfg: &Config, rate: u32, live: u64) -> Option<Box<EqRun>> {
             per.push((*pos, curve));
         }
     }
-    let (mut chans, mut ready_after, mut peq, mut geq) = (0u64, 0usize, Vec::new(), None);
+    let (mut chans, mut ready_after, mut peq, mut geq, mut pending) = (0u64, 0usize, Vec::new(), None, false);
     match kind {
         Kind::Parametric => {
             let mut chains = Vec::new();
@@ -372,7 +378,12 @@ pub fn build(cfg: &Config, rate: u32, live: u64) -> Option<Box<EqRun>> {
         Kind::Graphic if !per.is_empty() => {
             let (mut pairs, mut chs, mut longest) = (Vec::new(), Vec::new(), 0);
             for (ch, c) in &per {
-                let (h, dev) = graphic_fir(&c.points, r);
+                let Some(designed) = cached_fir(&c.points, rate, allow_slow) else {
+                    pending = true;
+                    warnings.push(format!("eq {}: the GraphicEQ is being built", NAMES[*ch as usize]));
+                    continue;
+                };
+                let (h, dev) = (designed.0.clone(), designed.1);
                 if dev > 0.1 {
                     warnings.push(format!(
                         "eq {}: plays within {dev:.2} dB of the curve (it needs more time than the engine's {} taps at {rate} Hz)",
@@ -386,21 +397,23 @@ pub fn build(cfg: &Config, rate: u32, live: u64) -> Option<Box<EqRun>> {
                 chans |= 1 << ch;
             }
             let n = chs.len();
-            match Fir::new(pairs, Timing::ZeroLatency, crate::design::best_block(n, n, n, longest), TILE) {
+            match (n > 0).then(|| Fir::new(pairs, Timing::ZeroLatency, crate::design::best_block(n, n, n, longest), TILE)).unwrap_or(Err(String::new())) {
                 Ok(fir) => {
                     ready_after = longest;
                     let st = engine::State::new(&fir);
                     geq = Some(Box::new(Geq { fir, st, hist: History::new(n), ch: chs, x: vec![0.0; n * TILE], bits: vec![[0; GWORDS]; n], now: engine::CLOCK_START }));
                 }
                 Err(e) => {
-                    warnings.push(format!("eq: {e}"));
+                    if !e.is_empty() {
+                        warnings.push(format!("eq: {e}"));
+                    }
                     chans = 0;
                 }
             }
         }
         Kind::Graphic => {}
     }
-    let mut key_bytes = format!("{}|{}|{rate}|{live:x}|", kind.name(), cfg.eq_all).into_bytes();
+    let mut key_bytes = format!("{}|{}|{rate}|{live:x}|{pending}|", kind.name(), cfg.eq_all).into_bytes();
     for (pos, text) in &cfg.eq_text {
         key_bytes.push(*pos);
         key_bytes.extend_from_slice(text.as_bytes());
@@ -408,7 +421,7 @@ pub fn build(cfg: &Config, rate: u32, live: u64) -> Option<Box<EqRun>> {
     }
     let names: Vec<&str> = (0..N_POS).filter(|&c| chans >> c & 1 != 0).map(|c| NAMES[c]).collect();
     let describe = format!("{}{} {}", kind.name(), if cfg.eq_all { " (all)" } else { "" }, if names.is_empty() { "none".to_string() } else { names.join(",") });
-    Some(Box::new(EqRun { key: crate::hash::xxh64(&key_bytes), chans, peq, geq, ready_after, warnings, describe }))
+    Some(Box::new(EqRun { key: crate::hash::xxh64(&key_bytes), chans, peq, geq, ready_after, warnings, describe, pending }))
 }
 
 /// One tile of `run`, in place on the device's channels; returns how many
@@ -477,6 +490,54 @@ pub unsafe fn eq_step(e: &mut EqCall, outs: &[*mut f32], t: usize, tl: usize) ->
     }
     *e.pos += tl;
     replaced
+}
+
+type Designed = std::sync::Arc<(Vec<f32>, f64)>;
+
+/// GraphicEQ FIRs designed in this process: (the points' hash, rate, FIR).
+static FIRS: std::sync::Mutex<Vec<(u64, u32, Designed)>> = std::sync::Mutex::new(Vec::new());
+const FIRS_KEPT: usize = 32;
+
+/// The XXH64 of a GraphicEQ's points (the key of its FIRs).
+pub fn points_hash(points: &[(f64, f64)]) -> u64 {
+    let bytes: Vec<u8> = points.iter().flat_map(|&(f, g)| f.to_le_bytes().into_iter().chain(g.to_le_bytes())).collect();
+    crate::hash::xxh64(&bytes)
+}
+
+/// A GraphicEQ's FIR at `rate` and its deviation: from memory, else from
+/// the disk cache, else designed (only with `allow_slow`: on a worker, never
+/// on PipeWire's main thread) and kept in both, as the HRTF filters are.
+pub fn cached_fir(points: &[(f64, f64)], rate: u32, allow_slow: bool) -> Option<Designed> {
+    let h = points_hash(points);
+    let lock = || FIRS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = lock().iter().find(|e| e.0 == h && e.1 == rate).map(|e| e.2.clone()) {
+        return Some(v);
+    }
+    let dir = crate::cache::dir();
+    let key = crate::cache::geq_key(h);
+    let found = dir.as_ref().and_then(|d| crate::cache::load_geq(d, &key, rate));
+    let v: Designed = std::sync::Arc::new(match found {
+        Some(v) => v,
+        None if allow_slow => {
+            let v = graphic_fir(points, rate as f64);
+            if let Some(d) = &dir {
+                let _ = crate::cache::save_geq(d, &key, rate, &v.0, v.1);
+            }
+            v
+        }
+        None => return None,
+    });
+    let mut firs = lock();
+    if firs.len() >= FIRS_KEPT {
+        firs.remove(0);
+    }
+    firs.push((h, rate, v.clone()));
+    Some(v)
+}
+
+/// Whether a GraphicEQ's FIR at `rate` is on disk (the prebuild's test).
+pub fn fir_on_disk(points: &[(f64, f64)], rate: u32) -> bool {
+    crate::cache::dir().is_some_and(|d| crate::cache::load_geq(&d, &crate::cache::geq_key(points_hash(points)), rate).is_some())
 }
 
 /// The transition is over: the new EQ alone plays.
@@ -643,6 +704,16 @@ mod tests {
         assert!(dev < 1e-6);
         let (g, _) = graphic_fir(&[(20.0, 6.0), (20000.0, 6.0)], 48000.0);
         assert!((g[0] - 10f32.powf(6.0 / 20.0)).abs() < 1e-5, "a flat gain is a scaled impulse: {}", g[0]);
+    }
+
+    #[test]
+    fn the_fir_cache_serves_what_it_designed() {
+        let p = [(20.0, 3.0), (180.0, 3.0), (200.0, 0.0), (20000.0, 0.0)];
+        assert!(cached_fir(&p, 44100, false).is_none(), "not designed yet, and no slow work allowed");
+        let a = cached_fir(&p, 44100, true).expect("designed");
+        let b = cached_fir(&p, 44100, false).expect("now from memory");
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert!(cached_fir(&p, 88200, false).is_none(), "per rate");
     }
 
     #[test]

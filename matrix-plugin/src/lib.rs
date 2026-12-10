@@ -361,9 +361,11 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         }
     };
     let current = RenderSet::boxed(design.clone(), cfg.serial, n_in);
-    let eq_lines = worker::attach_eq(current, &cfg, rate_hz);
+    // Never designs a GraphicEQ here either (a pending EQ the worker completes).
+    let eq_lines = worker::attach_eq(current, &cfg, rate_hz, false);
+    let eq_pending = unsafe { (*current).eq.as_ref() }.is_some_and(|e| e.pending);
     worker::write_status(&shared, &cfg, Some(&design), error.as_deref(), &eq_lines);
-    let worker = worker::spawn(shared.clone(), cfg.clone(), design.clone(), error, eq_lines).ok();
+    let worker = worker::spawn(shared.clone(), cfg.clone(), design.clone(), error, eq_lines, eq_pending).ok();
     let worker_thread = worker.as_ref().map(|h| h.thread().clone());
     let rate = rate_hz as f32;
     let inst = Instance {

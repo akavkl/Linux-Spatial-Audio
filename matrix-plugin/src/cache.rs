@@ -29,6 +29,7 @@ const FORMAT: u32 = 1;
 const HEADER: usize = 64;
 const WHAT_SET: u32 = 1;
 const WHAT_SH: u32 = 2;
+const WHAT_GEQ: u32 = 3;
 
 /// The plugin's build hash (`build.rs`).
 pub fn build_hash() -> u64 {
@@ -72,6 +73,10 @@ impl Key {
 
     fn sh_name(&self, rate: u32) -> String {
         format!("{}-{rate}.sh", self.stem())
+    }
+
+    fn geq_name(&self, rate: u32) -> String {
+        format!("{}-{rate}.geq", self.stem())
     }
 }
 
@@ -335,6 +340,28 @@ pub fn save_sh(dir: &Path, key: &Key, rate: u32, h: &HeadphoneSh) -> std::io::Re
 
 /// Whether SH filters for `rate` are on disk, judged by the header and the
 /// file length only (the checksum is checked when they are loaded).
+/// The key of a GraphicEQ's FIR (per-speaker EQ): its points' XXH64 in place
+/// of a SOFA path, no SOFA, the build.
+pub fn geq_key(points: u64) -> Key {
+    Key { path: points, sofa: 0, build: build_hash() }
+}
+
+/// A GraphicEQ's FIR and its deviation from the curve (dB) at `rate`.
+pub fn load_geq(dir: &Path, key: &Key, rate: u32) -> Option<(Vec<f32>, f64)> {
+    let b = load(dir, &key.geq_name(rate), key, WHAT_GEQ, rate)?;
+    let mut r = R { b: &b };
+    let dev = r.f64()?;
+    let taps = r.f32s()?;
+    (r.b.is_empty() && !taps.is_empty()).then_some((taps, dev))
+}
+
+pub fn save_geq(dir: &Path, key: &Key, rate: u32, taps: &[f32], dev: f64) -> std::io::Result<()> {
+    let mut w = W(Vec::with_capacity(16 + 4 * taps.len()));
+    w.f64(dev);
+    w.f32s(taps);
+    store(dir, &key.geq_name(rate), key, WHAT_GEQ, rate, &w.0)
+}
+
 pub fn has_sh(dir: &Path, key: &Key, rate: u32) -> bool {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(dir.join(key.sh_name(rate))) else { return false };
@@ -578,5 +605,18 @@ mod tests {
         want.sort();
         assert_eq!(d.names(), want);
         assert!(load_set(&d.0, &other_path).is_some(), "another SOFA path's files stay usable");
+    }
+
+    #[test]
+    fn a_graphic_fir_round_trips_through_the_disk_cache() {
+        let d = TmpDir::new("geq");
+        let key = geq_key(0x1234);
+        let taps: Vec<f32> = (0..777).map(|k| (k as f32 * 0.37).sin() * 0.5).collect();
+        save_geq(&d.0, &key, 96000, &taps, 0.034).unwrap();
+        let (t, dev) = load_geq(&d.0, &key, 96000).expect("on disk");
+        assert!(t == taps && dev == 0.034);
+        assert!(load_geq(&d.0, &key, 48000).is_none(), "another rate");
+        assert!(load_geq(&d.0, &Key { build: 1, ..key }, 96000).is_none(), "another build");
+        assert!(load_geq(&d.0, &geq_key(0x1235), 96000).is_none(), "another curve");
     }
 }
