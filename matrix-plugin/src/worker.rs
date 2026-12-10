@@ -186,6 +186,9 @@ pub struct Shared {
     /// status; `run()` adds to it only when it replaced something.
     pub replaced: AtomicU64,
     pub shutdown: AtomicBool,
+    /// `object_min_distance` (m, f64 bits) of the latest design published:
+    /// Master Objects' level law follows it.
+    pub object_min_distance: AtomicU64,
 }
 
 impl Shared {
@@ -202,6 +205,7 @@ impl Shared {
             headroom_centi_db: AtomicI32::new(0),
             replaced: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+            object_min_distance: AtomicU64::new(0),
         }
     }
 }
@@ -269,6 +273,11 @@ fn prebuild(path: &str, rate: u32, cancel: &dyn Fn() -> bool) -> Result<bool, St
 
 /// `error`: why `design` is a fallback for `cfg` (the instance's first design
 /// was rejected), if it is: shown in the status until a design is built.
+/// `object_min_distance` as `Shared` holds it (f64 bits).
+pub fn cfg_min_distance(cfg: &Config) -> u64 {
+    cfg.object_min_distance.to_bits()
+}
+
 /// The configuration of the stereo fallback: plain stereo (pass-through on
 /// FL/FR), which needs no HRTF tables and suits speakers and headphones alike.
 pub fn stereo_fallback() -> Config {
@@ -354,6 +363,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                         shown = (cfg, d);
                         shown_error = None;
                         rejected = None;
+                        shared.object_min_distance.store(cfg_min_distance(&shown.0), Ordering::Relaxed);
                     }
                     Err(e) if e == hrtf::CANCELLED => {} // the instance is being cleaned up
                     // The design in place was never completed (a fallback, or a
@@ -368,6 +378,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                             shown = (cfg, d);
                             shown_error = Some(fe);
                             rejected = None;
+                            shared.object_min_distance.store(cfg_min_distance(&shown.0), Ordering::Relaxed);
                         }
                         None => {
                             pb = Prebuild::default();

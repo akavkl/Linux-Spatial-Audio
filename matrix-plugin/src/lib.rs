@@ -318,6 +318,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         .then(|| Box::new(objects::Objects::new(rate_hz as f64, cfg.object_max_distance, cfg.object_min_distance)));
     let extra_latency = objs.as_ref().map_or(0, |o| o.latency() as u32);
     let mut sh = Shared::new(kind, plugin.label(), rate_hz, cfg.serial);
+    sh.object_min_distance = std::sync::atomic::AtomicU64::new(worker::cfg_min_distance(&cfg));
     sh.extra_latency = extra_latency;
     let shared = Arc::new(sh);
     // Never builds HRTF tables here (a pending stand-in instead): instantiate
@@ -862,6 +863,7 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
     }
 
     if let Some(o) = s.objects.as_mut() {
+        o.set_min_distance(f64::from_bits(s.shared.object_min_distance.load(Ordering::Relaxed)));
         unsafe { o.read_controls(&s.ports[n_in + N_POS + 3..]) };
     }
 

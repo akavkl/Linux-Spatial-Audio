@@ -112,6 +112,20 @@ impl Interp {
         worst
     }
 
+    /// The interpolator for `rate`, designed once per process: the design
+    /// costs 5-36 ms and `Objects::new` runs in `instantiate`, on PipeWire's
+    /// main thread, at every resume and rate change.
+    pub fn shared(rate: f64) -> std::sync::Arc<Interp> {
+        static CACHE: std::sync::Mutex<Vec<(u64, std::sync::Arc<Interp>)>> = std::sync::Mutex::new(Vec::new());
+        let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, i)) = c.iter().find(|(r, _)| *r == rate.to_bits()) {
+            return i.clone();
+        }
+        let i = std::sync::Arc::new(Interp::new(rate));
+        c.push((rate.to_bits(), i.clone()));
+        i
+    }
+
     fn design(taps: usize, atten: f64) -> Interp {
         let half = taps / 2;
         let beta = 0.1102 * (atten - 8.7);
@@ -209,6 +223,14 @@ pub fn air_absorption(f: f64, rh: f64) -> f64 {
 /// Band edges of the 3-band air absorption and the frequencies representing each band.
 pub const LOW_EDGE_HZ: f64 = 800.0;
 pub const HIGH_EDGE_HZ: f64 = 8_000.0;
+/// A silent object is skipped once its shelves' state is this small
+/// (-180 dB re full scale): their tail is not cut off.
+const SHELF_REST: f32 = 1e-9;
+/// How far a shelf reaches from the mid band's gain (dB): a deeper
+/// second-order shelf spreads into the neighbouring bands.
+const SHELF_MAX_DB: f64 = 30.0;
+/// The Ramp port's upper bound (ms).
+pub const RAMP_MAX_MS: f64 = 60_000.0;
 const BAND_CENTRES: [f64; 3] = [400.0, 2_530.0, 12_650.0];
 
 /// SN3D real spherical harmonics (ACN) of order 7 by recurrence, as `sh::sh`
@@ -289,10 +311,23 @@ fn band_gains(r: f64) -> [f64; 3] {
     g
 }
 
+/// The low and high shelves around the mid band's gain for band gains `gb`.
+/// Each reaches at most SHELF_MAX_DB from the mid band: beyond ~200 m the
+/// high band falls 60-180 dB below it, and a shelf that deep cut the mid and
+/// low bands too (-17 dB at 2.53 kHz for a -4 dB band at 300 m).
+fn air_shelves(gb: [f64; 3], rate: f64) -> [[f32; 5]; 2] {
+    let reach = 10f64.powf(SHELF_MAX_DB / 20.0);
+    let ratio = |x: f64| x.clamp(1.0 / reach, reach);
+    [shelf(LOW_EDGE_HZ, ratio(gb[0] / gb[1]), rate, true), shelf(HIGH_EDGE_HZ, ratio(gb[2] / gb[1]), rate, false)]
+}
+
 /// Second-order shelf (b0, b1, b2, a1, a2): bilinear transform prewarped at
 /// `fc`, slope 1 (the RBJ cookbook design), transition centred on `fc`.
 /// `low`: gain `g` below fc, 1 above; else 1 below, `g` above.
 fn shelf(fc: f64, g: f64, rate: f64, low: bool) -> [f32; 5] {
+    // At or above Nyquist (a graph at 16 kHz or less) the prewarped design has
+    // poles outside the unit circle: the edge stays below 0.45 x rate.
+    let fc = fc.min(0.45 * rate);
     let a = g.max(1e-9).sqrt();
     let w0 = 2.0 * PI * fc / rate;
     let (c, alpha) = (w0.cos(), w0.sin() / 2f64.sqrt());
@@ -328,7 +363,7 @@ struct Target {
 
 pub struct Objects {
     rate: f64,
-    pub interp: Interp,
+    pub interp: std::sync::Arc<Interp>,
     sh: ShFast,
     r_min: f64,
     max_delay: f64,
@@ -369,13 +404,23 @@ pub struct Objects {
     /// Samples and control values that were not finite and were replaced
     /// since the last `take_replaced` (0, or the object's previous value).
     replaced: u64,
+    /// No `read_controls` yet: the first one starts every object where its
+    /// controls put it.
+    fresh: bool,
+    /// The last Ramp (ms) each object was committed with.
+    ramp_ms: [f64; MAX_OBJECTS],
+    /// Skipped while silent: its gains are not kept up to date.
+    stale: [bool; MAX_OBJECTS],
+    /// Direction gains computed (tests: only live objects pay for them).
+    #[cfg(test)]
+    sh_evals: u64,
 }
 
 impl Objects {
     /// `max_distance` (m) sizes the delay rings; `r_min` (m) is where the
     /// distance level starts to fall.
     pub fn new(rate: f64, max_distance: f64, r_min: f64) -> Objects {
-        let interp = Interp::new(rate);
+        let interp = Interp::shared(rate);
         let half = interp.half as f64;
         let max_delay = half + max_distance.max(0.0) / SPEED_OF_SOUND * rate;
         let ring_len = (max_delay.ceil() as usize + interp.taps + crate::engine::MAX_N + TILE).next_power_of_two();
@@ -385,6 +430,11 @@ impl Objects {
             rate,
             interp,
             sh: ShFast::new(),
+            fresh: true,
+            ramp_ms: [0.0; MAX_OBJECTS],
+            stale: [false; MAX_OBJECTS],
+            #[cfg(test)]
+            sh_evals: 0,
             r_min: r_min.max(1e-3),
             max_delay,
             ring_len,
@@ -435,6 +485,12 @@ impl Objects {
         self.silent = [self.ring_len; MAX_OBJECTS];
     }
 
+    /// `object_min_distance` (m), as the latest design's settings say (the
+    /// delay rings' `object_max_distance` stays the instance's).
+    pub fn set_min_distance(&mut self, r_min: f64) {
+        self.r_min = r_min.max(1e-3);
+    }
+
     /// The constant latency the objects sink adds (samples).
     pub fn latency(&self) -> usize {
         self.interp.half
@@ -472,9 +528,24 @@ impl Objects {
             }
             compiler_fence(Ordering::Acquire);
             let v = c[..6].iter().map(|&p| unsafe { ptr::read_volatile(p) } as f64).collect::<ArrayVec6>();
+            // A Props message that began after Commit was read may have written
+            // some of these values (Commit comes last): take them next call.
+            compiler_fence(Ordering::Acquire);
+            if unsafe { ptr::read_volatile(c[6]) }.to_bits() != commit.to_bits() {
+                continue;
+            }
             self.commit[k] = commit;
             let now = self.state(k);
-            let ramp = ((v.0[4].max(0.0) * 1e-3 * self.rate) as usize).max(TILE);
+            // A Ramp or Distance that is not finite keeps the previous one, and
+            // is counted; Ramp stays within its port's bound (60 s).
+            let ramp_ms = if v.0[4].is_finite() {
+                v.0[4].clamp(0.0, RAMP_MAX_MS)
+            } else {
+                self.replaced += 1;
+                self.ramp_ms[k]
+            };
+            self.ramp_ms[k] = ramp_ms;
+            let ramp = ((ramp_ms * 1e-3 * self.rate) as usize).max(TILE);
             // A position or gain that is not finite keeps the object's previous
             // one; the finite ones apply (user, 2026-12-10).
             let prev = self.to[k];
@@ -485,11 +556,26 @@ impl Objects {
                     self.replaced += 1;
                 }
             }
+            let on = if v.0[5].is_finite() {
+                v.0[5] >= 0.5
+            } else {
+                self.replaced += 1;
+                self.distance[k]
+            };
+            if self.fresh {
+                // The instance's first look at the ports: filter-graph keeps them
+                // across instances, so a resume finds the object where it was.
+                // It starts there: no ramp from the origin, no delay glide.
+                let r = next.pos.iter().map(|x| x * x).sum::<f64>().sqrt();
+                let d = if on { (self.interp.half as f64 + r / SPEED_OF_SOUND * self.rate).min(self.max_delay) } else { self.interp.half as f64 };
+                (self.from[k], self.to[k], self.ramp_len[k], self.ramp_done[k]) = (next, next, TILE, TILE);
+                (self.distance[k], self.delay[k], self.glide_from[k], self.glide_len[k], self.glide_done[k]) = (on, d, d, 1, 1);
+                continue;
+            }
             self.from[k] = now;
             self.to[k] = next;
             self.ramp_len[k] = ramp;
             self.ramp_done[k] = 0;
-            let on = v.0[5] >= 0.5;
             if on != self.distance[k] {
                 self.distance[k] = on;
                 self.glide_from[k] = self.delay[k];
@@ -497,6 +583,7 @@ impl Objects {
                 self.glide_done[k] = 0;
             }
         }
+        self.fresh = false;
     }
 
     /// Encodes `n` samples of the objects (`ins`, one per object) into the
@@ -545,27 +632,39 @@ impl Objects {
                 let st = self.state(k);
                 let [x, y, z] = st.pos;
                 let r = (x * x + y * y + z * z).sqrt();
-                if r > 1e-6 {
-                    self.dir[k] = ((-x).atan2(-z), y.atan2(x.hypot(z)));
-                }
                 let target = if self.distance[k] { (half + r / SPEED_OF_SOUND * self.rate).min(self.max_delay) } else { half };
                 let g = Self::progress(self.glide_done[k], self.glide_len[k]);
                 let d_end = self.glide_from[k] + (target - self.glide_from[k]) * g;
                 let d_start = self.delay[k];
                 self.delay[k] = d_end;
+                // Silent long enough that nothing is left to play, the shelves'
+                // tails included (with Distance on): skip, before any work per
+                // direction (work only on live data).
+                if self.silent[k] >= len + d_start.max(d_end) as usize + self.interp.taps + 2 * TILE
+                    && (!self.distance[k] || self.shelf_z[k].iter().flatten().all(|z| z.abs() <= SHELF_REST))
+                {
+                    self.shelf_z[k] = [[0.0; 2]; 2];
+                    self.stale[k] = true;
+                    continue;
+                }
+                if r > 1e-6 {
+                    self.dir[k] = ((-x).atan2(-z), y.atan2(x.hypot(z)));
+                }
                 let level = if self.distance[k] && r > self.r_min { self.r_min / r } else { 1.0 };
                 let mut sh = [0.0f32; NCH];
                 self.sh.eval(self.dir[k].0, self.dir[k].1, &mut sh);
+                #[cfg(test)]
+                {
+                    self.sh_evals += 1;
+                }
                 let amp = (st.gain * level) as f32;
                 for v in sh.iter_mut() {
                     *v *= amp;
                 }
-                // Silent long enough that nothing is left to play: skip.
-                if self.silent[k] >= len + d_start.max(d_end) as usize + self.interp.taps + 2 * TILE {
+                if self.stale[k] {
+                    // The first tile after skipped ones: nothing to ramp from.
                     self.gains[k] = sh;
-                    self.new_gains[k] = sh;
-                    self.shelf_z[k] = [[0.0; 2]; 2];
-                    continue;
+                    self.stale[k] = false;
                 }
                 self.new_gains[k] = sh;
                 // Delayed read (fractional, Doppler when the delay moves).
@@ -611,7 +710,7 @@ impl Objects {
                 if self.distance[k] {
                     let gb = band_gains(r);
                     self.mid[k] = gb[1] as f32;
-                    self.shelf_c[k] = [shelf(LOW_EDGE_HZ, gb[0] / gb[1], self.rate, true), shelf(HIGH_EDGE_HZ, gb[2] / gb[1], self.rate, false)];
+                    self.shelf_c[k] = air_shelves(gb, self.rate);
                     for s in 0..2 {
                         let [b0, b1, b2, a1, a2] = self.shelf_c[k][s];
                         let [mut z1, mut z2] = self.shelf_z[k][s];
@@ -756,11 +855,16 @@ mod tests {
 
     impl Rig {
         fn new() -> Rig {
+            Rig::with(100.0)
+        }
+
+        /// A rig whose delay rings reach `max_distance` (m).
+        fn with(max_distance: f64) -> Rig {
             let mut ctrl = vec![0f32; MAX_OBJECTS * CONTROLS];
             for k in 0..MAX_OBJECTS {
                 ctrl[k * CONTROLS + 3] = 1.0; // gain
             }
-            Rig { o: Objects::new(48000.0, 100.0, 1.0), ctrl, ins: vec![vec![0.0; 1024]; MAX_OBJECTS], scene: vec![vec![0.0; 1024]; NCH] }
+            Rig { o: Objects::new(48000.0, max_distance, 1.0), ctrl, ins: vec![vec![0.0; 1024]; MAX_OBJECTS], scene: vec![vec![0.0; 1024]; NCH] }
         }
 
         /// Object k: position, gain, ramp (ms), distance; commits.
@@ -805,6 +909,177 @@ mod tests {
         (0..n).map(|k| ((k * 37 + 11) % 101) as f32 / 101.0 - 0.5).collect()
     }
 
+    /// Runs objects through `encode` in 1024-sample calls: object k plays
+    /// `input(k, sample)`; returns W (ACN 0) of every call.
+    fn drive(o: &mut Objects, ctrl: &mut [f32], calls: usize, input: impl Fn(usize, usize) -> f32) -> Vec<f32> {
+        let mut ins = vec![vec![0f32; 1024]; MAX_OBJECTS];
+        let mut scene = vec![vec![0f32; 1024]; NCH];
+        let mut w = Vec::with_capacity(calls * 1024);
+        for call in 0..calls {
+            for (k, buf) in ins.iter_mut().enumerate() {
+                for (i, v) in buf.iter_mut().enumerate() {
+                    *v = input(k, call * 1024 + i);
+                }
+            }
+            let ptrs: Vec<*mut f32> = ctrl.iter_mut().map(|v| v as *mut f32).collect();
+            unsafe { o.read_controls(&ptrs) };
+            let ip: Vec<*const f32> = ins.iter().map(|v| v.as_ptr()).collect();
+            let sp: Vec<*mut f32> = scene.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            unsafe { o.encode(&ip, &sp, 1024) };
+            w.extend_from_slice(&scene[0]);
+        }
+        w
+    }
+
+    #[test]
+    fn skipping_a_silent_object_waits_for_its_shelves() {
+        // 192 kHz, r_min 100 m, an object at 100 m with Distance on: a 100 Hz
+        // sine, then silence. When the object is skipped its output must
+        // already be gone, not cut off (a step).
+        let rate = 192000.0;
+        let mut o = Objects::new(rate, 150.0, 100.0);
+        let mut ctrl = vec![0f32; MAX_OBJECTS * CONTROLS];
+        ctrl[..CONTROLS].copy_from_slice(&[0.0, 0.0, -100.0, 1.0, 0.0, 1.0, 1.0]);
+        let on = (rate * 0.5) as usize;
+        let w = drive(&mut o, &mut ctrl, (rate * 1.5 / 1024.0) as usize, |k, i| {
+            if k == 0 && i < on { 0.5 * (2.0 * PI * 100.0 * i as f64 / rate).sin() as f32 } else { 0.0 }
+        });
+        let peak = w.iter().fold(0f32, |m, &v| m.max(v.abs()));
+        let last = w.iter().rposition(|&v| v != 0.0).expect("the object played");
+        assert!(last + 1 < w.len(), "the object was never skipped");
+        let step = 20.0 * (w[last].abs() / peak).log10();
+        assert!(step < -90.0, "cut off at {step:.1} dB re the peak (sample {last})");
+    }
+
+    #[test]
+    fn silent_objects_cost_no_direction_gains() {
+        // 4 busy objects and 60 silent ones: per tile only the busy ones get
+        // their SH row computed.
+        let mut o = Objects::new(48000.0, 10.0, 1.0);
+        let mut ctrl = vec![0f32; MAX_OBJECTS * CONTROLS];
+        for k in 0..MAX_OBJECTS {
+            ctrl[k * CONTROLS..(k + 1) * CONTROLS].copy_from_slice(&[(k as f32) - 30.0, 1.0, -2.0, 1.0, 0.0, 0.0, 1.0]);
+        }
+        drive(&mut o, &mut ctrl, 4, |k, i| if k < 4 { ((i % 7) as f32 - 3.0) * 0.01 } else { 0.0 });
+        let before = o.sh_evals;
+        drive(&mut o, &mut ctrl, 4, |k, i| if k < 4 { ((i % 7) as f32 - 3.0) * 0.01 } else { 0.0 });
+        assert_eq!(o.sh_evals - before, 4 * 4 * (1024 / TILE as u64), "SH rows computed in 4 calls");
+    }
+
+    /// |H| of a biquad (b0, b1, b2, a1, a2) at `f` Hz.
+    fn biquad_mag(c: &[f32; 5], f: f64, rate: f64) -> f64 {
+        let w = 2.0 * PI * f / rate;
+        let z1 = (w.cos(), -w.sin());
+        let z2 = ((2.0 * w).cos(), -(2.0 * w).sin());
+        let [b0, b1, b2, a1, a2] = c.map(|x| x as f64);
+        let num = (b0 + b1 * z1.0 + b2 * z2.0, b1 * z1.1 + b2 * z2.1);
+        let den = (1.0 + a1 * z1.0 + a2 * z2.0, a1 * z1.1 + a2 * z2.1);
+        (num.0.hypot(num.1)) / (den.0.hypot(den.1))
+    }
+
+    #[test]
+    fn far_air_filters_follow_the_band_gains() {
+        // 200 m to 1 km: the low and mid band centres within 2 dB of the band
+        // gains; the high band within 2 dB as far as a shelf reaches, and
+        // beyond that deeply cut (a SHELF_MAX_DB shelf centred at 8 kHz has
+        // reached within 8 dB of its depth at 12.65 kHz), never deeper than
+        // its band.
+        for rate in [48000.0, 192000.0] {
+            for r in [200.0, 300.0, 500.0, 1000.0] {
+                let gb = band_gains(r);
+                let [lo, hi] = air_shelves(gb, rate);
+                let mid_db = 20.0 * gb[1].log10();
+                for (b, &f) in BAND_CENTRES.iter().enumerate() {
+                    let got = 20.0 * (gb[1] * biquad_mag(&lo, f, rate) * biquad_mag(&hi, f, rate)).log10();
+                    let want = 20.0 * gb[b].log10();
+                    if b < 2 || want - mid_db >= -SHELF_MAX_DB {
+                        assert!((got - want).abs() < 2.0, "{r} m, {f} Hz at {rate}: {got:.1} dB, band {want:.1} dB");
+                    } else {
+                        assert!(got - mid_db < -(SHELF_MAX_DB - 8.0) && got > want - 2.0, "{r} m, {f} Hz at {rate}: {got:.1} dB, mid {mid_db:.1} dB, band {want:.1} dB");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_minimum_distance_follows_the_settings() {
+        // object_min_distance changes with a new design, not only with a new
+        // instance: an object at 5 m plays at r_min / 5 from then on.
+        let mut r = Rig::new();
+        r.set(0, [0.0, 0.0, -5.0], 1.0, 0.0, true);
+        r.silence(4096);
+        let level = |r: &mut Rig| r.run(&[0.5f32; 1024])[0][1000].abs() as f64;
+        let at_1 = level(&mut r);
+        r.o.set_min_distance(2.5);
+        r.run(&[0.5f32; 1024]);
+        let at_2_5 = level(&mut r);
+        assert!((at_2_5 / at_1 - 2.5).abs() < 1e-4, "level x{} for r_min 1 -> 2.5", at_2_5 / at_1);
+    }
+
+    #[test]
+    fn shelves_are_stable_at_every_rate() {
+        // Pole radius below 1 (|a2| < 1, |a1| < 1 + a2), even where 8 kHz is
+        // at or above Nyquist (a graph at 11025 or 16000 Hz).
+        for rate in [8000.0, 11025.0, 16000.0, 22050.0, 44100.0, 48000.0, 192000.0] {
+            for (fc, low) in [(LOW_EDGE_HZ, true), (HIGH_EDGE_HZ, false)] {
+                for g in [1e-6, 0.01, 0.5, 0.9, 1.1, 2.0, 100.0] {
+                    let c = shelf(fc, g, rate, low);
+                    let (a1, a2) = (c[3] as f64, c[4] as f64);
+                    assert!(a2.abs() < 1.0 && a1.abs() < 1.0 + a2, "{fc} Hz at {rate}, gain {g}: a1 {a1}, a2 {a2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_interpolator_is_built_once_per_rate() {
+        let (a, b) = (Objects::new(44100.0, 10.0, 1.0), Objects::new(44100.0, 10.0, 1.0));
+        assert!(std::sync::Arc::ptr_eq(&a.interp, &b.interp), "a second instance designs the interpolator again");
+        assert!(!std::sync::Arc::ptr_eq(&a.interp, &Objects::new(48000.0, 10.0, 1.0).interp));
+    }
+
+    #[test]
+    fn a_ramp_or_distance_that_is_not_finite_keeps_the_previous_one() {
+        let mut r = Rig::new();
+        r.set(0, [0.0, 0.0, -2.0], 1.0, 200.0, false);
+        r.run(&[0.0f32; 64]);
+        r.o.take_replaced();
+        // An endless Ramp is held to the port's bound (60 s).
+        r.set(0, [1.0, 0.0, -2.0], 1.0, f32::INFINITY, false);
+        r.run(&[0.0f32; 64]);
+        assert_eq!((r.o.take_replaced(), r.o.ramp_len[0]), (1, (0.2 * 48000.0) as usize), "an inf Ramp keeps the previous one");
+        r.set(0, [2.0, 0.0, -2.0], 1.0, 1e9, false);
+        r.run(&[0.0f32; 64]);
+        assert_eq!(r.o.ramp_len[0], 60 * 48000, "a Ramp beyond the port's bound is held to it");
+        // A NaN Distance keeps Distance as it was.
+        r.set(0, [2.0, 0.0, -2.0], 1.0, 0.0, true);
+        r.run(&[0.0f32; 64]);
+        r.o.take_replaced();
+        r.set(0, [2.0, 0.0, -3.0], 1.0, 0.0, false);
+        let c = &mut r.ctrl[CONTROLS - 2];
+        *c = f32::NAN;
+        r.run(&[0.0f32; 64]);
+        assert_eq!((r.o.take_replaced(), r.o.distance[0]), (1, true), "a NaN Distance keeps Distance on");
+    }
+
+    #[test]
+    fn a_new_instance_starts_at_the_saved_controls() {
+        // filter-graph keeps the control ports across instances: a resume (a
+        // new instance) finds a Commit already set and must start where the
+        // object is, not glide there from the origin at gain 1.
+        let mut r = Rig::new();
+        r.set(0, [0.0, 0.0, -10.0], 0.25, 1000.0, false);
+        r.set(1, [0.0, 0.0, -10.0], 1.0, 0.0, true);
+        let sc = r.run(&[0.5f32; 1024]);
+        let half = r.o.latency();
+        for (k, &w) in sc[0][half + TILE..1024].iter().enumerate() {
+            assert!((w - 0.125).abs() < 1e-6, "sample {}: W {w}, not 0.25 x 0.5", half + TILE + k);
+        }
+        let want = half as f64 + 10.0 / SPEED_OF_SOUND * 48000.0;
+        assert!((r.o.delay[1] - want).abs() < 1e-9, "Distance on: delay {} from the start, want {want}", r.o.delay[1]);
+    }
+
     #[test]
     fn starting_over_drops_the_sound_in_the_delay_lines() {
         // 10 m away with Distance on: ~1400 samples of travel delay still hold
@@ -835,7 +1110,9 @@ mod tests {
         }
         let x = ramp_signal(1024);
         for d in [1.4e5f32, 1.6e5, 1e6, 1e7, 3e38] {
-            let mut r = Rig::new();
+            // Rings that reach 0 m: the delay is the interpolator's half, so the
+            // signal goes through the far shelves at once.
+            let mut r = Rig::with(0.0);
             r.set(0, [-d, 0.0, 0.0], 1.0, 0.0, true);
             r.silence(2048);
             for _ in 0..3 {
