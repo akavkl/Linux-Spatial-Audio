@@ -4,6 +4,7 @@
 //! values come from the plugin's own `config.rs`.
 
 use crate::config::{CROSSOVER_RANGE, Config, ELEVATION_RANGE, LFE_GAIN_DB_RANGE, MIN_DISTANCE_M, MIN_LEVEL_DB, Mode, OBJECT_MAX_DISTANCE_RANGE, OBJECT_MIN_DISTANCE_RANGE};
+use crate::eq::Kind;
 use crate::fmt::g;
 use crate::ini::{Edit, Settings, apply_edits, section_name};
 use crate::layouts::mirrored;
@@ -33,6 +34,19 @@ pub enum Held {
     Set(String),
     /// Remove the key: a device falls back to `[global]`, `[global]` to the default.
     Remove,
+}
+
+/// The per-speaker EQ's slot for the all-channels curve (`eq_all`), after
+/// the positions; the slots per type.
+pub const EQ_ALL: usize = N_POS;
+pub const EQ_SLOTS: usize = N_POS + 1;
+
+/// Where `kind`'s curve of `slot` is in the curve tables (graphic, then parametric).
+pub fn eq_index(kind: Kind, slot: usize) -> usize {
+    match kind {
+        Kind::Graphic => slot,
+        Kind::Parametric => EQ_SLOTS + slot,
+    }
 }
 
 /// A speaker layout as structs of arrays over the positions.
@@ -109,6 +123,20 @@ pub struct Model {
     dirty_dists: u64,
     dirty_levels: u64,
     dirty_xovers: u64,
+    /// The per-speaker EQ: the device's curve files as read (`set_eq_files`)
+    /// and the held curve texts, by `eq_index`; the held `eq` and `eq_all`.
+    eq_files: Vec<Option<String>>,
+    eq_held: Vec<Option<String>>,
+    held_eq: Option<Held>,
+    held_eq_all: Option<Held>,
+}
+
+/// `text` is what `file` holds (blank: no file).
+fn same_curve(text: &str, file: Option<&str>) -> bool {
+    match file {
+        Some(f) => text == f,
+        None => text.trim().is_empty(),
+    }
 }
 
 impl Model {
@@ -128,6 +156,10 @@ impl Model {
             dirty_dists: 0,
             dirty_levels: 0,
             dirty_xovers: 0,
+            eq_files: vec![None; 2 * EQ_SLOTS],
+            eq_held: vec![None; 2 * EQ_SLOTS],
+            held_eq: None,
+            held_eq_all: None,
         };
         m.reload(settings_text);
         m
@@ -354,13 +386,19 @@ impl Model {
     }
 
     pub fn has_edits(&self) -> bool {
-        self.held_keys.iter().any(Option::is_some) || self.dirty_angles | self.dirty_dists | self.dirty_levels | self.dirty_xovers != 0
+        self.held_keys.iter().any(Option::is_some)
+            || self.dirty_angles | self.dirty_dists | self.dirty_levels | self.dirty_xovers != 0
+            || self.held_eq.is_some()
+            || self.held_eq_all.is_some()
+            || self.eq_held.iter().any(Option::is_some)
     }
 
     pub fn discard(&mut self) {
         self.held = self.applied;
         self.held_keys = Default::default();
         (self.dirty_angles, self.dirty_dists, self.dirty_levels, self.dirty_xovers) = (0, 0, 0, 0);
+        (self.held_eq, self.held_eq_all) = (None, None);
+        self.eq_held.fill(None);
     }
 
     /// The held edits as settings writes on `current`, the file as it is when
@@ -370,6 +408,7 @@ impl Model {
     /// read (dropped).
     pub fn edits(&self, current: &Settings) -> (Vec<Edit>, Vec<String>) {
         let mut edits = self.key_edits();
+        edits.extend(self.eq_key_edits());
         let mut dropped = Vec::new();
         let Some(dev) = self.device().map(str::to_string) else { return (edits, dropped) };
         let mut put = |key: &str, value: Option<String>| {
@@ -405,6 +444,130 @@ impl Model {
             dropped.extend(bad);
         }
         (edits, dropped)
+    }
+
+    /// The device's curve files as the App read them, by `eq_index` (no
+    /// file: None). A held text that is now the file's is no longer an edit.
+    pub fn set_eq_files(&mut self, files: Vec<Option<String>>) {
+        debug_assert_eq!(files.len(), 2 * EQ_SLOTS);
+        self.eq_files = files;
+        for (held, file) in self.eq_held.iter_mut().zip(&self.eq_files) {
+            if held.as_deref().is_some_and(|t| same_curve(t, file.as_deref())) {
+                *held = None;
+            }
+        }
+    }
+
+    fn eq_key_edits(&self) -> Vec<Edit> {
+        let Some(dev) = self.device() else { return Vec::new() };
+        let mut out = Vec::new();
+        for (key, held) in [("eq", &self.held_eq), ("eq_all", &self.held_eq_all)] {
+            match held {
+                Some(Held::Set(v)) => out.push(Edit::Set { device: Some(dev.into()), key: key.into(), value: v.clone() }),
+                Some(Held::Remove) => out.push(Edit::Remove { device: Some(dev.into()), key: key.into() }),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// `config.rs`'s reading of the device's `eq` and `eq_all`, held edits applied.
+    fn eq_config(&self) -> Option<Config> {
+        let dev = self.device()?;
+        Some(Config::from_text(&active_text(dev, "", "speakers"), &apply_edits(&self.base_text, &self.eq_key_edits())))
+    }
+
+    /// The type that plays on the device (None: off).
+    pub fn eq_type(&self) -> Option<Kind> {
+        self.eq_config()?.eq
+    }
+
+    /// One curve (`EQ_ALL`) on every channel.
+    pub fn eq_all(&self) -> bool {
+        self.eq_config().is_some_and(|c| c.eq_all)
+    }
+
+    /// Holds the device's EQ type (None: off, the key removed, as `spatial-audio
+    /// eq off` does); nothing is held when the file says so already.
+    pub fn set_eq_type(&mut self, kind: Option<Kind>) {
+        let file = self.base.get(&self.section(), "eq").map(str::to_string);
+        self.held_eq = match kind {
+            Some(k) if file.as_deref() == Some(k.name()) => None,
+            Some(k) => Some(Held::Set(k.name().into())),
+            None if file.is_none() => None,
+            None => Some(Held::Remove),
+        };
+    }
+
+    /// Holds the all-channels toggle (off: the key removed).
+    pub fn set_eq_all(&mut self, on: bool) {
+        let file = self.base.get(&self.section(), "eq_all").map(str::to_string);
+        self.held_eq_all = match on {
+            true if file.as_deref() == Some("on") => None,
+            true => Some(Held::Set("on".into())),
+            false if file.is_none() => None,
+            false => Some(Held::Remove),
+        };
+    }
+
+    /// `slot`'s `kind` curve as Apply leaves it: the held text, else the file's.
+    pub fn curve(&self, kind: Kind, slot: usize) -> &str {
+        let i = eq_index(kind, slot);
+        self.eq_held[i].as_deref().or(self.eq_files[i].as_deref()).unwrap_or("")
+    }
+
+    /// Holds `text` as `slot`'s `kind` curve, as written (blank: no curve).
+    /// The file's own text is no edit.
+    pub fn set_curve(&mut self, kind: Kind, slot: usize, text: String) {
+        let i = eq_index(kind, slot);
+        self.eq_held[i] = (!same_curve(&text, self.eq_files[i].as_deref())).then_some(text);
+    }
+
+    /// What Apply writes for the held curves: (type, the position or None
+    /// for the all-channels curve, the text or None to remove the file).
+    pub fn curve_writes(&self) -> Vec<(Kind, Option<usize>, Option<String>)> {
+        let mut out = Vec::new();
+        for kind in [Kind::Graphic, Kind::Parametric] {
+            for slot in 0..EQ_SLOTS {
+                if let Some(t) = &self.eq_held[eq_index(kind, slot)] {
+                    out.push((kind, (slot != EQ_ALL).then_some(slot), (!t.trim().is_empty()).then(|| t.clone())));
+                }
+            }
+        }
+        out
+    }
+
+    /// Held curves that may not be written: those with nothing that plays,
+    /// as the command refuses them. (type, slot, message)
+    pub fn eq_errors(&self) -> Vec<(Kind, usize, String)> {
+        let mut out = Vec::new();
+        for kind in [Kind::Graphic, Kind::Parametric] {
+            for slot in 0..EQ_SLOTS {
+                if let Some(t) = &self.eq_held[eq_index(kind, slot)]
+                    && !t.trim().is_empty()
+                    && crate::eq::parse(kind, t).is_empty()
+                {
+                    out.push((kind, slot, format!("nothing in it plays as a {} curve", kind.name())));
+                }
+            }
+        }
+        out
+    }
+
+    /// The channels a curve is set for: the device's positions, in headphones
+    /// mode its ears (FL, FR); without device facts, those with a curve.
+    pub fn eq_channels(&self) -> Vec<usize> {
+        if self.active.is_some() && self.device().is_some() {
+            let ears = self.effective_mode() == Some(Mode::Headphones);
+            return self.present().filter(|&i| !ears || NAMES[i] == "FL" || NAMES[i] == "FR").collect();
+        }
+        (0..N_POS).filter(|&i| [Kind::Graphic, Kind::Parametric].iter().any(|&k| !self.curve(k, i).trim().is_empty())).collect()
+    }
+
+    /// The device's rate (its `clock_rate`; 48 kHz without one): the rate a
+    /// ParametricEQ's plot is evaluated at, as the plugin designs it.
+    pub fn eq_rate(&self) -> f64 {
+        self.active.as_deref().map_or(48000, |a| Config::from_text(a, "").clock_rate) as f64
     }
 
     /// Held values that may not be written: (key index, message).
@@ -463,6 +626,7 @@ impl Model {
 mod tests {
     use super::*;
     use crate::config::position_index;
+    use crate::eq::Kind;
     use crate::ini::apply_edits;
 
     const DEV: &str = "dev";
@@ -483,6 +647,86 @@ mod tests {
     fn after(m: &Model, base: &str) -> Config {
         let (edits, _) = m.edits(&Settings::parse(base));
         Config::from_text(&active(), &apply_edits(base, &edits))
+    }
+
+    const PEQ: &str = "Filter 1: ON PK Fc 1000 Hz Gain 6 dB Q 1\n";
+    const PEQ_FR: &str = "Filter 1: ON PK Fc 200 Hz Gain -2 dB Q 1\n";
+
+    /// Curve files as the App reads them: (type, slot, text).
+    fn eq_files(entries: &[(Kind, usize, &str)]) -> Vec<Option<String>> {
+        let mut f = vec![None; 2 * EQ_SLOTS];
+        for &(k, slot, t) in entries {
+            f[eq_index(k, slot)] = Some(t.into());
+        }
+        f
+    }
+
+    #[test]
+    fn eq_edits_are_held_per_channel_and_applied() {
+        let base = "[device \"dev\"]\nmode = speakers\n";
+        let mut m = model(base);
+        m.set_eq_files(eq_files(&[(Kind::Parametric, p("FR"), PEQ_FR)]));
+        assert_eq!((m.eq_type(), m.eq_all()), (None, false));
+        m.set_eq_type(None);
+        m.set_eq_all(false);
+        assert!(!m.has_edits(), "off as the file has it: nothing held");
+        m.set_eq_type(Some(Kind::Parametric));
+        m.set_eq_all(true);
+        m.set_curve(Kind::Parametric, p("FL"), PEQ.into());
+        assert!(m.has_edits());
+        assert_eq!(m.curve(Kind::Parametric, p("FL")), PEQ, "held");
+        assert_eq!(m.curve(Kind::Parametric, p("FR")), PEQ_FR, "FR's file");
+        assert_eq!(m.curve(Kind::Graphic, p("FL")), "", "per type");
+        // The file changed outside: the held edits stay.
+        m.reload("[device \"dev\"]\nmode = headphones\n");
+        assert_eq!((m.eq_type(), m.eq_all()), (Some(Kind::Parametric), true));
+        // At Apply: the type and the toggle as settings, only the held curve.
+        let c = after(&m, base);
+        assert_eq!((c.eq, c.eq_all), (Some(Kind::Parametric), true));
+        assert_eq!(m.curve_writes(), vec![(Kind::Parametric, Some(p("FL")), Some(PEQ.to_string()))]);
+        // Typed back to what the file has: nothing to write.
+        m.set_curve(Kind::Parametric, p("FL"), String::new());
+        m.set_curve(Kind::Parametric, p("FR"), PEQ_FR.into());
+        assert!(m.curve_writes().is_empty(), "{:?}", m.curve_writes());
+        // Emptied: the file goes; the all-channels curve is the slot EQ_ALL.
+        m.set_curve(Kind::Parametric, p("FR"), " \n".into());
+        m.set_curve(Kind::Parametric, EQ_ALL, PEQ.into());
+        assert_eq!(m.curve_writes(), vec![(Kind::Parametric, Some(p("FR")), None), (Kind::Parametric, None, Some(PEQ.to_string()))]);
+        // Off removes the keys the file has.
+        let on = "[device \"dev\"]\neq = graphic\neq_all = on\n";
+        m.reload(on);
+        m.set_eq_type(None);
+        m.set_eq_all(false);
+        let c = after(&m, on);
+        assert_eq!((c.eq, c.eq_all), (None, false));
+        m.discard();
+        assert!(!m.has_edits());
+        assert_eq!(m.curve(Kind::Parametric, p("FR")), PEQ_FR, "discarded: the file's again");
+    }
+
+    #[test]
+    fn a_held_curve_with_nothing_that_plays_is_marked() {
+        let mut m = model("");
+        m.set_curve(Kind::Graphic, p("FL"), PEQ.into());
+        assert_eq!(m.eq_errors(), vec![(Kind::Graphic, p("FL"), "nothing in it plays as a graphic curve".to_string())]);
+        m.set_curve(Kind::Graphic, p("FL"), "\n  \n".into());
+        assert!(m.eq_errors().is_empty(), "blank: no curve, not an error");
+    }
+
+    #[test]
+    fn eq_channels_are_the_devices_or_the_ears() {
+        let mut m = model("");
+        assert_eq!(m.eq_channels(), vec![p("FL"), p("FR"), p("LFE")]);
+        m.set_key(MODE, "headphones".into());
+        assert_eq!(m.eq_channels(), vec![p("FL"), p("FR")], "headphones: the ears");
+        let a = format!("{}clock_rate=96000\n", active());
+        assert_eq!(Model::load(Scope::Device(DEV.into()), "", Some(&a)).eq_rate(), 96000.0);
+        assert_eq!(m.eq_rate(), 48000.0);
+        // A device that is not connected: the channels that have a curve.
+        let mut off = Model::load(Scope::Device(DEV.into()), "", None);
+        off.set_eq_files(eq_files(&[(Kind::Graphic, p("SL"), "GraphicEQ: 20 1\n")]));
+        off.set_curve(Kind::Parametric, p("FC"), PEQ.into());
+        assert_eq!(off.eq_channels(), vec![p("FC"), p("SL")]);
     }
 
     #[test]

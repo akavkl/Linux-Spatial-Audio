@@ -1,6 +1,7 @@
 //! The GUI (`spatial-audio-gui`): an eframe window drawn through wgpu.
 
 pub mod app;
+pub mod eq_tab;
 pub mod gpu;
 pub mod model;
 pub mod settings_panel;

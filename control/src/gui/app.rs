@@ -9,10 +9,14 @@ use crate::apply::{MSG_NOTHING, MSG_REACTIVATE, MSG_TIMEOUT, MSG_UNREACHABLE, Ou
 use crate::cli::status_text;
 use crate::devtype::device_type;
 use crate::gui::gpu::{self, GpuEntry};
-use crate::gui::model::{Model, Scope, active_text};
+use crate::config::eq_file_in;
+use crate::eq::Kind;
+use crate::gui::eq_tab::{self, EqView};
+use crate::gui::model::{EQ_ALL, EQ_SLOTS, Model, Scope, active_text, eq_index};
 use crate::gui::objects_tab::{self, ObjHeld};
 use crate::gui::{settings_panel, speakers_tab, status_tab};
-use crate::ini::{Settings, read_text, update};
+use crate::ini::{Settings, read_text, update, write_beside};
+use crate::positions::NAMES;
 use crate::pw::{Cmd, Graph};
 use crate::state::{Kv, Paths, read_statuses};
 use crate::watch::{ACTIVE, SETTINGS};
@@ -32,6 +36,7 @@ pub trait Backend {
 pub enum Tab {
     Settings,
     Speakers,
+    Eq,
     Objects,
     Status,
 }
@@ -74,6 +79,7 @@ pub struct App {
     /// Text being typed into the text fields, per settings key.
     bufs: [String; crate::gui::model::KEYS.len()],
     view: speakers_tab::ViewState,
+    eq_view: EqView,
     objects: ObjHeld,
 }
 
@@ -101,6 +107,7 @@ impl App {
             pref_note: String::new(),
             bufs: Default::default(),
             view: speakers_tab::ViewState::default(),
+            eq_view: EqView::default(),
             objects: ObjHeld::default(),
         };
         if let Some((_, v)) = &app.graph.objects {
@@ -129,10 +136,36 @@ impl App {
     fn switch(&mut self, scope: Scope) {
         let active = self.active_for(&scope);
         self.model = Model::load(scope, &self.settings_text, active.as_deref());
+        self.load_eq_files();
         self.pending = None;
-        if self.tab == Tab::Speakers && !self.has_layout() {
-            self.tab = Tab::Settings;
+        let t = self.tab;
+        self.set_tab(t);
+    }
+
+    /// A device's scope: the EQ tab is there.
+    pub fn is_device(&self) -> bool {
+        matches!(self.model.scope, Scope::Device(_))
+    }
+
+    /// The scope's curve files into the model: a device's, read lossily as
+    /// the plugin reads them (only the names it reads: a position's, `all`).
+    fn load_eq_files(&mut self) {
+        let mut files = vec![None; 2 * EQ_SLOTS];
+        if let Scope::Device(d) = &self.model.scope {
+            for kind in [Kind::Graphic, Kind::Parametric] {
+                let all = eq_file_in(&self.paths.settings, d, kind, None);
+                let Some(entries) = all.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else { continue };
+                for e in entries.flatten() {
+                    let name = e.file_name();
+                    let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".txt")) else { continue };
+                    let Some(slot) = (if stem == "all" { Some(EQ_ALL) } else { NAMES.iter().position(|n| *n == stem) }) else { continue };
+                    if let Ok(b) = std::fs::read(e.path()) {
+                        files[eq_index(kind, slot)] = Some(String::from_utf8_lossy(&b).into_owned());
+                    }
+                }
+            }
         }
+        self.model.set_eq_files(files);
     }
 
     /// A connected device: the Speakers tab is there.
@@ -165,6 +198,10 @@ impl App {
             if active.as_deref() != self.model.active() {
                 self.model.set_active(active.as_deref());
             }
+        }
+        // A curve written outside (`spatial-audio eq-curve` writes, then pokes).
+        if files & (SETTINGS | ACTIVE) != 0 {
+            self.load_eq_files();
         }
         if files != 0 {
             self.refresh_status();
@@ -227,7 +264,7 @@ impl App {
     /// values in one Props message. False when nothing could be applied (a
     /// marked field, the settings file not writable): the held edits stay.
     pub fn apply(&mut self) -> bool {
-        if !self.model.field_errors().is_empty() {
+        if !self.model.field_errors().is_empty() || !self.model.eq_errors().is_empty() {
             self.result = "fix the marked fields first".into();
             return false;
         }
@@ -243,6 +280,17 @@ impl App {
             return true;
         }
         let before = Kv::read(&self.paths.active).serial();
+        // The curves first: the plugin reads them with the settings, and the
+        // poke comes after both (as `spatial-audio eq-curve` writes them).
+        if let Scope::Device(d) = &self.model.scope {
+            for (kind, pos, text) in self.model.curve_writes() {
+                let path = eq_file_in(&self.paths.settings, d, kind, pos);
+                if let Err(e) = write_beside(&self.paths.settings, &path, text.as_deref().map(str::as_bytes)) {
+                    self.result = format!("cannot write {}: {e}", path.display());
+                    return false;
+                }
+            }
+        }
         let model = &self.model;
         let dropped = match update(&self.paths.settings, |s| model.edits(s)) {
             Ok(dropped) => dropped,
@@ -254,6 +302,7 @@ impl App {
         self.settings_text = read_text(&self.paths.settings);
         self.model.discard();
         self.model.reload(&self.settings_text);
+        self.load_eq_files();
         self.refresh_status();
         let lines: Vec<String> = dropped.iter().map(|d| format!("dropped unreadable item {d}")).collect();
         if !self.graph.connected || !self.graph.metadata {
@@ -328,7 +377,11 @@ impl App {
     }
 
     pub fn set_tab(&mut self, t: Tab) {
-        self.tab = if t == Tab::Speakers && !self.has_layout() { Tab::Settings } else { t };
+        self.tab = match t {
+            Tab::Speakers if !self.has_layout() => Tab::Settings,
+            Tab::Eq if !self.is_device() => Tab::Settings,
+            t => t,
+        };
     }
 
     /// The scope list: (scope, label).
@@ -362,6 +415,7 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Settings => settings_panel::show(ui, &mut self.model, &mut self.bufs),
             Tab::Speakers => speakers_tab::show(ui, &mut self.model, &mut self.view),
+            Tab::Eq => eq_tab::show(ui, &mut self.model, &mut self.eq_view),
             Tab::Objects => objects_tab::show(ui, &mut self.objects, self.graph.objects.as_ref().map(|(_, v)| v)),
             Tab::Status => status_tab::show(ui, &self.status),
         });
@@ -386,14 +440,14 @@ impl App {
                 self.request_scope(s);
             }
             ui.separator();
-            for (t, name) in [(Tab::Settings, "Settings"), (Tab::Speakers, "Speakers"), (Tab::Objects, "Objects"), (Tab::Status, "Status")] {
-                let enabled = t != Tab::Speakers || self.has_layout();
+            for (t, name) in [(Tab::Settings, "Settings"), (Tab::Speakers, "Speakers"), (Tab::Eq, "EQ"), (Tab::Objects, "Objects"), (Tab::Status, "Status")] {
+                let enabled = (t != Tab::Speakers || self.has_layout()) && (t != Tab::Eq || self.is_device());
                 if ui.add_enabled(enabled, egui::Button::selectable(self.tab == t, name)).clicked() {
                     self.set_tab(t);
                 }
             }
             ui.separator();
-            let can_apply = self.has_edits() && self.model.field_errors().is_empty();
+            let can_apply = self.has_edits() && self.model.field_errors().is_empty() && self.model.eq_errors().is_empty();
             if ui.add_enabled(can_apply, egui::Button::new("Apply")).clicked() {
                 let _ = self.apply();
             }
@@ -419,7 +473,7 @@ impl App {
         let mut choice = None;
         egui::Modal::new(egui::Id::unique("scope-question")).show(ctx, |ui| {
             ui.label("Apply the held edits before switching?");
-            let can_apply = self.model.field_errors().is_empty();
+            let can_apply = self.model.field_errors().is_empty() && self.model.eq_errors().is_empty();
             if !can_apply {
                 ui.weak("A marked field must be fixed before these edits can be applied.");
             }
@@ -490,6 +544,7 @@ impl Backend for crate::pw::Service {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::config::position_index;
     use crate::gui::model::{HRTF, LATENCY, MODE};
     use crate::pw::{Shared, Sink};
     use std::path::PathBuf;
@@ -593,7 +648,7 @@ pub(crate) mod tests {
         assert!(scopes.contains(&Scope::Device("offline".into())), "devices only in settings are listed");
         for s in scopes {
             a.request_scope(s);
-            for t in [Tab::Settings, Tab::Speakers, Tab::Objects, Tab::Status] {
+            for t in [Tab::Settings, Tab::Speakers, Tab::Eq, Tab::Objects, Tab::Status] {
                 a.set_tab(t);
                 frame(&mut a, &ctx);
             }
@@ -611,6 +666,105 @@ pub(crate) mod tests {
         assert!(text.contains(&format!("[device \"{X4}\"]\nmode = headphones\nlatency_ms = 10\n")), "{text}");
         assert_eq!(e.stub.sent(), vec![Cmd::Poke { id: 1 }]);
         assert!(!a.model().has_edits(), "the held edits are now the file's");
+    }
+
+    #[test]
+    fn apply_writes_the_held_curves_and_the_eq_settings() {
+        let e = env("eq-apply");
+        let (fl, fr) = (position_index("FL").unwrap(), position_index("FR").unwrap());
+        let file = |p: usize| crate::config::eq_file_in(&e.paths.settings, X4, Kind::Parametric, Some(p));
+        std::fs::create_dir_all(file(fr).parent().unwrap()).unwrap();
+        std::fs::write(file(fr), "Filter 1: ON PK Fc 200 Hz Gain -2 dB Q 1\n").unwrap();
+        let mut a = app(&e);
+        assert_eq!(a.model().curve(Kind::Parametric, fr), "Filter 1: ON PK Fc 200 Hz Gain -2 dB Q 1\n", "read with the scope");
+        a.model_mut().set_eq_type(Some(Kind::Parametric));
+        a.model_mut().set_curve(Kind::Parametric, fl, "GraphicEQ: 20 1\n".into());
+        assert!(!a.apply(), "a curve with nothing that plays is refused");
+        assert_eq!(a.result_line(), "fix the marked fields first");
+        a.model_mut().set_curve(Kind::Parametric, fl, "Filter 1: ON PK Fc 1000 Hz Gain 6 dB Q 1\n".into());
+        // FR's file changes outside meanwhile: not held, so left as it is then.
+        std::fs::write(file(fr), "Filter 1: ON PK Fc 300 Hz Gain -1 dB Q 1\n").unwrap();
+        assert!(a.apply());
+        assert_eq!(std::fs::read_to_string(file(fl)).unwrap(), "Filter 1: ON PK Fc 1000 Hz Gain 6 dB Q 1\n");
+        assert_eq!(std::fs::read_to_string(file(fr)).unwrap(), "Filter 1: ON PK Fc 300 Hz Gain -1 dB Q 1\n");
+        let text = std::fs::read_to_string(&e.paths.settings).unwrap();
+        assert!(text.contains(&format!("[device \"{X4}\"]\neq = parametric\n")), "{text}");
+        assert_eq!(e.stub.sent(), vec![Cmd::Poke { id: 1 }]);
+        assert!(!a.has_edits());
+        assert_eq!(a.model().curve(Kind::Parametric, fr), "Filter 1: ON PK Fc 300 Hz Gain -1 dB Q 1\n", "the files as they are after Apply");
+    }
+
+    #[test]
+    fn a_curve_written_outside_shows_once_the_files_change() {
+        let e = env("eq-outside");
+        let mut a = app(&e);
+        let ctx = egui::Context::default();
+        let fl = position_index("FL").unwrap();
+        let file = crate::config::eq_file_in(&e.paths.settings, X4, Kind::Graphic, Some(fl));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "GraphicEQ: 20 1\n").unwrap();
+        // `spatial-audio eq-curve` writes, then pokes: the active file changes.
+        e.stub.with(|s| s.files |= crate::watch::ACTIVE);
+        frame(&mut a, &ctx);
+        assert_eq!(a.model().curve(Kind::Graphic, fl), "GraphicEQ: 20 1\n");
+    }
+
+    #[test]
+    fn the_eq_tab_is_a_devices() {
+        let e = env("eq-tab");
+        let mut a = app(&e);
+        a.set_tab(Tab::Eq);
+        assert_eq!(a.tab, Tab::Eq);
+        a.request_scope(Scope::Global);
+        assert_eq!(a.tab, Tab::Settings, "[global] has no EQ");
+        a.set_tab(Tab::Eq);
+        assert_eq!(a.tab, Tab::Settings);
+    }
+
+    /// Clicks the EQ tab's curve box in the whole window and types `text`
+    /// keystroke by keystroke, as `type_into` does.
+    #[test]
+    fn typing_a_curve_in_the_window_holds_it() {
+        let e = env("typing-eq");
+        std::fs::write(&e.paths.settings, format!("[device \"{X4}\"]\neq = graphic\n")).unwrap();
+        let mut a = app(&e);
+        a.set_tab(Tab::Eq);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let run = |a: &mut App, events: Vec<egui::Event>| -> Vec<egui::Pos2> {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180.0, 760.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| a.show(ui));
+            out.textures_delta.clear();
+            out.platform_output
+                .accesskit_update
+                .map(|u| {
+                    u.nodes
+                        .iter()
+                        .filter(|(_, n)| n.role() == egui::accesskit::Role::MultilineTextInput)
+                        .filter_map(|(_, n)| n.bounds())
+                        .map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let click = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let key = |k, pressed| egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers: Default::default() };
+        run(&mut a, vec![]);
+        let boxes = run(&mut a, vec![]);
+        assert_eq!(boxes.len(), 1, "FL's curve: {boxes:?}");
+        run(&mut a, vec![egui::Event::PointerMoved(boxes[0])]);
+        run(&mut a, vec![click(boxes[0], true)]);
+        run(&mut a, vec![click(boxes[0], false)]);
+        let text = "GraphicEQ: 20 1; 20000 -1";
+        for c in text.chars() {
+            let k = egui::Key::from_name(&c.to_string()).unwrap_or(egui::Key::Period);
+            run(&mut a, vec![key(k, true), egui::Event::Text(c.to_string())]);
+            run(&mut a, vec![]);
+            run(&mut a, vec![key(k, false)]);
+        }
+        let fl = position_index("FL").unwrap();
+        assert_eq!(a.model().curve(Kind::Graphic, fl), text);
+        assert!(a.has_edits());
     }
 
     #[test]
