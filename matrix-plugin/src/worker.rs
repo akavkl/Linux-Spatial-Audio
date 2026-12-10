@@ -24,7 +24,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -181,6 +181,10 @@ pub struct Shared {
     pub extra_latency: u32,
     /// The beds' headroom target in hundredths of a dB (0 = unity), for the status.
     pub headroom_centi_db: AtomicI32,
+    /// Samples and object values that were not finite (NaN, inf) and were
+    /// replaced since the instance started (0 or the previous value), for the
+    /// status; `run()` adds to it only when it replaced something.
+    pub replaced: AtomicU64,
     pub shutdown: AtomicBool,
 }
 
@@ -196,6 +200,7 @@ impl Shared {
             reported_latency: AtomicU32::new(u32::MAX),
             extra_latency: 0,
             headroom_centi_db: AtomicI32::new(0),
+            replaced: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         }
     }
@@ -270,6 +275,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
     // first runs, and the worker must still see that as a change.
     let mut shown_latency = shared.reported_latency.load(Ordering::Acquire);
     let mut shown_headroom = shared.headroom_centi_db.load(Ordering::Relaxed);
+    let mut shown_replaced = shared.replaced.load(Ordering::Relaxed);
     thread::Builder::new().name(format!("spatial-{}", shared.label)).spawn(move || {
         let mut last_serial = cfg.serial;
         let mut last_stamps = config::stamps();
@@ -296,9 +302,11 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
             unsafe { free(shared.retired.swap(ptr::null_mut(), Ordering::AcqRel)) };
             let reported = shared.reported_latency.load(Ordering::Acquire);
             let headroom = shared.headroom_centi_db.load(Ordering::Relaxed);
-            if reported != shown_latency || headroom != shown_headroom {
+            let replaced = shared.replaced.load(Ordering::Relaxed);
+            if reported != shown_latency || headroom != shown_headroom || replaced != shown_replaced {
                 shown_latency = reported;
                 shown_headroom = headroom;
+                shown_replaced = replaced;
                 rewrite(&shown, &shown_error, &rejected, &pb.lines());
             }
             let serial = shared.requested.load(Ordering::Acquire);
@@ -399,6 +407,10 @@ pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Op
         }
     }
     s += extra;
+    let replaced = shared.replaced.load(Ordering::Relaxed);
+    if replaced > 0 {
+        s += &format!("nonfinite_replaced={replaced}\n");
+    }
     for w in &cfg.warnings {
         s += &format!("warning={w}\n");
     }

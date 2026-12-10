@@ -33,6 +33,7 @@ use std::f64::consts::PI;
 use std::ptr;
 use std::sync::atomic::{Ordering, compiler_fence};
 
+use crate::fused;
 use crate::kernel::TILE;
 use crate::sh::{NCH, ORDER};
 
@@ -348,6 +349,9 @@ pub struct Objects {
     active: [u8; MAX_OBJECTS],
     ramp: [f32; TILE],
     k: Vec<f32>,
+    /// Samples and control values that were not finite and were replaced
+    /// since the last `take_replaced` (0, or the object's previous value).
+    replaced: u64,
 }
 
 impl Objects {
@@ -390,11 +394,18 @@ impl Objects {
             active: [0; MAX_OBJECTS],
             ramp: [0.0; TILE],
             k: vec![0.0; taps],
+            replaced: 0,
         };
         // The delay lines are megabytes: touched here, not in the first run().
         crate::engine::prefault(&mut o.ring);
         crate::engine::prefault(&mut o.rows);
         o
+    }
+
+    /// How many samples and control values were not finite and were replaced
+    /// since the last call (for the status); counts from 0 again.
+    pub fn take_replaced(&mut self) -> u64 {
+        std::mem::take(&mut self.replaced)
     }
 
     /// The constant latency the objects sink adds (samples).
@@ -431,8 +442,18 @@ impl Objects {
             self.commit[k] = commit;
             let now = self.state(k);
             let ramp = ((v.0[4].max(0.0) * 1e-3 * self.rate) as usize).max(TILE);
+            // A position or gain that is not finite keeps the object's previous
+            // one; the finite ones apply (user, 2026-12-10).
+            let prev = self.to[k];
+            let mut next = Target { pos: [v.0[0], v.0[1], v.0[2]], gain: v.0[3] };
+            for (x, old) in next.pos.iter_mut().chain([&mut next.gain]).zip(prev.pos.iter().chain([&prev.gain])) {
+                if !x.is_finite() {
+                    *x = *old;
+                    self.replaced += 1;
+                }
+            }
             self.from[k] = now;
-            self.to[k] = Target { pos: [v.0[0], v.0[1], v.0[2]], gain: v.0[3] };
+            self.to[k] = next;
             self.ramp_len[k] = ramp;
             self.ramp_done[k] = 0;
             let on = v.0[5] >= 0.5;
@@ -453,14 +474,26 @@ impl Objects {
     pub unsafe fn encode(&mut self, ins: &[*const f32], scene: &[*mut f32], n: usize) {
         let half = self.interp.half as f64;
         let mask = self.ring_len - 1;
+        // A tile with samples that are not finite, cleaned (the rare path).
+        let mut clean = [0f32; TILE];
         let mut t0 = 0;
         while t0 < n {
             let len = TILE.min(n - t0);
             // Phase A, per object: ring, state, gains, delayed and filtered tile.
             let mut n_act = 0;
             for k in 0..MAX_OBJECTS.min(ins.len()) {
-                let src = unsafe { std::slice::from_raw_parts(ins[k].add(t0), len) };
-                let nz = src.iter().any(|&x| x != 0.0);
+                let raw = unsafe { std::slice::from_raw_parts(ins[k].add(t0), len) };
+                // The whole tile (a sample that is not finite may follow a busy
+                // one); such samples go into the delay ring as 0 (user, 2026-12-10).
+                let mut scan = fused::scan(raw);
+                let src = if scan.non_finite {
+                    self.replaced += fused::sanitize(raw, &mut clean);
+                    scan = fused::scan(&clean[..len]);
+                    &clean[..len]
+                } else {
+                    raw
+                };
+                let nz = scan.busy;
                 self.silent[k] = if nz { 0 } else { self.silent[k].saturating_add(len) };
                 if self.silent[k] < self.ring_len {
                     let ring = &mut self.ring[k * self.ring_len..(k + 1) * self.ring_len];
@@ -728,6 +761,73 @@ mod tests {
 
     fn sn3d(az: f64, el: f64) -> [f64; NCH] {
         crate::sh::sh(az, el)
+    }
+
+    /// A test signal without zeros.
+    fn ramp_signal(n: usize) -> Vec<f32> {
+        (0..n).map(|k| ((k * 37 + 11) % 101) as f32 / 101.0 - 0.5).collect()
+    }
+
+    #[test]
+    fn non_finite_samples_play_as_zeros() {
+        // Distance on: the air-absorption shelves are where a NaN used to stay.
+        let (mut a, mut b) = (Rig::new(), Rig::new());
+        for r in [&mut a, &mut b] {
+            r.set(0, [-1.0, 0.0, 0.0], 0.5, 0.0, true);
+            r.silence(2048);
+        }
+        let (mut xa, mut xb) = (ramp_signal(1024), ramp_signal(1024));
+        for (k, v) in [(3, f32::NAN), (500, f32::INFINITY), (1023, f32::NEG_INFINITY)] {
+            xa[k] = v;
+            xb[k] = 0.0;
+        }
+        assert_eq!(a.run(&xa), b.run(&xb));
+        let x = ramp_signal(1024);
+        for _ in 0..4 {
+            assert_eq!(a.run(&x), b.run(&x), "the tail and what follows");
+        }
+        assert_eq!(a.o.take_replaced(), 3);
+        assert_eq!(a.o.take_replaced(), 0, "taken");
+    }
+
+    #[test]
+    fn a_whole_tile_of_nan_is_silence() {
+        let (mut a, mut b) = (Rig::new(), Rig::new());
+        for r in [&mut a, &mut b] {
+            r.set(0, [-1.0, 0.0, 0.0], 0.5, 0.0, true);
+            r.silence(2048);
+        }
+        let mut xa = vec![0f32; 1024];
+        xa[..TILE].fill(f32::NAN);
+        assert_eq!(a.run(&xa), b.run(&[0.0; 1024]));
+        for _ in 0..40 {
+            assert!(a.run(&[0.0; 1024]).iter().all(|c| c.iter().all(|&v| v == 0.0)), "silent afterwards");
+        }
+        assert_eq!(a.o.take_replaced(), TILE as u64);
+    }
+
+    #[test]
+    fn non_finite_props_keep_the_previous_values() {
+        let x = ramp_signal(512);
+        let (mut a, mut b) = (Rig::new(), Rig::new());
+        for r in [&mut a, &mut b] {
+            r.set(0, [1.0, 0.0, 0.0], 0.5, 0.0, false);
+            r.silence(2048);
+        }
+        a.set(0, [f32::NAN, 2.0, f32::INFINITY], f32::NAN, 0.0, false);
+        b.set(0, [1.0, 2.0, 0.0], 0.5, 0.0, false);
+        a.silence(2048);
+        b.silence(2048);
+        assert_eq!(a.run(&x), b.run(&x), "the finite Y applies, X, Z and Gain keep theirs");
+        assert_eq!(a.o.take_replaced(), 3);
+        // The first Commit: the previous values are the still start (0, 0, 0), gain 1.
+        let (mut c, mut d) = (Rig::new(), Rig::new());
+        c.set(0, [f32::NAN, 0.0, -1.0], 1.0, 0.0, false);
+        d.set(0, [0.0, 0.0, -1.0], 1.0, 0.0, false);
+        c.silence(2048);
+        d.silence(2048);
+        assert_eq!(c.run(&x), d.run(&x));
+        assert_eq!(c.o.take_replaced(), 1);
     }
 
     #[test]

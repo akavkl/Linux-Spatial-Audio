@@ -403,12 +403,18 @@ impl History {
     /// into the ring with one bulk copy per contiguous run (a cold ring is
     /// written in whole lines, never read first). A silent block is stored as
     /// zeros, or not at all when the channel's whole ring is already silent.
-    /// True when any sample carries signal. Call for every channel, then
-    /// `advance`.
-    pub fn push_scan(&mut self, c: usize, x: &[f32], bits: &mut Bits) -> bool {
+    /// Returns what the samples hold; when one is not finite nothing is
+    /// written (neither the ring nor the zero run), for the caller to push a
+    /// clean copy. Call for every channel, then `advance`.
+    pub fn push_scan(&mut self, c: usize, x: &[f32], bits: &mut Bits) -> fused::Scan {
         let n = x.len();
         debug_assert!(n <= MAX_N);
-        let any = fused::scan_channel(x, bits);
+        let scan = fused::scan_channel(x, bits);
+        if scan.non_finite {
+            // Nothing written: the caller pushes a clean copy (`fused::input_pass`).
+            return scan;
+        }
+        let any = scan.busy;
         let ring_silent = self.zero_run[c] >= RING;
         if any || !ring_silent {
             let ring = &mut self.data[c * STRIDE..c * STRIDE + RING];
@@ -424,7 +430,7 @@ impl History {
             }
         }
         self.zero_run[c] = if any { 0 } else { (self.zero_run[c] + n).min(RING) };
-        any
+        scan
     }
 
     /// After `push_scan` of every channel: the ring position moves on by `n`.
@@ -1969,6 +1975,33 @@ mod tests {
                 println!("{line}");
             }
         }
+    }
+
+    #[test]
+    fn push_scan_refuses_non_finite() {
+        use crate::fused::Scan;
+        let mut r = Rng(13);
+        let (mut h, mut want) = (History::new(2), History::new(2));
+        // Known content: channel 0 busy, channel 1 silent.
+        let a: Vec<f32> = (0..3000).map(|_| r.next()).collect();
+        let z = vec![0f32; 3000];
+        for hist in [&mut h, &mut want] {
+            unsafe { hist.push(&[a.as_ptr(), z.as_ptr()], 0b01, 3000) };
+        }
+        let mut b: Vec<f32> = (0..700).map(|_| r.next()).collect();
+        b[123] = f32::NAN;
+        let mut bits = [0u64; GWORDS];
+        let s = h.push_scan(1, &b, &mut bits);
+        assert!(s.non_finite && s.busy, "{s:?}");
+        h.same_as(&want).expect("a refused push writes nothing");
+        assert!(h.is_silent(1, 0, 3000));
+        // Then the clean slice, pushed as `push` would.
+        b[123] = 0.0;
+        assert_eq!(h.push_scan(1, &b, &mut bits), Scan { busy: true, non_finite: false });
+        h.push_scan(0, &a[..700], &mut bits);
+        h.advance(700);
+        unsafe { want.push(&[a.as_ptr(), b.as_ptr()], 0b11, 700) };
+        h.same_as(&want).expect("the clean push");
     }
 
     #[test]

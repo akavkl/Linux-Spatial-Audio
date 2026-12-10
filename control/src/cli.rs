@@ -197,6 +197,9 @@ pub fn status_text(paths: &Paths, settings: &Settings) -> String {
             let building = if todo.is_empty() { String::new() } else { format!(", building {todo}") };
             out += &format!("  prebuilt:  {} Hz{building}\n", if cached.is_empty() { "none" } else { cached });
         }
+        if let Some(v) = st.get("nonfinite_replaced") {
+            out += &format!("  replaced:  {v} non-finite samples or values (NaN, inf)\n");
+        }
         for k in ["warning", "error"] {
             if let Some(v) = st.get(k) {
                 out += &format!("  {k}: {v}\n");

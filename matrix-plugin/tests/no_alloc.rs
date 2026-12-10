@@ -134,6 +134,14 @@ impl Instance {
         }
     }
 
+    /// Samples that are not finite in input 0 (the rare path: a clean copy,
+    /// counted for the status).
+    fn poison(&mut self, n: usize) {
+        for (k, v) in [(0, f32::NAN), (n / 2, f32::INFINITY), (n - 1, f32::NEG_INFINITY)] {
+            self.audio[0][k] = v;
+        }
+    }
+
     fn run(&self, n: usize) {
         unsafe { (self.desc.run.unwrap())(self.handle, n as _) };
     }
@@ -157,6 +165,11 @@ impl Instance {
             *self.controls[c + 4] = [0.0, 20.0, 300.0][(step + k) % 3];
             *self.controls[c + 5] = if (step / 4 + k) % 2 == 0 { 1.0 } else { 0.0 };
             *self.controls[c + 6] += 1.0;
+        }
+        // Every fourth step, one object committed this step gets an X that is
+        // not finite (it keeps its previous X).
+        if step.is_multiple_of(4) {
+            *self.controls[3 + 7 * ((3 - step % 3) % 3)] = f32::NAN;
         }
     }
 
@@ -262,12 +275,19 @@ fn exercise(label: &str) {
         for (p, &active) in patterns.iter().enumerate() {
             for (q, &n) in LENGTHS.iter().enumerate() {
                 inst.fill(active, n);
+                if (p * LENGTHS.len() + q).is_multiple_of(5) {
+                    inst.poison(n);
+                }
                 inst.move_objects(k * 100 + p * 10 + q);
                 events += track(|| inst.run(n));
             }
         }
     }
     assert_eq!(events, 0, "{label}: run() made {events} allocator calls");
+    // The rare path ran: every configuration after the first was built (and its
+    // status written) after calls that replaced samples that are not finite.
+    let status = std::fs::read_to_string(dir.join("spatial-audio").join(format!("{label}.status"))).unwrap_or_default();
+    assert!(status.contains("nonfinite_replaced="), "{label}: no samples were replaced:\n{status}");
 }
 
 /// One test for both plugins: they share the (process-wide) config files.

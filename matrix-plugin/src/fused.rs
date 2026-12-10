@@ -9,6 +9,9 @@
 //!   input of a sub-block. Per `GRAN`-sample granule it records whether the
 //!   granule carries signal (`Bits`), and with `HIST` writes the history ring
 //!   in the same pass; it also gives the active mask and the quiet counters.
+//!   The same scan finds samples that are not finite (NaN, inf): such an
+//!   input is copied for the sub-block with them set to 0 (`sanitize`) and
+//!   everything after the pass reads that copy (user, 2026-12-10).
 //!   Later stages read the bits instead of the samples (`Silence`): the
 //!   engine skips silent segments without copying or scanning them, and so
 //!   never has to shift a silent input's window at a block end.
@@ -41,58 +44,80 @@ const _: () = assert!(GRAN == crate::engine::MIN_B && GWORDS * 64 * GRAN == MAX_
 /// Granule bits of one channel over a sub-block.
 pub type Bits = [u64; GWORDS];
 
-#[inline(always)]
-fn or_bits(x: &[f32]) -> u32 {
-    let mut a = 0u32;
-    for &v in x {
-        a |= v.to_bits();
-    }
-    a & 0x7fff_ffff
+/// Floats `clean` keeps per input: a sub-block, padded off a power-of-two
+/// spacing (that would put every input's copy in the same cache sets).
+pub const CLEAN_STRIDE: usize = MAX_N + 16;
+
+/// |x| as bits at or above this is not finite: the exponent is all ones (inf,
+/// NaN). The order of |x| bits is that of |x|, with inf and NaN above every
+/// finite value, so one maximum answers both questions a scan asks: not 0
+/// (signal), and at least this (not finite).
+const NON_FINITE: u32 = 0x7f80_0000;
+
+/// What a scan found: a sample that is not +-0, a sample that is not finite.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Scan {
+    pub busy: bool,
+    pub non_finite: bool,
 }
 
-/// Whether a whole granule carries signal: eight lanes ORed, then tested
-/// lane-wise (one vector test, no horizontal reduction).
+impl Scan {
+    #[inline(always)]
+    fn of(max_abs_bits: u32) -> Scan {
+        Scan { busy: max_abs_bits != 0, non_finite: max_abs_bits >= NON_FINITE }
+    }
+}
+
+/// The largest |x| as bits over `x` (0 when every sample is +-0).
 #[inline(always)]
-fn gran_busy(x: &[f32; GRAN]) -> bool {
+fn max_abs_bits(x: &[f32]) -> u32 {
+    x.iter().fold(0u32, |m, v| m.max(v.to_bits() & 0x7fff_ffff))
+}
+
+/// A whole granule's largest |x| bits, eight lanes (one vector), not reduced:
+/// tested lane-wise for signal and kept lane-wise for the channel's maximum.
+// Whole `[f32; 8]` rows, so the lanes live in one register: indexed `a[k % 8]`,
+// LLVM kept them on the stack and went through memory per row (3.4x slower
+// measured).
+#[inline(always)]
+fn gran_max(x: &[f32; GRAN]) -> [u32; 8] {
     let mut a = [0u32; 8];
-    for (k, &v) in x.iter().enumerate() {
-        a[k % 8] |= v.to_bits();
+    for row in x.as_chunks::<8>().0 {
+        for (l, &v) in a.iter_mut().zip(row) {
+            *l = (*l).max(v.to_bits() & 0x7fff_ffff);
+        }
     }
-    a.iter().fold(0u32, |m, &v| m | (v & 0x7fff_ffff)) != 0
+    a
 }
 
-/// Whether any sample of `x` carries signal (not +-0), stopping at the first
-/// busy tile.
+/// Whether any sample of `x` carries signal and whether any is not finite:
+/// the whole slice (a non-finite sample may follow the first busy one).
 #[inline(always)]
-fn busy_at_all(x: &[f32]) -> bool {
-    let (tiles, rest) = x.as_chunks::<TILE>();
-    for t in tiles {
-        let mut a = 0u32;
-        for &v in t {
-            a |= v.to_bits();
-        }
-        if a & 0x7fff_ffff != 0 {
-            return true;
-        }
-    }
-    or_bits(rest) != 0
+pub fn scan(x: &[f32]) -> Scan {
+    Scan::of(max_abs_bits(x))
 }
 
-/// Granule bits of `x` (at most MAX_N samples, granules from its start); true
-/// when any granule carries signal.
+/// Granule bits of `x` (at most MAX_N samples, granules from its start), and
+/// what the samples hold.
 // `chunks_exact` + `take`, not `as_chunks`: over a slice of known length LLVM
 // vectorises across granules (a shuffle-heavy reduction, 4x slower measured);
-// here each granule is one vector OR and test, and its bit stays in a register.
+// here each granule is one vector maximum and test, and its bit stays in a
+// register.
 #[allow(clippy::chunks_exact_to_as_chunks)]
-pub fn scan_channel(x: &[f32], bits: &mut Bits) -> bool {
+pub fn scan_channel(x: &[f32], bits: &mut Bits) -> Scan {
     debug_assert!(x.len() <= MAX_N);
     *bits = [0; GWORDS];
     let mut chunks = x.chunks_exact(GRAN);
     let mut any = 0u64;
+    let mut top = [0u32; 8];
     for (w, word) in bits.iter_mut().enumerate() {
         let mut m = 0u64;
         for (gi, s) in (&mut chunks).take(64).enumerate() {
-            m |= (gran_busy(s.try_into().unwrap()) as u64) << gi;
+            let g = gran_max(s.try_into().unwrap());
+            for (t, &v) in top.iter_mut().zip(&g) {
+                *t = (*t).max(v);
+            }
+            m |= (g.iter().any(|&v| v != 0) as u64) << gi;
         }
         *word = m;
         any |= m;
@@ -101,42 +126,71 @@ pub fn scan_channel(x: &[f32], bits: &mut Bits) -> bool {
         }
     }
     let rest = chunks.remainder();
-    if !rest.is_empty() && or_bits(rest) != 0 {
+    let rest_max = max_abs_bits(rest);
+    if rest_max != 0 {
         let g = x.len() / GRAN;
         bits[g >> 6] |= 1 << (g & 63);
         any = 1;
     }
-    any != 0
+    let max = top.iter().fold(rest_max, |a, &b| a.max(b));
+    Scan { busy: any != 0, non_finite: max >= NON_FINITE }
+}
+
+/// Copies `x` into `out[..x.len()]` with every sample that is not finite set
+/// to 0; returns how many were.
+pub fn sanitize(x: &[f32], out: &mut [f32]) -> u64 {
+    let mut count = 0;
+    for (o, &v) in out.iter_mut().zip(x) {
+        let bad = v.to_bits() & 0x7fff_ffff >= NON_FINITE;
+        *o = if bad { 0.0 } else { v };
+        count += bad as u64;
+    }
+    count
 }
 
 /// One sub-block's inputs: `n` samples of each of the first N_IN `ins`.
 pub struct InputPass<'a> {
-    pub ins: &'a [*const f32],
+    /// Redirected to `clean` for an input that held a sample that is not finite.
+    pub ins: &'a mut [*const f32],
     pub n: usize,
     pub hist: &'a mut History,
     pub bits: &'a mut [Bits; 64],
     /// Samples since each input last carried signal (the beds' headroom).
     pub quiet: &'a mut [u32; 64],
+    /// The clean copies: input c at `c * CLEAN_STRIDE` (N_IN x CLEAN_STRIDE).
+    pub clean: &'a mut [f32],
+    /// Out: samples that were not finite and were set to 0.
+    pub replaced: u64,
 }
 
 /// The input pass: with HIST, granule bits of every input and the history
 /// ring written while each input is in L1; the quiet counters; returns the
 /// active mask (bit i: input i carries signal in this sub-block). Without a
 /// history nothing reads granule bits (no filters, no delayed gain path), so
-/// that variant only finds which inputs carry signal, stopping at the first
-/// busy tile of each, and leaves `bits` as they were.
+/// that variant only finds which inputs carry signal (reading each busy input
+/// whole, for samples that are not finite) and leaves `bits` as they were.
+/// An input holding a sample that is not finite is copied into `clean` with
+/// those samples set to 0 (counted in `replaced`) and its pointer redirected
+/// there, before the history sees it: the host's buffers are never written.
 ///
 /// # Safety
 /// `ins[i]` valid for `n` samples for i < N_IN; `n <= MAX_N`.
 pub unsafe fn input_pass<const N_IN: usize, const HIST: bool>(p: &mut InputPass) -> u64 {
-    debug_assert!(p.ins.len() >= N_IN && p.n <= MAX_N);
+    debug_assert!(p.ins.len() >= N_IN && p.n <= MAX_N && p.clean.len() >= N_IN * CLEAN_STRIDE);
     let n = p.n;
     let mut active = 0u64;
     for c in 0..N_IN {
         let x = unsafe { std::slice::from_raw_parts(p.ins[c], n) };
-        let busy = if HIST { p.hist.push_scan(c, x, &mut p.bits[c]) } else { busy_at_all(x) };
-        active |= (busy as u64) << c;
-        p.quiet[c] = if busy { 0 } else { p.quiet[c].saturating_add(n as u32) };
+        let mut s = if HIST { p.hist.push_scan(c, x, &mut p.bits[c]) } else { scan(x) };
+        if s.non_finite {
+            // The rare path: `push_scan` wrote nothing; the clean copy goes in.
+            let dst = &mut p.clean[c * CLEAN_STRIDE..c * CLEAN_STRIDE + n];
+            p.replaced += sanitize(x, dst);
+            s = if HIST { p.hist.push_scan(c, dst, &mut p.bits[c]) } else { scan(dst) };
+            p.ins[c] = dst.as_ptr();
+        }
+        active |= (s.busy as u64) << c;
+        p.quiet[c] = if s.busy { 0 } else { p.quiet[c].saturating_add(n as u32) };
     }
     if HIST {
         p.hist.advance(n);
@@ -514,6 +568,8 @@ mod tests {
         let mut bits = [[0u64; GWORDS]; 64];
         let mut quiet = [u32::MAX; 64];
         let mut want_quiet = [u32::MAX; 64];
+        let mut clean = vec![0f32; N * CLEAN_STRIDE];
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(0x7fc0_1234), -f32::NAN];
         // Wraps the ring several times; lengths 1, odd, partial and full granules, MAX_N.
         let lens = [1024, 1, 31, 32, 33, 100, 8192, 5000, 8192, 8192, 777, 8192, 8192, 64, 4096, 8192, 8192];
         for (call, &n) in lens.iter().enumerate() {
@@ -521,10 +577,34 @@ mod tests {
                 hist.restart();
                 want_hist.restart();
             }
-            let x: Vec<Vec<f32>> = (0..N).map(|c| signal(&mut r, c, n, call)).collect();
-            let ins: Vec<*const f32> = x.iter().map(|c| c.as_ptr()).collect();
+            let mut x: Vec<Vec<f32>> = (0..N).map(|c| signal(&mut r, c, n, call)).collect();
+            // Non-finite samples in about a quarter of the inputs of two calls in
+            // three (the first and last sample among them); the reference is the
+            // same signal with zeros in their place.
+            let mut x_clean = x.clone();
+            let (mut injected, mut flagged) = (0u64, 0u64);
+            for c in (0..N).filter(|_| call % 3 != 0) {
+                if r.below(4) != 0 {
+                    continue;
+                }
+                for j in 0..1 + r.below(5) {
+                    let k = match j {
+                        0 => 0,
+                        1 => n - 1,
+                        _ => r.below(n),
+                    };
+                    if x[c][k].is_finite() {
+                        x[c][k] = bad[r.below(bad.len())];
+                        x_clean[c][k] = 0.0;
+                        injected += 1;
+                        flagged |= 1 << c;
+                    }
+                }
+            }
+            let mut ins: Vec<*const f32> = x.iter().map(|c| c.as_ptr()).collect();
+            let ins_clean: Vec<*const f32> = x_clean.iter().map(|c| c.as_ptr()).collect();
             let mut want_active = 0u64;
-            for (c, xc) in x.iter().enumerate() {
+            for (c, xc) in x_clean.iter().enumerate() {
                 let b = ref_bits(xc);
                 if b.iter().any(|&w| w != 0) {
                     want_active |= 1 << c;
@@ -534,16 +614,25 @@ mod tests {
                 *q = if want_active >> c & 1 != 0 { 0 } else { q.saturating_add(n as u32) };
             }
             if HIST {
-                unsafe { want_hist.push(&ins, want_active, n) };
+                unsafe { want_hist.push(&ins_clean, want_active, n) };
             }
-            let active = {
-                let mut p = InputPass { ins: &ins, n, hist: &mut hist, bits: &mut bits, quiet: &mut quiet };
-                unsafe { input_pass::<N, HIST>(&mut p) }
+            let (active, replaced) = {
+                let mut p = InputPass { ins: &mut ins, n, hist: &mut hist, bits: &mut bits, quiet: &mut quiet, clean: &mut clean, replaced: 0 };
+                let a = unsafe { input_pass::<N, HIST>(&mut p) };
+                (a, p.replaced)
             };
             assert_eq!(active, want_active, "N={N} HIST={HIST} call {call}: active mask");
+            assert_eq!(replaced, injected, "N={N} HIST={HIST} call {call}: samples replaced");
+            for (c, xc) in x_clean.iter().enumerate() {
+                let got = unsafe { std::slice::from_raw_parts(ins[c], n) };
+                assert!(got.iter().zip(xc).all(|(a, b)| a.to_bits() == b.to_bits()), "N={N} HIST={HIST} call {call} channel {c}: what later stages read");
+                let redirected = clean.as_ptr_range().contains(&ins[c]);
+                assert_eq!(redirected, flagged >> c & 1 != 0, "N={N} HIST={HIST} call {call} channel {c}: redirected iff it held a non-finite sample");
+                assert!(redirected || ins[c] == x[c].as_ptr());
+            }
             // Without a history nothing reads the granule bits (no filters, no
             // delayed gain path): that variant computes only the active mask.
-            for (c, xc) in x.iter().enumerate().filter(|_| HIST) {
+            for (c, xc) in x_clean.iter().enumerate().filter(|_| HIST) {
                 assert_eq!(bits[c], ref_bits(xc), "N={N} call {call} channel {c}: granule bits");
             }
             assert_eq!(&quiet[..N], &want_quiet[..N], "N={N} HIST={HIST} call {call}: quiet counters");
@@ -552,6 +641,51 @@ mod tests {
             }
         }
         assert!(lens.iter().sum::<usize>() > 2 * RING, "the test must wrap the ring");
+    }
+
+    #[test]
+    fn scan_flags_exactly_non_finite() {
+        let mut r = Rng(21);
+        let specials = [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(0x7fc0_1234), f32::from_bits(0x7f80_0001)];
+        let edges = [f32::MAX, -f32::MAX, f32::from_bits(0x7f7f_ffff), f32::MIN_POSITIVE, 1e-45, -0.0];
+        for n in 1..=100 {
+            for case in 0..6 {
+                let mut x: Vec<f32> = match case % 3 {
+                    0 => vec![0.0; n],
+                    1 => vec![-0.0; n],
+                    _ => (0..n).map(|_| r.next()).collect(),
+                };
+                if case >= 3 {
+                    let k = r.below(n);
+                    x[k] = specials[r.below(specials.len())];
+                }
+                if case == 4 || case == 1 {
+                    let k = r.below(n);
+                    x[k] = edges[r.below(edges.len())];
+                }
+                let want = Scan {
+                    busy: x.iter().any(|v| v.to_bits() & 0x7fff_ffff != 0),
+                    non_finite: x.iter().any(|v| v.to_bits() & 0x7fff_ffff >= 0x7f80_0000),
+                };
+                assert_eq!(scan(&x), want, "n={n} case {case}: scan");
+                let mut bits = [0u64; GWORDS];
+                assert_eq!(scan_channel(&x, &mut bits), want, "n={n} case {case}: scan_channel");
+                assert_eq!(bits, ref_bits(&x), "n={n} case {case}: granule bits");
+            }
+        }
+        // Next to the edge: finite. Negative zero: neither busy nor non-finite.
+        assert_eq!(scan(&[f32::MAX, -f32::MAX, f32::from_bits(0x7f7f_ffff)]), Scan { busy: true, non_finite: false });
+        assert_eq!(scan(&[-0.0; 40]), Scan { busy: false, non_finite: false });
+        assert_eq!(scan(&[0.0, 0.0, f32::INFINITY]), Scan { busy: true, non_finite: true });
+    }
+
+    #[test]
+    fn sanitize_zeroes_exactly_the_non_finite() {
+        let x = [1.0, f32::NAN, -2.0, f32::INFINITY, f32::MAX, f32::NEG_INFINITY, -0.0, f32::from_bits(0x7fc0_1234)];
+        let mut out = [9.0f32; 10];
+        assert_eq!(sanitize(&x, &mut out), 4);
+        let want = [1.0, 0.0, -2.0, 0.0, f32::MAX, 0.0, -0.0, 0.0, 9.0, 9.0];
+        assert!(out.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{out:?}");
     }
 
     #[test]
@@ -574,6 +708,8 @@ mod tests {
             let mut r = Rng(5);
             let x: Vec<Vec<f32>> = (0..N).map(|c| (0..n).map(|_| if c < busy { r.next() } else { 0.0 }).collect()).collect();
             let ins: Vec<*const f32> = x.iter().map(|c| c.as_ptr()).collect();
+            let mut ins_new = ins.clone();
+            let mut clean = vec![0f32; N * CLEAN_STRIDE];
             let (mut h_old, mut h_new) = (History::new(N), History::new(N));
             let mut bits = [[0u64; GWORDS]; 64];
             let mut quiet = [0u32; 64];
@@ -593,7 +729,7 @@ mod tests {
                 t_old = t_old.min(t0.elapsed().as_secs_f64() / reps as f64);
                 let t0 = std::time::Instant::now();
                 for _ in 0..reps {
-                    let mut p = InputPass { ins: &ins, n, hist: &mut h_new, bits: &mut bits, quiet: &mut quiet };
+                    let mut p = InputPass { ins: &mut ins_new, n, hist: &mut h_new, bits: &mut bits, quiet: &mut quiet, clean: &mut clean, replaced: 0 };
                     std::hint::black_box(unsafe { input_pass::<N, true>(&mut p) });
                 }
                 t_new = t_new.min(t0.elapsed().as_secs_f64() / reps as f64);
@@ -614,7 +750,7 @@ mod tests {
                 s_old = s_old.min(t0.elapsed().as_secs_f64() / reps as f64);
                 let t0 = std::time::Instant::now();
                 for _ in 0..reps {
-                    let mut p = InputPass { ins: &ins, n, hist: &mut h_new, bits: &mut bits, quiet: &mut quiet };
+                    let mut p = InputPass { ins: &mut ins_new, n, hist: &mut h_new, bits: &mut bits, quiet: &mut quiet, clean: &mut clean, replaced: 0 };
                     std::hint::black_box(unsafe { input_pass::<N, false>(&mut p) });
                 }
                 s_new = s_new.min(t0.elapsed().as_secs_f64() / reps as f64);

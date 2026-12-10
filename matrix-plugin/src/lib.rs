@@ -275,6 +275,9 @@ struct Instance {
     /// starts from silence.
     hist: History,
     hist_on: bool,
+    /// Clean copies of inputs that held samples that are not finite, for one
+    /// sub-block: n_in x `fused::CLEAN_STRIDE` (`fused::input_pass`).
+    clean: Vec<f32>,
     last_serial: f32,
     limiter: Limiter,
     /// `master_objects`: the objects' state, the encoded scene (NCH x SCENE_STRIDE),
@@ -362,6 +365,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         delayed: vec![0.0; n_in * CHUNK],
         hist: History::new(n_in),
         hist_on: false,
+        clean: vec![0.0; n_in * fused::CLEAN_STRIDE],
         last_serial: cfg.serial as f32,
         limiter: Limiter::new(rate),
         scene: if objs.is_some() { vec![0.0; sh::NCH * SCENE_STRIDE] } else { Vec::new() },
@@ -381,6 +385,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
     engine::prefault(&mut inst.scratch);
     engine::prefault(&mut inst.delayed);
     engine::prefault(&mut inst.scene);
+    engine::prefault(&mut inst.clean);
     Box::into_raw(Box::new(inst)) as ffi::Handle
 }
 
@@ -880,14 +885,31 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                 *p = unsafe { s.scene.as_mut_ptr().add(c * SCENE_STRIDE) };
             }
             unsafe { o.encode(&ins_sub[..n_in], &sc[..sh::NCH], sub) };
+            // Samples and control values (`read_controls`) that were not finite.
+            let r = o.take_replaced();
+            if r > 0 {
+                s.shared.replaced.fetch_add(r, Ordering::Relaxed);
+            }
             for c in 0..sh::NCH {
                 ins_sub[c] = sc[c];
             }
         }
         // One pass over the inputs: granule bits, history, quiet counters.
         let active = {
-            let mut p = InputPass { ins: &ins_sub[..n_in], n: sub, hist: &mut s.hist, bits: &mut s.bits, quiet: &mut s.quiet };
-            unsafe { input(&mut p) }
+            let mut p = InputPass {
+                ins: &mut ins_sub[..n_in],
+                n: sub,
+                hist: &mut s.hist,
+                bits: &mut s.bits,
+                quiet: &mut s.quiet,
+                clean: &mut s.clean,
+                replaced: 0,
+            };
+            let active = unsafe { input(&mut p) };
+            if p.replaced > 0 {
+                s.shared.replaced.fetch_add(p.replaced, Ordering::Relaxed);
+            }
+            active
         };
         if s.headroom {
             update_headroom(s, n_in, &live[..n_live]);

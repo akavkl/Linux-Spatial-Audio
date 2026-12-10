@@ -234,6 +234,19 @@ fn object_shows_and_sets() {
 }
 
 #[test]
+fn status_shows_replaced_non_finite_values() {
+    let f = Files::new("status-nonfinite");
+    f.write(&f.paths.active, "[spatial-audio-active]\ndevice=dev\npositions=FL,FR\nserial=3\ntype=speakers\n");
+    let st = "plugin=master\nserial=3\nmode=speakers\nrendering=x\noutputs=FL,FR\nlatency_samples=0\n";
+    f.status("master", &format!("{st}nonfinite_replaced=6\nwarning=w\n"));
+    let (code, out, _) = cmd(&f, &mut quiet(), "status");
+    assert_eq!(code, 0);
+    assert!(out.contains("  outputs:   FL,FR\n  latency:   0 samples (PipeWire last read -)\n  replaced:  6 non-finite samples or values (NaN, inf)\n  warning: w\n"), "{out}");
+    f.status("master", st);
+    assert!(!cmd(&f, &mut quiet(), "status").1.contains("replaced:"));
+}
+
+#[test]
 fn status_prints_like_python() {
     let f = Files::new("status");
     f.write(&f.paths.active, "[spatial-audio-active]\nallowed_rates=44100,48000\nclock_rate=48000\ndevice=dev\nmin_quantum=32\npositions=FL,FR\nserial=58\ntype=speakers\n");

@@ -1214,6 +1214,144 @@ def objects_check():
 
 objects_check()
 
+
+# Samples that are not finite (NaN, inf) from an app: the plugins set such a
+# sample to 0 where it enters (the input scans) and count it in the status;
+# nothing downstream ever sees it (user, 2026-12-10). Two instances play the
+# same noise, A with NaN, inf and -inf at a few samples where B has zeros:
+# every output of A is finite and equal to B's (to within rounding: see
+# `same`), through a design swap too (the new design's preparation reads the
+# history while the old one plays).
+def nonfinite_check():
+    import array
+    stereo = g.STANDARD_LAYOUTS["stereo"]
+    bad = [float("nan"), float("inf"), float("-inf")]
+    modes = ["passthrough"] + (["speakers", "headphones"] if os.path.exists(KEMAR) else [])
+
+    def outputs(inst, n):
+        return [bytes(memoryview(inst.outs[o]).cast("B")[:4 * n]) for o in range(g.NPOS)]
+
+    def finite(outs):
+        return all(math.isfinite(v) for o in outs for v in array.array("f", o))
+
+    def same(oa, ob):
+        """Equal to within 1e-6: far below what a NaN or a lost sample gives (not
+        finite, or the signal's own size), and above the rounding of a crossfade
+        between two identical designs. The worker may build a configuration twice
+        (its 1 s file poll can read the new active file before run() passes the
+        serial on, and the serial's request then rebuilds it) and swap the copy in
+        up to a second later, in A or in B."""
+        if oa == ob:
+            return True
+        return all(abs(x - y) <= 1e-6 for o in range(len(oa)) for x, y in zip(array.array("f", oa[o]), array.array("f", ob[o])))
+
+    def play(a, b, chans, n, rr, hits):
+        """One call of noise into both; `hits`: (input, sample, value) for A, zeros there for B."""
+        for c in chans:
+            x = array.array("f", (rr.uniform(-0.1, 0.1) for _ in range(n)))
+            for inst in (a, b):
+                C.memmove(inst.ins[c], x.buffer_info()[0], 4 * n)
+        for c, k, v in hits:
+            a.ins[c][k], b.ins[c][k] = v, 0.0
+        a.run(n)
+        b.run(n)
+        return outputs(a, n), outputs(b, n)
+
+    def place(inst):
+        """master_objects: objects 1-8 around the listener, committed."""
+        for k in range(8):
+            ang = 2 * math.pi * k / 8
+            for i, v in enumerate((math.sin(ang), 0.3 * (k % 3 - 1), -math.cos(ang), 0.5, 0.0, float(k % 2))):
+                inst.ctrl[3 + 7 * k + i].value = v
+            inst.ctrl[3 + 7 * k + 6].value += 1.0
+
+    for label in ("master", "master_decoder", "master_objects"):
+        chans = {"master": [g.IDX[p] for p in g.STANDARD_LAYOUTS["7.1"]], "master_decoder": list(range(g.NCH)), "master_objects": list(range(8))}[label]
+        hit = [chans[0], chans[1]] if label == "master_objects" else [chans[0], chans[3]]
+        for mode in modes:
+            a, b = Inst(label), Inst(label)
+            serial = configure(stereo, mode=mode)
+            for inst in (a, b):
+                if label == "master_objects":
+                    place(inst)
+                inst.apply(serial)
+                if mode != "passthrough":
+                    wait_tables(inst, label)
+                if label == "master_objects":
+                    # apply() ran as many calls as this instance's worker needed: let every
+                    # object's ramp and distance glide (at least 50 ms) finish in both.
+                    for _ in range(8):
+                        inst.silence(1024)
+                        inst.run(1024)
+            rr, injected = random.Random(5), 0
+            for call in range(3):
+                hits = [(c, k, bad[i]) for c in hit for i, k in enumerate((0, 4000, 7000))] if call == 1 else []
+                injected += len(hits)
+                oa, ob = play(a, b, chans, 8192, rr, hits)
+                assert finite(oa), "%s %s call %d: an output is not finite" % (label, mode, call)
+                assert same(oa, ob), "%s %s call %d: NaN/inf inputs differ from zeros there" % (label, mode, call)
+            swap = ""
+            if mode == "passthrough" and os.path.exists(KEMAR):
+                # A design swap (pass-through -> headphones) while A's inputs keep carrying
+                # NaN and inf: each worker lands its design at its own time, so A is only
+                # finite until both have applied and crossfaded, then identical to B again.
+                serial = configure(stereo, mode="headphones")
+                a.ctrl[0].value = b.ctrl[0].value = float(serial)
+                applied, compared = {}, 0
+                for call in range(400):
+                    hits = [(c, k, bad[(call + j) % 3]) for j, c in enumerate(hit) for k in (100, 600)]
+                    injected += len(hits)
+                    oa, ob = play(a, b, chans, 1024, rr, hits)
+                    assert finite(oa), "%s pass-through -> headphones call %d: an output is not finite" % (label, call)
+                    for name, inst in (("a", a), ("b", b)):
+                        if name not in applied and int(inst.ctrl[1].value) == serial:
+                            applied[name] = call
+                    if len(applied) == 2 and call >= max(applied.values()) + 2:
+                        assert same(oa, ob), "%s after the swap, call %d: NaN/inf inputs differ from zeros there" % (label, call)
+                        compared += 1
+                        if compared == 10:
+                            break
+                    elif len(applied) < 2:
+                        time.sleep(0.002)       # the workers build the headphones design meanwhile
+                assert compared == 10, "%s: the swap to headphones never completed (%r)" % (label, applied)
+                swap = "; through a swap to headphones (calls %d and %d) identical again from 2 calls after both" % (applied["a"], applied["b"])
+            # The count: the status file is per plugin label, so B goes first; a new
+            # serial makes A's worker rewrite the status.
+            b.free()
+            a.apply(configure(stereo, mode=mode))
+            status = open(os.path.join(TMP, "spatial-audio", label + ".status")).read()
+            assert "nonfinite_replaced=%d\n" % injected in status, "%s %s: no nonfinite_replaced=%d in\n%s" % (label, mode, injected, status)
+            a.free()
+            print("%-15s %-11s NaN/inf at 6 samples of a 8192-sample call: outputs finite and equal to zeros there%s; nonfinite_replaced=%d"
+                  % (label, mode, swap, injected))
+
+    # Master Objects' scene can overflow from finite values: two objects in one
+    # direction at gain 3e38 sum to inf where their harmonics are large, and the
+    # scene's own input pass sets those to 0 and counts them. The other scene
+    # channels stay finite but huge and can still overflow in the decoder's
+    # sum: finite values pass, by the design (a magnitude bound is not decided),
+    # so the outputs are not checked here.
+    inst = Inst("master_objects")
+    inst.apply(configure(stereo))
+    for k in range(2):
+        for i, v in enumerate((-1.0, 0.0, 0.0, 3e38, 0.0, 0.0)):
+            inst.ctrl[3 + 7 * k + i].value = v
+        inst.ctrl[3 + 7 * k + 6].value += 1.0
+    for _ in range(4):
+        for k in range(2):
+            for j in range(1024):
+                inst.ins[k][j] = 1.0
+        inst.run(1024)
+    inst.apply(configure(stereo))
+    status = open(os.path.join(TMP, "spatial-audio", "master_objects.status")).read()
+    count = [int(l.split("=")[1]) for l in status.splitlines() if l.startswith("nonfinite_replaced=")]
+    assert count and count[0] > 0, "master_objects: no count for an overflowing scene:\n%s" % status
+    inst.free()
+    print("master_objects  two objects at gain 3e38 in one direction: the scene's inf is set to 0 and counted (nonfinite_replaced=%d)" % count[0])
+
+
+nonfinite_check()
+
 # Limiter: everything at full scale on a 7.1 device.
 inst = Inst("master")
 inst.apply(configure(g.STANDARD_LAYOUTS["7.1"]))
