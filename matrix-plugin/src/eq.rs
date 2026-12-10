@@ -96,6 +96,8 @@ impl Curve {
 pub fn parse(kind: Kind, text: &str) -> Curve {
     let mut c = Curve { kind, points: Vec::new(), filters: Vec::new(), warnings: Vec::new() };
     let (mut graphic_seen, mut over) = (false, false);
+    // A file saved with a UTF-8 byte-order mark (it is not whitespace to `trim`).
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -180,7 +182,9 @@ fn parse_filter(rest: &str) -> Result<Option<Filter>, String> {
     }
     let mut ty = match up(1).as_str() {
         "NONE" => return Ok(None),
-        "PK" => Type::Pk,
+        // EqualizerAPO's reference lists PK, Modal and PEQ as one type,
+        // "Peaking filter (Parametric EQ)".
+        "PK" | "PEQ" | "MODAL" => Type::Pk,
         "LP" => Type::Lp,
         "HP" => Type::Hp,
         "LPQ" => Type::Lpq,
@@ -239,6 +243,16 @@ fn parse_filter(rest: &str) -> Result<Option<Filter>, String> {
                 bw_oct = Some(value(k)?);
                 k += 1;
             }
+            // Modal's `T60 target <x> ms` (REW's room-mode filters): the decay
+            // time its Q was fitted to; the peaking filter that Q gives plays.
+            "T60" if ty == Type::Pk => {
+                k += if up(k + 1) == "TARGET" { 2 } else { 1 };
+                value(k)?;
+                k += 1;
+                if up(k) == "MS" {
+                    k += 1;
+                }
+            }
             t => return Err(format!("unknown parameter {t:?}")),
         }
     }
@@ -248,6 +262,15 @@ fn parse_filter(rest: &str) -> Result<Option<Filter>, String> {
     }
     if q.is_some_and(|q| q <= 0.0) || bw_oct.is_some_and(|b| b <= 0.0) || slope_db.is_some_and(|s| s <= 0.0) {
         return Err("Q, bandwidth or slope at or below 0".into());
+    }
+    // A slope S = x / 12 has the cookbook's alpha only while
+    // (A + 1/A)(1/S - 1) + 2 > 0 (without a Q, which takes precedence):
+    // beyond, the poles sit on the unit circle and the filter never decays.
+    if let (Some(x), None, Type::Ls | Type::Hs | Type::Lsc | Type::Hsc) = (slope_db, q, ty) {
+        let a = 10f64.powf(gain_db / 40.0);
+        if (a + 1.0 / a) * (12.0 / x - 1.0) + 2.0 <= 0.0 {
+            return Err(format!("a slope of {x} dB per octave is steeper than a shelf of {gain_db} dB can be"));
+        }
     }
     Ok(Some(Filter { ty, fc, gain_db, q, bw_oct, slope_db }))
 }
@@ -622,6 +645,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn peq_and_modal_are_peaking_filters() {
+        // EqualizerAPO's configuration reference lists PK, Modal and PEQ as one
+        // type, "Peaking filter (Parametric EQ)"; its examples, verbatim.
+        let c = parse(Kind::Parametric, "Filter  2: ON  PEQ      Fc     100 Hz  Gain   1.0 dB  BW Oct 0.167\nFilter: ON Modal Fc 100 Hz Gain 3.0 dB Q 5.41 T60 target 100 ms\n");
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(c.filters, vec![
+            Filter { ty: Type::Pk, fc: 100.0, gain_db: 1.0, q: None, bw_oct: Some(0.167), slope_db: None },
+            Filter { ty: Type::Pk, fc: 100.0, gain_db: 3.0, q: Some(5.41), bw_oct: None, slope_db: None },
+        ]);
+    }
+
+    #[test]
+    fn a_shelf_slope_steeper_than_its_gain_allows_is_refused() {
+        // The cookbook's slope S = x / 12 has a real alpha only while
+        // (A + 1/A)(1/S - 1) + 2 > 0; beyond, the poles sit on the unit circle
+        // and the filter never decays.
+        for line in ["Filter: ON LSC 24 dB Fc 100 Hz Gain 30 dB", "Filter: ON HSC 18 dB Fc 5000 Hz Gain -31 dB", "Filter: ON LS 24dB Fc 100 Hz Gain 23 dB"] {
+            let c = parse(Kind::Parametric, line);
+            assert!(c.filters.is_empty(), "{line}: {:?}", c.filters);
+            assert!(c.warnings.len() == 1 && c.warnings[0].contains("steeper than"), "{line}: {:?}", c.warnings);
+        }
+        for line in ["Filter: ON LSC 24 dB Fc 100 Hz Gain 20 dB", "Filter: ON HSC 18 dB Fc 5000 Hz Gain -30 dB", "Filter: ON LSC 12 dB Fc 100 Hz Gain 40 dB"] {
+            let c = parse(Kind::Parametric, line);
+            assert!(c.filters.len() == 1 && c.warnings.is_empty(), "{line}: {:?}", c.warnings);
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_first_line() {
+        let c = parse(Kind::Graphic, "\u{FEFF}GraphicEQ: 20 1; 20000 -1\n");
+        assert_eq!((c.points.len(), c.warnings.len()), (2, 0), "{:?}", c.warnings);
+        let c = parse(Kind::Parametric, "\u{FEFF}Filter 1: ON PK Fc 100 Hz Gain 3 dB Q 1\n");
+        assert_eq!((c.filters.len(), c.warnings.len()), (1, 0), "{:?}", c.warnings);
     }
 
     #[test]

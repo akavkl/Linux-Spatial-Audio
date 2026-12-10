@@ -138,6 +138,12 @@ pub struct Fir {
 }
 
 impl Fir {
+    /// The block sizes of the levels built (tests).
+    #[cfg(test)]
+    pub(crate) fn blocks(&self) -> Vec<usize> {
+        self.levels.iter().map(|l| l.b).collect()
+    }
+
     /// `b_max`: the largest block size (zero-latency) worth using; `small_b`:
     /// PipeWire's smallest quantum at this rate (the small lane's block is the
     /// largest power of two <= it).

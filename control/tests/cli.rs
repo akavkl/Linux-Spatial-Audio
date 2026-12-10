@@ -495,6 +495,35 @@ fn a_curve_with_nothing_playable_is_refused_with_status_1() {
 }
 
 #[test]
+fn status_shows_every_warning() {
+    let f = Files::new("status-warnings");
+    f.write(&f.paths.active, "[spatial-audio-active]\ndevice=dev\npositions=FL,FR\nserial=3\ntype=speakers\n");
+    let st = "plugin=master\nserial=3\nmode=passthrough\nrendering=x\noutputs=FL,FR\nlatency_samples=0\n";
+    f.status("master", &format!("{st}eq=parametric FR\nwarning=eq FL: nothing in it plays\nwarning=eq FR: Preamp -6 dB is not applied (the EQ plays as written)\nwarning=latency_ms: clamped\n"));
+    let (_, out, _) = cmd(&f, &mut quiet(), "status");
+    for w in ["eq FL: nothing in it plays", "eq FR: Preamp -6 dB is not applied", "latency_ms: clamped"] {
+        assert!(out.contains(&format!("  warning: {w}")), "{w}:\n{out}");
+    }
+}
+
+#[test]
+fn eq_curve_takes_one_channel() {
+    let f = Files::new("eq-one");
+    let (code, _, err) = cmd(&f, &mut quiet(), "eq-curve FL,FR --parametric --device dev Filter: ON PK Fc 100 Hz Gain 3 dB Q 1");
+    assert_eq!(code, 1);
+    assert!(err.contains("one channel"), "{err}");
+    assert!(!curve_file(&f, "parametric", "FL").exists(), "nothing written");
+}
+
+#[test]
+fn eq_shows_the_toggle_as_the_plugin_reads_it() {
+    let f = Files::new("eq-toggle");
+    f.write(&f.paths.settings, "[device \"dev\"]\neq = parametric\neq_all = On\n");
+    let (_, out, _) = cmd(&f, &mut quiet(), "eq --device dev");
+    assert!(out.starts_with("dev: eq parametric, all channels on"), "{out}");
+}
+
+#[test]
 fn status_shows_the_eq_line() {
     let f = Files::new("status-eq");
     f.write(&f.paths.active, "[spatial-audio-active]\ndevice=dev\npositions=FL,FR\nserial=3\ntype=speakers\n");

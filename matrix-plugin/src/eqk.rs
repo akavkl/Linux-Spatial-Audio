@@ -363,6 +363,9 @@ pub fn build(cfg: &Config, rate: u32, live: u64, allow_slow: bool) -> Option<Box
                 let mut secs = Vec::new();
                 for f in &c.filters {
                     match eq::biquad(f, r) {
+                        Some(b) if pole_radius(b[3], b[4]) >= 1.0 => {
+                            warnings.push(format!("eq {}: the filter at {} Hz does not decay (its poles are on the unit circle): dropped", NAMES[*ch as usize], f.fc))
+                        }
                         Some(b) => secs.push(b),
                         None => warnings.push(format!("eq {}: the filter at {} Hz is at or above half the rate ({rate} Hz): dropped", NAMES[*ch as usize], f.fc)),
                     }
@@ -397,7 +400,9 @@ pub fn build(cfg: &Config, rate: u32, live: u64, allow_slow: bool) -> Option<Box
                 chans |= 1 << ch;
             }
             let n = chs.len();
-            match (n > 0).then(|| Fir::new(pairs, Timing::ZeroLatency, crate::design::best_block(n, n, n, longest), TILE)).unwrap_or(Err(String::new())) {
+            // One block size: the EQ renders per tile (`Geq::tile`), so the
+            // engine's larger blocks would never be used.
+            match (n > 0).then(|| Fir::new(pairs, Timing::ZeroLatency, TILE, TILE)).unwrap_or(Err(String::new())) {
                 Ok(fir) => {
                     ready_after = longest;
                     let st = engine::State::new(&fir);
@@ -719,6 +724,30 @@ mod tests {
         let b = cached_fir(&p, 44100, false).expect("now from memory");
         assert!(std::sync::Arc::ptr_eq(&a, &b));
         assert!(cached_fir(&p, 88200, false).is_none(), "per rate");
+    }
+
+    /// The EQ `build` makes of one curve on FL of a stereo device.
+    fn built(kind: Kind, text: &str) -> Box<EqRun> {
+        let mut cfg = Config::from_text("[spatial-audio-active]\ndevice=d\npositions=FL,FR\ntype=speakers\n", &format!("[device \"d\"]\neq = {}\n", kind.name()));
+        cfg.eq_text = vec![(0, text.to_string())];
+        build(&cfg, 48000, 0b11, true).unwrap()
+    }
+
+    #[test]
+    fn a_filter_that_does_not_decay_is_dropped() {
+        // Q so large that alpha vanishes in f64: poles on the unit circle.
+        let run = built(Kind::Parametric, "Filter 1: ON PK Fc 1000 Hz Gain 3 dB Q 1e300\nFilter 2: ON PK Fc 300 Hz Gain 2 dB Q 1\n");
+        assert!(run.warnings.iter().any(|w| w.contains("does not decay")), "{:?}", run.warnings);
+        assert_eq!(run.peq.iter().map(|b| b.s).max(), Some(1), "only the filter that decays plays");
+        assert!(run.ready_after > 0 && run.ready_after < 48000, "{}", run.ready_after);
+    }
+
+    #[test]
+    fn a_graphic_eq_builds_only_the_block_it_runs() {
+        // The EQ renders per 64-sample tile: the engine's larger blocks would
+        // never be used.
+        let run = built(Kind::Graphic, "GraphicEQ: 20 6; 100 6; 300 -3; 3000 -3; 8000 2; 20000 2\n");
+        assert_eq!(run.geq.as_ref().unwrap().fir.blocks(), vec![TILE]);
     }
 
     #[test]

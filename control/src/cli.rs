@@ -231,7 +231,7 @@ pub fn status_text(paths: &Paths, settings: &Settings) -> String {
             out += &format!("  replaced:  {v} non-finite samples or values (NaN, inf)\n");
         }
         for k in ["warning", "error"] {
-            if let Some(v) = st.get(k) {
+            for v in st.all(k) {
                 out += &format!("  {k}: {v}\n");
             }
         }
@@ -512,7 +512,7 @@ impl Cmd<'_, '_> {
                 if names.is_empty() { "none".into() } else { names.join(",") }
             };
             let t = self.eq_type(&dev).map_or("off", |k| k.name());
-            let a = if s.get(&section, "eq_all").is_some_and(|v| matches!(v.trim(), "on" | "true" | "yes" | "1")) { "on" } else { "off" };
+            let a = if s.get(&section, "eq_all").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")) { "on" } else { "off" };
             self.say(&format!("{dev}: eq {t}, all channels {a}; curves: parametric {}, graphic {}", curves(Kind::Parametric), curves(Kind::Graphic)));
             return Ok(0);
         }
@@ -557,7 +557,10 @@ impl Cmd<'_, '_> {
         let pos = if name.eq_ignore_ascii_case("all") {
             None
         } else {
-            Some(position_list(&name)?.first().copied().ok_or(usage)?)
+            match position_list(&name)?.as_slice() {
+                [i] => Some(*i),
+                _ => return Err("eq-curve: one channel per call (a position name, or all)".into()),
+            }
         };
         let label = pos.map_or("all", |i| NAMES[i]);
         let kind = kind.or_else(|| self.eq_type(&dev)).ok_or("eq-curve: say --graphic or --parametric (the device has no `eq` type)")?;

@@ -77,8 +77,9 @@ impl Master {
         unsafe { (desc.activate.unwrap())(h) };
         let m = Master { desc, h, ports, out: vec![Vec::new(); N_POS] };
         let t = Instant::now();
-        // Applied, its status written, and past any stand-in (a GraphicEQ being built).
-        while m.ports[APPLIED][0] != serial as f32 || !status().contains(&format!("serial={serial}\n")) || status().contains("being built") {
+        // Applied, its status written, and past any stand-in (a GraphicEQ
+        // being built, the panning while the HRTF tables are built).
+        while m.ports[APPLIED][0] != serial as f32 || !status().contains(&format!("serial={serial}\n")) || status().contains("being built") || status().contains("while the HRTF tables are built") {
             unsafe { (m.desc.run.unwrap())(m.h, 64) };
             assert!(t.elapsed() < Duration::from_secs(120), "serial {serial} never applied:\n{}", status());
             std::thread::sleep(Duration::from_millis(2));
@@ -266,8 +267,10 @@ fn headphones_ears_get_their_own_curve() {
     let x = noise(24000, 3);
     let input = [(FL, &x[..]), (SL, &x[..])];
     let plain = render("FL,FR", "mode = headphones\n", &input, 1024);
+    assert!(!status().contains("while the HRTF tables are built"), "rendered on the HRTF design:\n{}", status());
     curves("parametric", &[("FL", PK_FL), ("FR", PK_SL)]);
     let eq = render("FL,FR", "mode = headphones\neq = parametric\n", &input, 1024);
+    assert!(!status().contains("while the HRTF tables are built"), "rendered on the HRTF design:\n{}", status());
     let (e, k) = worst(&eq[FL], &apply(&[peaking(1000.0, 6.0, 1.0), peaking(80.0, -4.0, 2.0)], &plain[FL]));
     assert!(e < 1e-5, "the left ear: off by {e} at sample {k}");
     let (e, k) = worst(&eq[FR], &apply(&[peaking(300.0, 4.0, 0.7)], &plain[FR]));
