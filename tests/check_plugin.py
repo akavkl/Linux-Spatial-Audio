@@ -14,7 +14,9 @@ formula says, through the input history's end, from a new instance's first
 sample, with virtual speakers, when changed mid-signal, after a design without
 history, and refused beyond the limit. Bass management: every output's DC
 level per input (master, master_decoder) or object (master_objects) against
-generate.py's bass_dc, for 7.1, 5.1 without LFE and stereo. The HRTF disk
+generate.py's bass_dc, for 7.1, 5.1 without LFE and stereo. Per-speaker EQ:
+ParametricEQ against Python's cookbook filters run on the same plugin's
+output without EQ, GraphicEQ within 0.1 dB of its curve. The HRTF disk
 cache (M7) is checked across separate processes (`--cache-child` runs one
 plugin instance for the parent and reports back); every run uses a private
 cache directory (SPATIAL_AUDIO_CACHE). --bench adds
@@ -28,6 +30,7 @@ import json
 import math
 import os
 import random
+import shutil
 import struct
 import subprocess
 import sys
@@ -1314,6 +1317,128 @@ def bass_check():
 
 
 bass_check()
+
+
+# Per-speaker EQ (v3 item 9): the EQ runs last before the headroom (off here)
+# and the limiters, once per plugin, so the output with EQ is the curve run on
+# the same plugin's output without it: ParametricEQ against Python's own RBJ
+# cookbook filters (per channel, and one curve on every channel), GraphicEQ's
+# magnitude against its curve (within 0.1 dB); master, master_decoder and
+# master_objects on 7.1.
+def eq_check():
+    def curves(kind, files):
+        base = os.path.join(TMP, "eq", "check")
+        shutil.rmtree(base, ignore_errors=True)
+        os.makedirs(os.path.join(base, kind))
+        for name, text in files.items():
+            with open(os.path.join(base, kind, name + ".txt"), "w") as f:
+                f.write(text)
+
+    def peaking(fc, gain, q, rate=RATE):
+        w0 = 2 * math.pi * fc / rate
+        a, alpha = 10 ** (gain / 40), math.sin(w0) / (2 * q)
+        a0 = 1 + alpha / a
+        return [(1 + alpha * a) / a0, -2 * math.cos(w0) / a0, (1 - alpha * a) / a0, -2 * math.cos(w0) / a0, (1 - alpha / a) / a0]
+
+    def run_chain(chain, x):
+        z = [[0.0, 0.0] for _ in chain]
+        out = []
+        for v in x:
+            for c, s in zip(chain, z):
+                y = c[0] * v + s[0]
+                s[0] = c[1] * v - c[3] * y + s[1]
+                s[1] = c[2] * v - c[4] * y
+                v = y
+            out.append(v)
+        return out
+
+    def wait_built(inst, label):
+        path = os.path.join(TMP, "spatial-audio", label + ".status")
+        start = time.time()
+        while "being built" in open(path).read():
+            assert time.time() - start < 120, "%s: the GraphicEQ never built" % label
+            inst.silence(1024)
+            inst.run(1024)
+            time.sleep(0.01)
+        for _ in range(8):      # past the EQ's fade-in
+            inst.silence(1024)
+            inst.run(1024)
+
+    def response(inst, label, src):
+        """Each output's response (16384 samples) to an impulse on input / object
+        `src`, after 16 blocks of silence (past an EQ edit's settle-in and fade)."""
+        inst.silence(4096)
+        if label == "master_objects":
+            c = 3 + 7 * src
+            for i, v in enumerate((-1.0, 0.0, 0.0, 0.5, 0.0, 0.0)):
+                inst.ctrl[c + i].value = v
+            inst.ctrl[c + 6].value += 1.0
+            for _ in range(4):
+                inst.silence(1024)
+                inst.run(1024)
+        for _ in range(16):
+            inst.silence(1024)
+            inst.run(1024)
+        out = [[] for _ in range(g.NPOS)]
+        inst.ins[src][0] = 0.5
+        for blk in range(16):
+            inst.run(1024)
+            for o in range(g.NPOS):
+                out[o].extend(inst.outs[o][k] for k in range(1024))
+            inst.ins[src][0] = 0.0
+        return out
+
+    lay = g.STANDARD_LAYOUTS["7.1"]
+    fl_curve = "Filter 1: ON PK Fc 1000 Hz Gain 6 dB Q 1.0\nFilter 2: ON PK Fc 80 Hz Gain -4 dB Q 2.0\n"
+    sl_curve = "Preamp: -3 dB\nFilter 1: ON PK Fc 300 Hz Gain 4 dB Q 0.7\n"
+    chains = {"FL": [peaking(1000, 6, 1.0), peaking(80, -4, 2.0)], "SL": [peaking(300, 4, 0.7)]}
+    graphic = [(20, 3.0), (150, 3.0), (400, -2.0), (3000, -2.0), (8000, 2.5), (20000, 2.5)]
+    graphic_line = "GraphicEQ: " + "; ".join("%g %g" % p for p in graphic) + "\n"
+    for label in ("master", "master_decoder", "master_objects"):
+        src = g.IDX["FL"] if label == "master" else 0
+        inst = Inst(label)
+        inst.apply(configure(lay))
+        plain = response(inst, label, src)
+        worst = 0.0
+        for what, kind, files, eq_lines in (
+                ("ParametricEQ per channel", "parametric", {"FL": fl_curve, "SL": sl_curve}, ["eq = parametric"]),
+                ("ParametricEQ on every channel", "parametric", {"all": sl_curve}, ["eq = parametric", "eq_all = on"])):
+            curves(kind, files)
+            inst.apply(configure(lay, device=eq_lines))
+            out = response(inst, label, src)
+            for o, name in enumerate(g.NAMES):
+                chain = chains["SL"] if "all" in files else chains.get(name)
+                want = run_chain(chain, plain[o]) if chain and name in lay else plain[o]
+                worst = max(worst, max(abs(a - b) for a, b in zip(out[o], want)))
+            assert worst < 1e-5, "%s %s: off the cookbook by %g" % (label, what, worst)
+        curves("graphic", {"FL": graphic_line})
+        inst.apply(configure(lay, device=["eq = graphic"]))
+        wait_built(inst, label)
+        out = response(inst, label, src)
+        fl = g.IDX["FL"]
+        dev = 0.0
+        for f in (40.0, 120.0, 400.0, 1500.0, 5000.0, 12000.0):
+            w = 2 * math.pi * f / RATE
+            def mag(x):
+                re = sum(v * math.cos(w * k) for k, v in enumerate(x))
+                im = -sum(v * math.sin(w * k) for k, v in enumerate(x))
+                return math.hypot(re, im)
+            if mag(plain[fl]) > 1e-3:
+                got = 20 * math.log10(mag(out[fl]) / mag(plain[fl]))
+                lf = math.log(f)
+                i = max(k for k in range(len(graphic) - 1) if graphic[k][0] <= f)
+                (f0, g0), (f1, g1) = graphic[i], graphic[i + 1]
+                want = g0 + (lf - math.log(f0)) / (math.log(f1) - math.log(f0)) * (g1 - g0)
+                dev = max(dev, abs(got - want))
+        assert dev < 0.1, "%s GraphicEQ: %g dB off the curve" % (label, dev)
+        status = open(os.path.join(TMP, "spatial-audio", label + ".status")).read()
+        assert "eq=graphic FL" in status, status
+        print("eq   %-15s ParametricEQ off the cookbook by %.1e, GraphicEQ within %.3f dB of its curve" % (label, worst, dev))
+        inst.free()
+    shutil.rmtree(os.path.join(TMP, "eq"), ignore_errors=True)
+
+
+eq_check()
 
 
 # Samples that are not finite (NaN, inf) from an app: the plugins set such a

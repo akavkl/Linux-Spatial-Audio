@@ -18,8 +18,8 @@ The prediction:
     channels the device has, VBAP for the rest), with the device's angle and
     LFE settings read as the plugin's config.rs reads them;
   - otherwise (the Master in headphones or speakers mode, or with the beds'
-    headroom engaged or bass management on, Master Ambisonics, Master
-    Objects): the recorded input run offline through the installed
+    headroom engaged, bass management or per-speaker EQ on, Master
+    Ambisonics, Master Objects): the recorded input run offline through the installed
     plugin's matching label, with the live settings and device facts (its own
     status files go to a temporary folder), for Master Objects with the live
     object controls (each object's X, Y, Z, Gain, Ramp and Distance).
@@ -381,6 +381,7 @@ live_mode = live_status.get("mode", "")
 # prediction runs through the plugin instead.
 live_headroom = float(live_status.get("headroom_db", "0") or 0)
 live_bass = live_status.get("bass", "")
+live_eq = live_status.get("eq", "")
 PLUGIN = os.path.expanduser("~/.local/lib/ladspa/master-ambisonics.so")
 objects = live_object_controls() if SINK == "objects" else []
 if objects:
@@ -457,7 +458,7 @@ def render_offline(mirror=False):
     return out
 
 
-if SINK == "master" and live_mode not in ("headphones", "speakers") and live_headroom == 0.0 and not live_bass:
+if SINK == "master" and live_mode not in ("headphones", "speakers") and live_headroom == 0.0 and not live_bass and not live_eq:
     print("\nlive mode: %s -> prediction = bed router x Master input" % (live_mode or "pass-through"))
     predict = predict_beds
 else:
