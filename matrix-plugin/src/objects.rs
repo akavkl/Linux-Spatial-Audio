@@ -272,6 +272,23 @@ impl Default for ShFast {
     }
 }
 
+/// The lowest gain the mid band's air absorption reaches (-160 dB, below every
+/// device's noise floor). The mid band is the shelves' reference (the low
+/// shelf's gain is low over mid, the high shelf's high over mid); without a
+/// floor an object beyond about 150 km made the low shelf's ratio overflow its
+/// f32 coefficients and put NaN into its state (user, 2026-12-10: bound the
+/// filter). The low band stays exact (its gain is mid x ratio), the high
+/// shelf's ratio is bounded in `shelf`, and only a mid band already below
+/// -160 dB changes (beyond about 12 km).
+const MID_FLOOR: f64 = 1e-8;
+
+/// The air absorption's gain at each band centre for a distance of `r` metres.
+fn band_gains(r: f64) -> [f64; 3] {
+    let mut g = BAND_CENTRES.map(|f| 10f64.powf(-air_absorption_db_per_m(f) * r / 20.0));
+    g[1] = g[1].max(MID_FLOOR);
+    g
+}
+
 /// Second-order shelf (b0, b1, b2, a1, a2): bilinear transform prewarped at
 /// `fc`, slope 1 (the RBJ cookbook design), transition centred on `fc`.
 /// `low`: gain `g` below fc, 1 above; else 1 below, `g` above.
@@ -434,6 +451,12 @@ impl Objects {
         for k in 0..MAX_OBJECTS {
             let c = &ctrl[k * CONTROLS..(k + 1) * CONTROLS];
             let commit = unsafe { ptr::read_volatile(c[6]) };
+            // A Commit that is not finite never equals the last one: it counts as
+            // unchanged, and is counted (user, 2026-12-10).
+            if !commit.is_finite() {
+                self.replaced += 1;
+                continue;
+            }
             if commit == self.commit[k] {
                 continue;
             }
@@ -494,8 +517,12 @@ impl Objects {
                     raw
                 };
                 let nz = scan.busy;
-                self.silent[k] = if nz { 0 } else { self.silent[k].saturating_add(len) };
-                if self.silent[k] < self.ring_len {
+                // Written until a whole ring of silence is in place, the tile that
+                // completes it included: skipping that tile left the last busy
+                // tile's slot uncleared, and a resume could replay it.
+                let was_silent = self.silent[k];
+                self.silent[k] = if nz { 0 } else { was_silent.saturating_add(len) };
+                if nz || was_silent < self.ring_len {
                     let ring = &mut self.ring[k * self.ring_len..(k + 1) * self.ring_len];
                     let w = self.wpos;
                     let first = (self.ring_len - w).min(len);
@@ -572,7 +599,7 @@ impl Objects {
                 }
                 // Air absorption (Distance on): three bands as two shelves around the mid gain.
                 if self.distance[k] {
-                    let gb = BAND_CENTRES.map(|f| 10f64.powf(-air_absorption_db_per_m(f) * r / 20.0));
+                    let gb = band_gains(r);
                     self.mid[k] = gb[1] as f32;
                     self.shelf_c[k] = [shelf(LOW_EDGE_HZ, gb[0] / gb[1], self.rate, true), shelf(HIGH_EDGE_HZ, gb[2] / gb[1], self.rate, false)];
                     for s in 0..2 {
@@ -766,6 +793,61 @@ mod tests {
     /// A test signal without zeros.
     fn ramp_signal(n: usize) -> Vec<f32> {
         (0..n).map(|k| ((k * 37 + 11) % 101) as f32 / 101.0 - 0.5).collect()
+    }
+
+    #[test]
+    fn far_positions_keep_the_air_filters_finite() {
+        // Nothing changes while the mid band is above its floor (-160 dB): up to about 12 km.
+        for r in [1.0, 100.0, 1e3, 1e4] {
+            let raw = BAND_CENTRES.map(|f| 10f64.powf(-air_absorption_db_per_m(f) * r / 20.0));
+            assert_eq!(band_gains(r), raw, "{r} m");
+        }
+        let x = ramp_signal(1024);
+        for d in [1.4e5f32, 1.6e5, 1e6, 1e7, 3e38] {
+            let mut r = Rig::new();
+            r.set(0, [-d, 0.0, 0.0], 1.0, 0.0, true);
+            r.silence(2048);
+            for _ in 0..3 {
+                assert!(r.run(&x).iter().flatten().all(|v| v.is_finite()), "{d} m: the scene is not finite");
+            }
+            assert!(r.o.shelf_z[0].iter().flatten().all(|v| v.is_finite()), "{d} m: the shelves' state is not finite");
+            for c in r.o.shelf_c[0] {
+                assert!(c.iter().all(|v| v.is_finite()), "{d} m: coefficients {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resume_never_replays_the_last_tile_before_a_long_silence() {
+        // The resume lines up the delayed read with the slot of the last busy tile.
+        let ring = Rig::new().o.ring_len;
+        for off in [-40i64, -9, 0, 10] {
+            let mut r = Rig::new();
+            r.set(0, [-1.0, 0.0, 0.0], 1.0, 0.0, false);
+            r.silence(4096);
+            r.run(&[0.5f32; 512]);
+            r.silence((2 * ring as i64 + off) as usize);
+            let w = r.run(&[0.0005f32; 1024])[0].clone();
+            let loud = w.iter().filter(|v| v.abs() > 0.001).count();
+            assert_eq!(loud, 0, "resume at 2 ring lengths {off:+}: {loud} samples of the old tile replayed");
+        }
+    }
+
+    #[test]
+    fn a_commit_that_is_not_finite_changes_nothing() {
+        let x = ramp_signal(512);
+        let (mut a, mut b) = (Rig::new(), Rig::new());
+        for r in [&mut a, &mut b] {
+            r.set(0, [1.0, 0.0, 0.0], 0.5, 0.0, false);
+            r.silence(2048);
+        }
+        // New values with a NaN Commit: not applied, and counted on every read.
+        a.ctrl[0] = -1.0;
+        a.ctrl[6] = f32::NAN;
+        for _ in 0..3 {
+            assert_eq!(a.run(&x), b.run(&x));
+        }
+        assert_eq!(a.o.take_replaced(), 3);
     }
 
     #[test]

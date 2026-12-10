@@ -808,9 +808,12 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
     }
     s.outs.copy_from_slice(&s.ports[n_in..n_in + N_POS]);
 
-    // A new configuration serial: wake the worker.
+    // A new configuration serial: wake the worker. One that is not finite never
+    // equals the last one: it counts as unchanged, and is counted (user, 2026-12-10).
     let serial = unsafe { *s.ports[s.serial_port()] };
-    if serial != s.last_serial {
+    if !serial.is_finite() {
+        s.shared.replaced.fetch_add(1, Ordering::Relaxed);
+    } else if serial != s.last_serial {
         s.last_serial = serial;
         s.shared.requested.store(serial.max(0.0) as u32, Ordering::Release);
         if let Some(t) = &s.worker_thread {

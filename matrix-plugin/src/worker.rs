@@ -278,6 +278,9 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
     let mut shown_replaced = shared.replaced.load(Ordering::Relaxed);
     thread::Builder::new().name(format!("spatial-{}", shared.label)).spawn(move || {
         let mut last_serial = cfg.serial;
+        // The serial of the active file the design in place was built from: the
+        // 1 s poll can build a newer file than run() has asked for yet.
+        let mut built_serial = cfg.serial;
         let mut last_stamps = config::stamps();
         let mut pending = design.pending;
         let mut shown = (cfg, design);
@@ -311,11 +314,18 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
             }
             let serial = shared.requested.load(Ordering::Acquire);
             let stamps = config::stamps();
+            if serial != last_serial && serial == built_serial && stamps == last_stamps && !pending {
+                // The poll already built this serial from these files: its request
+                // needs no second build (a second, identical design would be
+                // crossfaded in later; user, 2026-12-10).
+                last_serial = serial;
+            }
             if serial != last_serial || stamps != last_stamps || pending {
                 pending = false;
                 last_serial = serial;
                 last_stamps = stamps;
                 let cfg = Config::load();
+                built_serial = cfg.serial;
                 match build(shared.kind, &cfg, shared.rate, true) {
                     Ok(d) => {
                         pb = Prebuild::plan(&shared, &cfg, &d);

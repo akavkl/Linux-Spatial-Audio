@@ -1237,10 +1237,11 @@ def nonfinite_check():
     def same(oa, ob):
         """Equal to within 1e-6: far below what a NaN or a lost sample gives (not
         finite, or the signal's own size), and above the rounding of a crossfade
-        between two identical designs. The worker may build a configuration twice
-        (its 1 s file poll can read the new active file before run() passes the
-        serial on, and the serial's request then rebuilds it) and swap the copy in
-        up to a second later, in A or in B."""
+        between two identical designs, so the check does not depend on when each
+        worker lands a design. (Until 2026-12-10 the worker built a configuration
+        twice when its 1 s file poll read the active file before run() passed the
+        serial on, and crossfaded the copy in up to a second later: seen here as a
+        7.45e-9 difference; `tests/double_build.rs` now pins that it does not.)"""
         if oa == ob:
             return True
         return all(abs(x - y) <= 1e-6 for o in range(len(oa)) for x, y in zip(array.array("f", oa[o]), array.array("f", ob[o])))
@@ -1351,6 +1352,29 @@ def nonfinite_check():
 
 
 nonfinite_check()
+
+
+# A Serial control that is not finite counts as unchanged (NaN never equals
+# the last value, so every call woke the worker) and is counted.
+def nan_serial_check():
+    inst = Inst("master")
+    serial = configure(g.STANDARD_LAYOUTS["stereo"])
+    inst.apply(serial)
+    inst.ctrl[0].value = float("nan")
+    for _ in range(10):
+        inst.silence(256)
+        inst.run(256)
+    assert int(inst.ctrl[1].value) == serial, "Applied moved to %r" % inst.ctrl[1].value
+    path = os.path.join(TMP, "spatial-audio", "master.status")
+    start = time.time()
+    while "nonfinite_replaced=10\n" not in open(path).read():
+        assert time.time() - start < 3, "no nonfinite_replaced=10 in\n%s" % open(path).read()
+        time.sleep(0.05)
+    inst.free()
+    print("Serial: NaN on 10 calls changes nothing and is counted (nonfinite_replaced=10)")
+
+
+nan_serial_check()
 
 # Limiter: everything at full scale on a 7.1 device.
 inst = Inst("master")
