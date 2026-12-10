@@ -818,6 +818,19 @@ pub fn get(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Arc<
     }
     let mut d = compute(kind, &key, rate, allow_slow)?;
     d.no_headroom = key.test_no_headroom;
+    // lfe_gain_db is the LFE's own level, not a fold: the beds' headroom counts
+    // an LFE-type input at no more than unity level, so a boost turns no other
+    // input down while LFE plays (user, 2026-12-10: "volume should match for
+    // all types of input"); a cut counts as it is.
+    let boost = 10f64.powf(key.lfe_gain_db / 20.0);
+    if kind == Kind::Master && boost > 1.0 {
+        let scale = (1.0 / (boost * boost)) as f32;
+        for o in 0..N_POS {
+            for i in (0..N_POS).filter(|&i| IS_LFE[i]) {
+                d.energy[o * N_POS + i] *= scale;
+            }
+        }
+    }
     let d = Arc::new(d);
     if d.pending {
         return Ok(d);
@@ -984,6 +997,25 @@ mod tests {
                 assert!(d.gain_delay + d.comp.max_delay() as usize + engine::MAX_N <= engine::RING, "{rate}");
             }
         }
+    }
+
+    #[test]
+    fn an_lfe_boost_turns_no_other_input_down() {
+        // lfe_gain_db is the LFE's own level (user, 2026-12-10: "volume should
+        // match for all types of input"): the beds' headroom does not count a
+        // boost, so no other input dips while LFE plays; a cut counts as it is.
+        // A 7.1 stream: its eight inputs busy.
+        let busy: Vec<usize> = ["FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR"].iter().map(|n| NAMES.iter().position(|m| m == n).unwrap()).collect();
+        let worst = |d: &Design| (0..N_POS).map(|o| busy.iter().map(|&i| d.energy[o * N_POS + i] as f64).sum::<f64>()).fold(0.0, f64::max);
+        let s71 = |db: &str| Config::from_text("[a]\nserial=1\ndevice=d\npositions=FL,FR,FC,LFE,RL,RR,SL,SR\ntype=speakers\n", &format!("[global]\nmode = passthrough\nlfe_gain_db = {db}\n"));
+        let d = get(Kind::Master, &s71("10"), 48000, true).unwrap();
+        assert!(worst(&d) <= 1.0 + 1e-6, "7.1 into 7.1 with LFE +10 dB: energy {} (a headroom dip)", worst(&d));
+        // Folded into FL/FR (stereo): the LFE's share counts at unity level, not boosted.
+        let st = |db: &str| Config::from_text("[a]\nserial=1\ndevice=d\npositions=FL,FR\ntype=speakers\n", &format!("[global]\nmode = passthrough\nlfe_gain_db = {db}\n"));
+        let lfe = NAMES.iter().position(|n| *n == "LFE").unwrap();
+        let e = |db: &str| get(Kind::Master, &st(db), 48000, true).unwrap().energy[lfe];
+        assert!((e("10") - e("0")).abs() < 1e-6, "LFE +10 dB folded into FL: {} vs {}", e("10"), e("0"));
+        assert!((e("-10") - 0.1 * e("0")).abs() < 1e-6, "a cut counts at its level: {} vs {}", e("-10"), 0.1 * e("0"));
     }
 
     #[test]

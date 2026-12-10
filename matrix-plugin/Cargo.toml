@@ -1,6 +1,6 @@
 [package]
 name = "master-ambisonics"
-version = "2.3.0"
+version = "3.0.1"
 edition = "2024"
 description = "LADSPA plugins for the PipeWire Master: 35 named positions, a 7th-order Ambisonics scene and 64 objects, rendered at runtime for the device (pass-through, speakers with virtual speakers, headphones)"
 publish = false

@@ -411,6 +411,9 @@ pub struct Objects {
     ramp_ms: [f64; MAX_OBJECTS],
     /// Skipped while silent: its gains are not kept up to date.
     stale: [bool; MAX_OBJECTS],
+    /// How much of the distance effects (level, air) applied when the current
+    /// delay glide began: the effects glide from there with the delay.
+    dist_from: [f64; MAX_OBJECTS],
     /// Direction gains computed (tests: only live objects pay for them).
     #[cfg(test)]
     sh_evals: u64,
@@ -433,6 +436,7 @@ impl Objects {
             fresh: true,
             ramp_ms: [0.0; MAX_OBJECTS],
             stale: [false; MAX_OBJECTS],
+            dist_from: [0.0; MAX_OBJECTS],
             #[cfg(test)]
             sh_evals: 0,
             r_min: r_min.max(1e-3),
@@ -494,6 +498,15 @@ impl Objects {
     /// The constant latency the objects sink adds (samples).
     pub fn latency(&self) -> usize {
         self.interp.half
+    }
+
+    /// How much of the distance effects apply to object k: 0 with Distance
+    /// off, 1 with it on, gliding with the delay after a switch (from wherever
+    /// it was, so a switch back mid-glide does not jump either).
+    fn distance_weight(&self, k: usize) -> f64 {
+        let g = if self.glide_len[k] == 0 { 1.0 } else { Self::progress(self.glide_done[k], self.glide_len[k]) };
+        let to = if self.distance[k] { 1.0 } else { 0.0 };
+        self.dist_from[k] + (to - self.dist_from[k]) * g
     }
 
     fn progress(done: usize, len: usize) -> f64 {
@@ -570,16 +583,22 @@ impl Objects {
                 let d = if on { (self.interp.half as f64 + r / SPEED_OF_SOUND * self.rate).min(self.max_delay) } else { self.interp.half as f64 };
                 (self.from[k], self.to[k], self.ramp_len[k], self.ramp_done[k]) = (next, next, TILE, TILE);
                 (self.distance[k], self.delay[k], self.glide_from[k], self.glide_len[k], self.glide_done[k]) = (on, d, d, 1, 1);
+                self.dist_from[k] = if on { 1.0 } else { 0.0 };
                 continue;
             }
             self.from[k] = now;
             self.to[k] = next;
             self.ramp_len[k] = ramp;
             self.ramp_done[k] = 0;
-            if on != self.distance[k] {
+            // A switch of Distance, or a move quicker than GLIDE_MIN_S with it on:
+            // the delay and the distance effects glide (no jump, and no delay
+            // change squeezed into one tile).
+            let glide_min = (GLIDE_MIN_S * self.rate) as usize;
+            if on != self.distance[k] || (on && ramp < glide_min) {
+                self.dist_from[k] = self.distance_weight(k);
                 self.distance[k] = on;
                 self.glide_from[k] = self.delay[k];
-                self.glide_len[k] = ramp.max((GLIDE_MIN_S * self.rate) as usize);
+                self.glide_len[k] = ramp.max(glide_min);
                 self.glide_done[k] = 0;
             }
         }
@@ -640,8 +659,9 @@ impl Objects {
                 // Silent long enough that nothing is left to play, the shelves'
                 // tails included (with Distance on): skip, before any work per
                 // direction (work only on live data).
+                let w = self.distance_weight(k);
                 if self.silent[k] >= len + d_start.max(d_end) as usize + self.interp.taps + 2 * TILE
-                    && (!self.distance[k] || self.shelf_z[k].iter().flatten().all(|z| z.abs() <= SHELF_REST))
+                    && (w == 0.0 || self.shelf_z[k].iter().flatten().all(|z| z.abs() <= SHELF_REST))
                 {
                     self.shelf_z[k] = [[0.0; 2]; 2];
                     self.stale[k] = true;
@@ -650,7 +670,7 @@ impl Objects {
                 if r > 1e-6 {
                     self.dir[k] = ((-x).atan2(-z), y.atan2(x.hypot(z)));
                 }
-                let level = if self.distance[k] && r > self.r_min { self.r_min / r } else { 1.0 };
+                let level = 1.0 + (if r > self.r_min { self.r_min / r } else { 1.0 } - 1.0) * w;
                 let mut sh = [0.0f32; NCH];
                 self.sh.eval(self.dir[k].0, self.dir[k].1, &mut sh);
                 #[cfg(test)]
@@ -706,9 +726,13 @@ impl Objects {
                         pos += inc;
                     }
                 }
-                // Air absorption (Distance on): three bands as two shelves around the mid gain.
-                if self.distance[k] {
-                    let gb = band_gains(r);
+                // Air absorption (Distance on, or gliding): three bands as two
+                // shelves around the mid gain, blended with the weight; at rest
+                // while bypassed, so they start clean.
+                if w == 0.0 {
+                    self.shelf_z[k] = [[0.0; 2]; 2];
+                } else {
+                    let gb = band_gains(r).map(|g| 1.0 + (g - 1.0) * w);
                     self.mid[k] = gb[1] as f32;
                     self.shelf_c[k] = air_shelves(gb, self.rate);
                     for s in 0..2 {
@@ -1000,6 +1024,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// W at each tile's end of 1024-sample calls of DC, after `prepare`.
+    fn w_per_tile(r: &mut Rig, calls: usize) -> Vec<f32> {
+        (0..calls).flat_map(|_| r.run(&[0.5f32; 1024])[0].iter().step_by(TILE).copied().collect::<Vec<_>>()).collect()
+    }
+
+    /// The largest change from one tile's end to the next, over the whole change.
+    fn largest_step(w: &[f32]) -> f32 {
+        let total = (w[0] - w[w.len() - 1]).abs();
+        w.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0, f32::max) / total
+    }
+
+    #[test]
+    fn switching_distance_on_glides_the_level() {
+        // 100 m away: Distance on turns it down by 40 dB. A switch glides
+        // (over at least 50 ms, as the delay does), it does not jump.
+        let mut r = Rig::new();
+        r.set(0, [0.0, 0.0, -100.0], 1.0, 0.0, false);
+        // DC long enough that the ring holds it as far back as 100 m reaches.
+        for _ in 0..16 {
+            r.run(&[0.5f32; 1024]);
+        }
+        r.set(0, [0.0, 0.0, -100.0], 1.0, 0.0, true);
+        let w = w_per_tile(&mut r, 8);
+        assert!(w[w.len() - 1].abs() < 0.02 * w[0].abs(), "Distance on: {} -> {}", w[0], w[w.len() - 1]);
+        assert!(largest_step(&w) < 0.1, "a jump of {:.0}% of the change in one tile", 100.0 * largest_step(&w));
+    }
+
+    #[test]
+    fn switching_distance_off_glides_the_level() {
+        let mut r = Rig::new();
+        r.set(0, [0.0, 0.0, -100.0], 1.0, 0.0, true);
+        // DC long enough that the 100 m delay reads it, not the silence before.
+        for _ in 0..24 {
+            r.run(&[0.5f32; 1024]);
+        }
+        r.set(0, [0.0, 0.0, -100.0], 1.0, 0.0, false);
+        let w = w_per_tile(&mut r, 8);
+        assert!(w[0].abs() < 0.02 * w[w.len() - 1].abs(), "Distance off: {} -> {}", w[0], w[w.len() - 1]);
+        assert!(largest_step(&w) < 0.1, "a jump of {:.0}% of the change in one tile", 100.0 * largest_step(&w));
+    }
+
+    #[test]
+    fn a_quick_move_glides_its_delay() {
+        // Distance on, Ramp 0, 1 m -> 11 m: ~1400 samples more delay, glided
+        // over at least 50 ms, not squeezed into one tile (read 21x too fast).
+        let mut r = Rig::new();
+        r.set(0, [0.0, 0.0, -1.0], 1.0, 0.0, true);
+        for _ in 0..4 {
+            r.run(&[0.5f32; 1024]);
+        }
+        let before = r.o.delay[0];
+        r.set(0, [0.0, 0.0, -11.0], 1.0, 0.0, true);
+        r.run(&[0.5f32; TILE]);
+        let after_one_tile = r.o.delay[0] - before;
+        let total = 10.0 / SPEED_OF_SOUND * 48000.0;
+        assert!(after_one_tile < 0.1 * total, "{after_one_tile:.0} of {total:.0} samples in the first tile");
+        assert!(r.o.glide_len[0] >= (GLIDE_MIN_S * 48000.0) as usize, "glide {} samples", r.o.glide_len[0]);
     }
 
     #[test]
