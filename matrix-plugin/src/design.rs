@@ -849,7 +849,9 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
 /// the virtual feeds through the crosstalk filters' low-band pan), summed
 /// coherently, at the bass speaker's compensation gain / their number and
 /// with its delay. Without a sub, LFE-type inputs go to the full-range
-/// speakers too. The bus counts in the energies through the low-pass.
+/// speakers too. The bus counts nothing in the energies (user, 2026-12-10: no
+/// speaker turned down for the sub's bass; an overload of it is the
+/// limiter's).
 fn bass_plan(kind: Kind, cfg: &Config, rate: u32, d: &mut Design) -> Result<Option<Bass>, String> {
     if cfg.mode == Mode::Headphones || !cfg.test_fir.is_empty() {
         return Ok(None);
@@ -918,21 +920,16 @@ fn bass_plan(kind: Kind, cfg: &Config, rate: u32, d: &mut Design) -> Result<Opti
         return Err(format!("bass management needs {n_rows} bus rows (crossover groups x bass speakers), more than the {BUS_MAX} supported"));
     }
     let (mut rows, mut bus_gains) = (Vec::new(), Vec::new());
-    for (g, &fc) in groups.iter().enumerate() {
+    for g in 0..groups.len() {
         if targets.is_empty() {
             break;
         }
         let bus: Vec<f64> = (0..n_in).map(|i| small.iter().filter(|s| s.1 == g).map(|&(o, _)| low[o as usize * n_in + i]).sum()).collect();
-        let e_lp = crossover::lowpass_energy(fc, rate as f64) as f32;
         for &t in &targets {
             d.live |= 1 << t;
             let k = d.comp.gain[t] / targets.len() as f64;
             rows.push(BusRow { group: g, target: t as u8, delay: d.gain_delay as u32 + d.comp.delay[t] });
-            for (i, &b) in bus.iter().enumerate() {
-                let x = (b * k) as f32;
-                bus_gains.push(x);
-                d.energy[t * n_in + i] += x * x * e_lp;
-            }
+            bus_gains.extend(bus.iter().map(|&b| (b * k) as f32));
         }
     }
     // Each full-range speaker: the allpass of the group whose small speakers

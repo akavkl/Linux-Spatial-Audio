@@ -902,10 +902,10 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         s.hist.restart();
     }
     s.hist_on = need_hist;
-    // The live outputs, the bass speakers last: they have their own limiter.
-    let mut bass_mask = cur.stage.as_ref().map_or(0, |b| b.targets);
+    // The live outputs, the subs of a bass stage last: they have their own limiter.
+    let mut bass_mask = cur.stage.as_ref().map_or(0, |b| b.subs);
     if !s.fading.is_null() {
-        bass_mask |= unsafe { &*s.fading }.stage.as_ref().map_or(0, |b| b.targets);
+        bass_mask |= unsafe { &*s.fading }.stage.as_ref().map_or(0, |b| b.subs);
     }
     if bass_mask == 0 {
         s.limiter_bass.reset();

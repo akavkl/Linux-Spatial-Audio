@@ -51,25 +51,6 @@ pub fn response(c: &[Biquad], f: f64, rate: f64) -> (f64, f64) {
     })
 }
 
-/// Sum of squares of the LR4 low-pass's impulse response (its first second):
-/// how much a path through it counts in the headroom.
-pub fn lowpass_energy(fc: f64, rate: f64) -> f64 {
-    let lp = lr4_lowpass(fc, rate);
-    let mut z = [[0.0f64; 2]; 2];
-    let mut e = 0.0;
-    for n in 0..rate as usize {
-        let mut x = if n == 0 { 1.0 } else { 0.0 };
-        for (s, &[b0, b1, b2, a1, a2]) in z.iter_mut().zip(&lp) {
-            let y = b0 * x + s[0];
-            s[0] = b1 * x - a1 * y + s[1];
-            s[1] = b2 * x - a2 * y;
-            x = y;
-        }
-        e += x * x;
-    }
-    e
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,27 +87,6 @@ mod tests {
                 // -6 dB at the crossover (each LR4 half).
                 let x = response(&lr4_lowpass(fc, rate), fc, rate);
                 assert!((x.0.hypot(x.1) - 0.5).abs() < 1e-9, "{fc} Hz at {rate}: {}", x.0.hypot(x.1));
-            }
-        }
-    }
-
-    #[test]
-    fn lowpass_energy_matches_parseval() {
-        // sum h^2 = (1/pi) * integral over 0..pi of |H|^2 (an independent route).
-        for rate in [48000.0, 192000.0] {
-            for fc in FCS {
-                let lp = lr4_lowpass(fc, rate);
-                let n = 400_000;
-                let integral: f64 = (0..n)
-                    .map(|k| {
-                        let f = (k as f64 + 0.5) / n as f64 * rate / 2.0;
-                        let (re, im) = response(&lp, f, rate);
-                        re * re + im * im
-                    })
-                    .sum::<f64>()
-                    / n as f64;
-                let e = lowpass_energy(fc, rate);
-                assert!((e - integral).abs() < 1e-6 * integral, "{fc} Hz at {rate}: {e} vs {integral}");
             }
         }
     }

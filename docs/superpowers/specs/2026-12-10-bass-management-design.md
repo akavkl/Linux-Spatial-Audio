@@ -67,7 +67,8 @@ Considered:
 ## The user's decisions (2026-12-10)
 
 - Approach A (above).
-- The subs' level: the bass speakers get their own limiter, unlinked from the other speakers: an overload compresses only their bass, and no other speaker is turned down (as "volume should match for all types of input"). The sub stays calibrated at the same level as the other speakers (no 10 dB convention). The bus counts in the Master's headroom through its low-pass response (as `path_energy` counts filters), so there is no steady dip.
+- The subs' level: the bass speakers get their own limiter, unlinked from the other speakers: an overload compresses only their bass, and no other speaker is turned down (as "volume should match for all types of input"). The sub stays calibrated at the same level as the other speakers (no 10 dB convention). The bus counts in the Master's headroom through its low-pass response (as `path_energy` counts filters), so there is no steady dip. (Changed after the final review, user, 2026-12-10: counted, the bus still made every speaker dip by 0.08-0.5 dB whenever the LFE channel played along, so the bus counts nothing in the headroom; an overload of the sub's bass is its own limiter's.)
+- Without a sub (after the final review, user, 2026-12-10): every speaker shares one limiter, the full-range speakers carrying the bus included, so an overload turns all of them down together and the image stays put; the subs' own limiter applies where the device has subs.
 - Mixed layouts: the full-range speakers get the allpass that matches the crossover (the LR4 high-pass plus low-pass), so a sound shared by a small and a full-range speaker stays flat at the crossover. Exact for one crossover group; with several groups each full-range speaker gets the allpass of the group whose small speakers it shares most of its sources with (close, not exact). This is a second per-output filter in the same stage.
 
 ## Left to the builder

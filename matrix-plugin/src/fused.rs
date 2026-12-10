@@ -36,7 +36,7 @@ use crate::design::Bass;
 use crate::engine::{History, MAX_N};
 use crate::kernel::TILE;
 use crate::limiter::Limiter;
-use crate::positions::N_POS;
+use crate::positions::{IS_LFE, N_POS};
 use crate::sh::NCH;
 
 /// Samples per granule: the engine's smallest block (`engine::MIN_B`), so a
@@ -380,9 +380,10 @@ pub struct BassState {
     /// it would have had all along (to 1e-8 of the signal): a new set fades
     /// in only after them.
     pub settle: usize,
-    /// The bass speakers (outputs the bus is added into): they have their
-    /// own limiter.
-    pub targets: u64,
+    /// The subs the bus is added into: they have their own limiter (user,
+    /// 2026-12-10). Without a sub the full-range speakers carry the bus and
+    /// keep the joint limiter (user, 2026-12-10: the image stays put).
+    pub subs: u64,
 }
 
 impl BassState {
@@ -396,8 +397,8 @@ impl BassState {
         // fresh state's error is within (1 + x) e^-x of the signal after
         // x / ln(1/r) samples; x = 21.5 gives 1e-8.
         let settle = b.ap.iter().map(|c| (21.5 / (-0.5 * c[4].ln())).ceil() as usize).max().unwrap_or(0);
-        let targets = b.rows.iter().fold(0u64, |m, r| m | 1 << r.target);
-        BassState { blocks: Lanes::pack(&filters), settle, targets }
+        let subs = b.rows.iter().filter(|r| IS_LFE[r.target as usize]).fold(0u64, |m, r| m | 1 << r.target);
+        BassState { blocks: Lanes::pack(&filters), settle, subs }
     }
 
     /// Back to silence (a new start of the instance's signal).

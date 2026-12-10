@@ -24,11 +24,17 @@ fn dir() -> PathBuf {
     std::env::temp_dir().join(format!("spatial-audio-bass-{}", std::process::id()))
 }
 
-/// Settings first, then the serial (the order the plugin's writers keep).
+const SEVEN_ONE: &str = "FL,FR,FC,LFE,SL,SR,RL,RR";
+
+/// Settings first, then the serial (the order the plugin's writers keep), on 7.1.
 fn configure(serial: u32, settings: &str) {
+    configure_on(serial, SEVEN_ONE, settings);
+}
+
+fn configure_on(serial: u32, positions: &str, settings: &str) {
     let d = dir();
     std::fs::write(d.join("settings.ini"), format!("[device \"d\"]\n{settings}")).unwrap();
-    let active = format!("[spatial-audio-active]\nserial={serial}\ndevice=d\npositions=FL,FR,FC,LFE,SL,SR,RL,RR\ntype=speakers\n");
+    let active = format!("[spatial-audio-active]\nserial={serial}\ndevice=d\npositions={positions}\ntype=speakers\n");
     std::fs::write(d.join("active"), active).unwrap();
 }
 
@@ -98,7 +104,11 @@ impl Drop for Master {
 
 /// The Master's outputs for `input` with these settings, in calls of `call`.
 fn render(settings: &str, input: &[(usize, &[f32])], call: usize) -> Vec<Vec<f32>> {
-    configure(1, settings);
+    render_on(SEVEN_ONE, settings, input, call)
+}
+
+fn render_on(positions: &str, settings: &str, input: &[(usize, &[f32])], call: usize) -> Vec<Vec<f32>> {
+    configure_on(1, positions, settings);
     Master::new(1).play(input, call)
 }
 
@@ -283,6 +293,47 @@ fn a_bass_overload_turns_only_the_bass_down() {
     }
 }
 
+/// Without a sub the full-range speakers carry the bus and every speaker
+/// shares one limiter (user, 2026-12-10): an overload turns all of them down
+/// by the same gain, the small ones too, so the image stays put.
+fn without_a_sub_every_speaker_shares_one_limiter() {
+    let n = RATE as usize / 2;
+    let sine: Vec<f32> = (0..n).map(|k| 0.9 * (2.0 * PI * 40.0 * k as f64 / RATE as f64).sin() as f32).collect();
+    let low: Vec<f32> = sine.iter().map(|&v| v * 0.125).collect();
+    let speakers = [FL, 1, 2, SL, 5];
+    let settings = "mode = passthrough\ncrossover = SL:80, SR:80\n";
+    let full = render_on("FL,FR,FC,SL,SR", settings, &speakers.map(|o| (o, &sine[..])), 1024);
+    let quiet = render_on("FL,FR,FC,SL,SR", settings, &speakers.map(|o| (o, &low[..])), 1024);
+    let thr = 10f32.powf(-0.5 / 20.0);
+    let peak = full.iter().flatten().fold(0.0f32, |m, &v| m.max(v.abs()));
+    assert!(peak <= thr * (1.0 + 1e-6) && peak > 0.9 * thr, "the peak is {peak} (threshold {thr})");
+    // Where both carry signal, FL's gain (the bus's speaker) is SL's (a small one).
+    let mut seen = 0;
+    for k in 0..n {
+        let (a, b) = (8.0 * quiet[FL][k] as f64, 8.0 * quiet[SL][k] as f64);
+        if a.abs() > 1e-3 && b.abs() > 1e-3 {
+            let (ga, gb) = (full[FL][k] as f64 / a, full[SL][k] as f64 / b);
+            assert!((ga - gb).abs() < 1e-5, "sample {k}: FL's gain {ga}, SL's {gb}");
+            seen += (ga < 0.99) as usize;
+        }
+    }
+    assert!(seen > 100, "the limiter turned both down ({seen} samples)");
+}
+
+/// The bass bus counts nothing in the beds' headroom (user, 2026-12-10): with
+/// the LFE channel playing along, the outputs are the ones without headroom.
+fn the_bus_turns_no_speaker_down() {
+    let x = noise(20000);
+    let input: Vec<(usize, &[f32])> = [FL, 1, 2, LFE, SL, 5, 9, 10].iter().map(|&o| (o, &x[..])).collect();
+    let small = "mode = passthrough\ncrossover = FL:80, FR:80, FC:80, SL:80, SR:80, RL:80, RR:80\n";
+    let with = render(small, &input, 1024);
+    let without = render(&format!("{small}[global]\ntest_no_headroom = 1\n"), &input, 1024);
+    for o in 0..N_POS {
+        let k = (0..x.len()).find(|&k| with[o][k] != without[o][k]);
+        assert!(k.is_none(), "output {o} turned down at sample {k:?}");
+    }
+}
+
 /// Finite inputs whose sum overflows to inf in the mix poison a recursive
 /// filter for good: the stage resets it and counts it in the status.
 fn an_overflow_in_the_stage_is_reset_and_counted() {
@@ -344,6 +395,8 @@ fn bass_management() {
     the_stage_is_exact_in_any_call_size();
     a_crossover_change_crossfades();
     a_bass_overload_turns_only_the_bass_down();
+    without_a_sub_every_speaker_shares_one_limiter();
+    the_bus_turns_no_speaker_down();
     an_overflow_in_the_stage_is_reset_and_counted();
     let _ = std::fs::remove_dir_all(&d);
 }
