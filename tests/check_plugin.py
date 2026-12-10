@@ -1581,6 +1581,24 @@ if BENCH:
     print("  decoder 7.1     64 channels       %7.2f" % bench(inst))
     inst.free()
 
+    # Bass management: 7.1 with every speaker small at 80 Hz and the LFE sub
+    # (a plugin without it ignores the setting: the same rows show its cost).
+    print("\nbass management, 7.1 pass-through, us per 1024-sample block:")
+    small = ["crossover = " + ", ".join("%s:80" % n for n in ("FL", "FR", "FC", "RL", "RR", "SL", "SR"))]
+    for rate in (48000, 192000):
+        for label, chans, what in (("master", [0, 1], "stereo stream"), ("master", seven, "7.1 stream"), ("master_decoder", range(g.NCH), "64 channels")):
+            row = []
+            for dev in ((), small):
+                inst = Inst(label, rate)
+                inst.apply(configure(g.STANDARD_LAYOUTS["7.1"], device=dev))
+                for _ in range(16):     # past a new bass stage's settle-in and its crossfade
+                    inst.silence(1024)
+                    inst.run(1024)
+                feed(inst, chans)
+                row.append(bench(inst))
+                inst.free()
+            print("  %-15s %6d Hz  %-12s without %7.2f   with crossovers %7.2f" % (label, rate, what, row[0], row[1]))
+
     # Convolution engine, headphone-sized: every input to both ears, 530 taps
     # (MIT KEMAR's length at 48 kHz after onset trim), per call of n samples.
     def bench_n(inst, n, reps):

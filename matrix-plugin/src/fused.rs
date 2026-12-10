@@ -323,30 +323,36 @@ pub struct Stage<'a> {
     pub rows: &'a [*mut f32],
 }
 
-/// Filters run in lockstep: one vector per coefficient and state.
-pub const LANES: usize = 4;
+/// Filters run in lockstep: one vector (two with AVX2) per coefficient and state.
+pub const LANES: usize = 8;
 
-/// Up to LANES filters of S biquad sections each (transposed direct form II,
-/// in f64): lane l reads `src[l]` and writes, or for the bus adds to, `dst[l]`.
-pub struct Lanes<const S: usize> {
+/// Up to LANES filters of two biquad sections each (transposed direct form
+/// II, in f64), run in lockstep: lane l reads `src[l]` (an output, or bus row
+/// r as N_POS + r) and writes `dst[l]`, or adds into it where `add` has bit
+/// l (the bus into its bass speaker). A full-range speaker's allpass is one
+/// section and an identity. Lanes that write come before lanes that add: a
+/// bass speaker without a sub gets its allpass before the bus is added.
+pub struct Lanes {
     n: usize,
     src: [u8; LANES],
     dst: [u8; LANES],
+    add: u8,
     /// Per section: b0, b1, b2, a1, a2, a value per lane (zeros in unused lanes).
-    c: [[[f64; LANES]; 5]; S],
+    c: [[[f64; LANES]; 5]; 2],
     /// Per section: z1, z2.
-    z: [[[f64; LANES]; 2]; S],
+    z: [[[f64; LANES]; 2]; 2],
 }
 
-impl<const S: usize> Lanes<S> {
-    fn pack(filters: &[(u8, u8, [Biquad; S])]) -> Vec<Lanes<S>> {
+impl Lanes {
+    fn pack(filters: &[(u8, u8, bool, [Biquad; 2])]) -> Vec<Lanes> {
         filters
             .chunks(LANES)
             .map(|ch| {
-                let mut b = Lanes { n: ch.len(), src: [0; LANES], dst: [0; LANES], c: [[[0.0; LANES]; 5]; S], z: [[[0.0; LANES]; 2]; S] };
-                for (l, (src, dst, secs)) in ch.iter().enumerate() {
+                let mut b = Lanes { n: ch.len(), src: [0; LANES], dst: [0; LANES], add: 0, c: [[[0.0; LANES]; 5]; 2], z: [[[0.0; LANES]; 2]; 2] };
+                for (l, (src, dst, add, secs)) in ch.iter().enumerate() {
                     b.src[l] = *src;
                     b.dst[l] = *dst;
+                    b.add |= (*add as u8) << l;
                     for (c, sec) in b.c.iter_mut().zip(secs) {
                         for (cj, &v) in c.iter_mut().zip(sec) {
                             cj[l] = v;
@@ -359,18 +365,16 @@ impl<const S: usize> Lanes<S> {
     }
 
     fn clear(&mut self) {
-        self.z = [[[0.0; LANES]; 2]; S];
+        self.z = [[[0.0; LANES]; 2]; 2];
     }
 }
 
 /// Bass management's run-time state for one set (approach A, user
 /// 2026-12-10), SoA by filter: full-range speakers through their group's
 /// allpass, small speakers high-passed, bus rows low-passed into their bass
-/// speakers. Built on the worker (`RenderSet::boxed`).
+/// speakers, all in blocks of LANES. Built on the worker (`RenderSet::boxed`).
 pub struct BassState {
-    ap: Vec<Lanes<1>>,
-    hp: Vec<Lanes<2>>,
-    lp: Vec<Lanes<2>>,
+    blocks: Vec<Lanes>,
     /// Samples a state started from zero needs before its output is the one
     /// it would have had all along (to 1e-8 of the signal): a new set fades
     /// in only after them.
@@ -382,22 +386,22 @@ pub struct BassState {
 
 impl BassState {
     pub fn new(b: &Bass) -> BassState {
-        let ap: Vec<_> = b.full.iter().map(|&(o, g)| (o, o, [b.ap[g]])).collect();
-        let hp: Vec<_> = b.small.iter().map(|&(o, g)| (o, o, b.hp[g])).collect();
-        let lp: Vec<_> = b.rows.iter().enumerate().map(|(r, row)| (r as u8, row.target, b.lp[row.group])).collect();
+        const IDENTITY: Biquad = [1.0, 0.0, 0.0, 0.0, 0.0];
+        let mut filters: Vec<(u8, u8, bool, [Biquad; 2])> = Vec::new();
+        filters.extend(b.full.iter().map(|&(o, g)| (o, o, false, [b.ap[g], IDENTITY])));
+        filters.extend(b.small.iter().map(|&(o, g)| (o, o, false, b.hp[g])));
+        filters.extend(b.rows.iter().enumerate().map(|(r, row)| ((N_POS + r) as u8, row.target, true, b.lp[row.group])));
         // The slowest group's poles: radius sqrt(a2), double in LR4, so a
         // fresh state's error is within (1 + x) e^-x of the signal after
         // x / ln(1/r) samples; x = 21.5 gives 1e-8.
         let settle = b.ap.iter().map(|c| (21.5 / (-0.5 * c[4].ln())).ceil() as usize).max().unwrap_or(0);
         let targets = b.rows.iter().fold(0u64, |m, r| m | 1 << r.target);
-        BassState { ap: Lanes::pack(&ap), hp: Lanes::pack(&hp), lp: Lanes::pack(&lp), settle, targets }
+        BassState { blocks: Lanes::pack(&filters), settle, targets }
     }
 
     /// Back to silence (a new start of the instance's signal).
     pub fn reset(&mut self) {
-        self.ap.iter_mut().for_each(Lanes::clear);
-        self.hp.iter_mut().for_each(Lanes::clear);
-        self.lp.iter_mut().for_each(Lanes::clear);
+        self.blocks.iter_mut().for_each(Lanes::clear);
     }
 }
 
@@ -413,44 +417,64 @@ fn fma(a: f64, b: f64, c: f64) -> f64 {
     }
 }
 
+/// One section on every lane for one sample: y = b0 x + z1, then the state.
+/// Only one multiply-add on each recursive path (z1 -> y -> z1, y -> z2 ->
+/// z1): the terms in x are added off them.
+#[inline(always)]
+fn section(c: &[[f64; LANES]; 5], z: &mut [[f64; LANES]; 2], x: &[f64; LANES]) -> [f64; LANES] {
+    let mut y = [0.0f64; LANES];
+    for l in 0..LANES {
+        y[l] = fma(c[0][l], x[l], z[0][l]);
+        z[0][l] = fma(-c[3][l], y[l], fma(c[1][l], x[l], z[1][l]));
+        z[1][l] = fma(-c[4][l], y[l], c[2][l] * x[l]);
+    }
+    y
+}
+
 /// One block of lanes over `tl` samples at `t`: gathered into a tile of
-/// vectors, filtered sample by sample, scattered back (added with ADD).
-/// Returns how many of its filters were reset (state not finite).
+/// vectors, filtered sample by sample (both sections in one pass, so their
+/// recursions overlap), scattered back. A lane whose input tile is silent
+/// and whose state is exactly zero is skipped: its output is already what
+/// the filter would give (zeros, the state staying zero), so skipping it
+/// changes no bit, in any call size. Returns how many of its filters were
+/// reset (state not finite).
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
-unsafe fn lanes<const S: usize, const ADD: bool>(b: &mut Lanes<S>, src: &[*mut f32], dst: &[*mut f32], t: usize, tl: usize) -> u64 {
+unsafe fn lanes(b: &mut Lanes, rows: &[*mut f32], outs: &[*mut f32], t: usize, tl: usize) -> u64 {
     let mut v = [[0.0f64; LANES]; TILE];
+    let mut live = 0u32;
     for l in 0..b.n {
-        let x = unsafe { std::slice::from_raw_parts(src[b.src[l] as usize].add(t), tl) };
+        let s = b.src[l] as usize;
+        let p = if s < N_POS { outs[s] } else { rows[s - N_POS] };
+        let x = unsafe { std::slice::from_raw_parts(p.add(t), tl) };
+        let at_rest = b.z.iter().flatten().all(|z| z[l] == 0.0);
+        if at_rest && x.iter().fold(0u32, |m, v| m | (v.to_bits() & 0x7fff_ffff)) == 0 {
+            continue;
+        }
+        live |= 1 << l;
         for k in 0..tl {
             v[k][l] = x[k] as f64;
         }
     }
+    if live == 0 {
+        return 0;
+    }
     let c = &b.c;
-    let mut z = b.z;
+    let [mut z0, mut z1] = b.z;
     for vk in v[..tl].iter_mut() {
-        let mut x = *vk;
-        for s in 0..S {
-            let mut y = [0.0f64; LANES];
-            for l in 0..LANES {
-                y[l] = fma(c[s][0][l], x[l], z[s][0][l]);
-                z[s][0][l] = fma(c[s][1][l], x[l], fma(-c[s][3][l], y[l], z[s][1][l]));
-                z[s][1][l] = fma(c[s][2][l], x[l], -c[s][4][l] * y[l]);
-            }
-            x = y;
-        }
-        *vk = x;
+        let y = section(&c[0], &mut z0, vk);
+        *vk = section(&c[1], &mut z1, &y);
     }
     // A state that is not finite (an input that overflowed in the mix) would
     // stay so: that filter starts over from silence, its tile is silenced,
     // and it is counted. One check of the state per tile, not per sample.
     let mut reset = 0;
-    if z.iter().flatten().flatten().any(|v| !v.is_finite()) {
+    if z0.iter().chain(&z1).flatten().fold(false, |bad, v| bad | !v.is_finite()) {
         for l in 0..b.n {
-            if z.iter().any(|zs| !(zs[0][l].is_finite() && zs[1][l].is_finite())) {
-                for zs in z.iter_mut() {
-                    zs[0][l] = 0.0;
-                    zs[1][l] = 0.0;
+            if [z0[0][l], z0[1][l], z1[0][l], z1[1][l]].iter().any(|v| !v.is_finite()) {
+                for z in [&mut z0, &mut z1] {
+                    z[0][l] = 0.0;
+                    z[1][l] = 0.0;
                 }
                 for vk in v[..tl].iter_mut() {
                     vk[l] = 0.0;
@@ -459,13 +483,15 @@ unsafe fn lanes<const S: usize, const ADD: bool>(b: &mut Lanes<S>, src: &[*mut f
             }
         }
     }
-    b.z = z;
-    for l in 0..b.n {
-        let y = unsafe { std::slice::from_raw_parts_mut(dst[b.dst[l] as usize].add(t), tl) };
-        for k in 0..tl {
-            if ADD {
+    b.z = [z0, z1];
+    for l in (0..b.n).filter(|l| live >> l & 1 != 0) {
+        let y = unsafe { std::slice::from_raw_parts_mut(outs[b.dst[l] as usize].add(t), tl) };
+        if b.add >> l & 1 != 0 {
+            for k in 0..tl {
                 y[k] += v[k][l] as f32;
-            } else {
+            }
+        } else {
+            for k in 0..tl {
                 y[k] = v[k][l] as f32;
             }
         }
@@ -485,14 +511,8 @@ unsafe fn lanes<const S: usize, const ADD: bool>(b: &mut Lanes<S>, src: &[*mut f
 #[inline(never)]
 pub unsafe fn bass_tile(st: &mut BassState, rows: &[*mut f32], outs: &[*mut f32], t: usize, tl: usize) -> u64 {
     let mut reset = 0;
-    for b in st.ap.iter_mut() {
-        reset += unsafe { lanes::<1, false>(b, outs, outs, t, tl) };
-    }
-    for b in st.hp.iter_mut() {
-        reset += unsafe { lanes::<2, false>(b, outs, outs, t, tl) };
-    }
-    for b in st.lp.iter_mut() {
-        reset += unsafe { lanes::<2, true>(b, rows, outs, t, tl) };
+    for b in st.blocks.iter_mut() {
+        reset += unsafe { lanes(b, rows, outs, t, tl) };
     }
     reset
 }
@@ -1186,7 +1206,8 @@ mod tests {
             capped: false,
         };
         let mut st = BassState::new(&b);
-        st.lp[0].z[1][0][0] = f64::INFINITY;
+        // Lanes: FR's allpass, FL's high-pass, then the bus (lane 2).
+        st.blocks[0].z[1][0][2] = f64::INFINITY;
         let mut outs = vec![[0.25f32; TILE]; N_POS];
         let mut row = [0.5f32; TILE];
         let o: Vec<*mut f32> = outs.iter_mut().map(|v| v.as_mut_ptr()).collect();
@@ -1195,7 +1216,7 @@ mod tests {
         assert_eq!(n, 1, "one filter reset");
         assert!(outs.iter().all(|v| v.iter().all(|x| x.is_finite())), "the outputs are finite");
         assert!(outs[3].iter().all(|&x| x == 0.25), "the reset filter's tile is silent: LFE keeps its own signal");
-        assert!(st.lp[0].z.iter().flatten().flatten().all(|&z| z == 0.0), "its state is reset");
+        assert!(st.blocks[0].z.iter().flatten().all(|z| z[2] == 0.0), "its state is reset");
         assert!(outs[0][TILE - 1] != 0.25 && outs[1][TILE - 1] != 0.25, "the other filters ran");
         assert_eq!(unsafe { bass_tile(&mut st, &rows, &o, 0, TILE) }, 0, "nothing more to reset");
         assert!(outs[3][TILE - 1] != 0.25, "the bus plays again");
