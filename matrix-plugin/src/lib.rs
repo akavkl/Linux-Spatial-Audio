@@ -21,9 +21,7 @@ mod crossover;
 mod ctc;
 mod design;
 mod engine;
-#[allow(dead_code)] // until the EQ runs (per-speaker EQ, Task 5)
 mod eq;
-#[allow(dead_code)] // until the EQ runs (per-speaker EQ, Task 5)
 mod eqk;
 mod fused;
 #[doc(hidden)]
@@ -313,6 +311,17 @@ struct Instance {
     drop: f32,
     /// The input pass's granule bits of the sub-block being rendered.
     bits: [Bits; 64],
+    /// Per-speaker EQ (v3 item 9), once per instance after the crossfade:
+    /// the EQ playing (null: none); an edit's new one, or turning it off,
+    /// while it becomes ready and fades in, and the samples since the edit;
+    /// the tile before the EQ for the new one (N_POS x TILE); EQs done with,
+    /// for the worker to free (`Shared::retired_eq`).
+    eq: *mut eqk::EqRun,
+    eq_next: *mut eqk::EqRun,
+    eq_off: bool,
+    eq_pos: usize,
+    eq_scratch: Vec<f32>,
+    eq_trash: [*mut eqk::EqRun; 8],
 }
 
 impl Instance {
@@ -351,8 +360,10 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
             d
         }
     };
-    worker::write_status(&shared, &cfg, Some(&design), error.as_deref(), "");
-    let worker = worker::spawn(shared.clone(), cfg.clone(), design.clone(), error).ok();
+    let current = RenderSet::boxed(design.clone(), cfg.serial, n_in);
+    let eq_lines = worker::attach_eq(current, &cfg, rate_hz);
+    worker::write_status(&shared, &cfg, Some(&design), error.as_deref(), &eq_lines);
+    let worker = worker::spawn(shared.clone(), cfg.clone(), design.clone(), error, eq_lines).ok();
     let worker_thread = worker.as_ref().map(|h| h.thread().clone());
     let rate = rate_hz as f32;
     let inst = Instance {
@@ -364,7 +375,14 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         shared,
         worker,
         worker_thread,
-        current: RenderSet::boxed(design, cfg.serial, n_in),
+        // The first design's EQ plays from the first sample (the past is silence).
+        eq: unsafe { (*current).eq.take() }.map_or(ptr::null_mut(), Box::into_raw),
+        eq_next: ptr::null_mut(),
+        eq_off: false,
+        eq_pos: 0,
+        eq_scratch: vec![0.0; N_POS * kernel::TILE],
+        eq_trash: [ptr::null_mut(); 8],
+        current,
         fading: ptr::null_mut(),
         preparing: ptr::null_mut(),
         retiring: ptr::null_mut(),
@@ -398,6 +416,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
     engine::prefault(&mut inst.delayed);
     engine::prefault(&mut inst.scene);
     engine::prefault(&mut inst.clean);
+    engine::prefault(&mut inst.eq_scratch);
     Box::into_raw(Box::new(inst)) as ffi::Handle
 }
 
@@ -442,6 +461,15 @@ fn start_over(s: &mut Instance) {
     s.fading = ptr::null_mut();
     s.fade_pos = 0;
     s.fade_lead = 0;
+    // Per-speaker EQ: an edit's new EQ takes over at once (from silence it is
+    // exact), and the EQ playing starts from silence too.
+    if !s.eq_next.is_null() || s.eq_off {
+        worker::free_eq(std::mem::replace(&mut s.eq, std::mem::replace(&mut s.eq_next, ptr::null_mut())));
+        (s.eq_off, s.eq_pos) = (false, 0);
+    }
+    if let Some(e) = unsafe { s.eq.as_mut() } {
+        e.reset();
+    }
     for set in [s.current, s.preparing] {
         if let Some(set) = unsafe { set.as_mut() } {
             set.fir = set.design.fir.as_ref().map(engine::State::new);
@@ -882,6 +910,16 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         s.fade_pos = 0;
         // Its bass stage starts from silence: it settles before the set fades in.
         s.fade_lead = unsafe { (*s.current).stage.as_ref() }.map_or(0, |b| b.settle);
+        eq_switch(s);
+    }
+    // EQs done with go to the worker, one at a time.
+    if s.shared.retired_eq.load(Ordering::Acquire).is_null()
+        && let Some(slot) = s.eq_trash.iter_mut().find(|t| !t.is_null())
+    {
+        s.shared.retired_eq.store(std::mem::replace(slot, ptr::null_mut()), Ordering::Release);
+        if let Some(t) = &s.worker_thread {
+            t.unpark();
+        }
     }
 
     if let Some(o) = s.objects.as_mut() {
@@ -1042,6 +1080,7 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
             let fading = render_old.is_some();
             let out = fused::out_fn(n_live, cur.design.sum_diff, fading, sd_old, fused::hr_mode(&s.hr));
             let bass_old = if fading { unsafe { (*s.fading).stage.as_mut() } } else { None };
+            let eq_on = !s.eq_next.is_null() || s.eq_off || unsafe { s.eq.as_ref() }.is_some_and(|e| e.chans != 0);
             let mut p = OutPass {
                 outs: &outs_at[..N_POS],
                 old: &old_at[..N_POS],
@@ -1056,11 +1095,25 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                 lim_bass: &mut s.limiter_bass,
                 bass: cur.stage.as_mut().map(|st| fused::Stage { st, rows: &outs_at[N_POS..n_cur] }),
                 bass_old: bass_old.map(|st| fused::Stage { st, rows: &old_at[N_POS..n_old] }),
+                eq: eq_on.then(|| eqk::EqCall {
+                    run: unsafe { s.eq.as_mut() },
+                    next: unsafe { s.eq_next.as_mut() },
+                    off: s.eq_off,
+                    pos: &mut s.eq_pos,
+                    fade_len: s.fade_len,
+                    scratch: &mut s.eq_scratch,
+                }),
                 replaced: 0,
             };
             unsafe { out(&mut p) };
             if p.replaced > 0 {
                 s.shared.replaced.fetch_add(p.replaced, Ordering::Relaxed);
+            }
+            // An EQ edit's transition is over: the new EQ alone plays.
+            if (!s.eq_next.is_null() || s.eq_off) && eqk::eq_done(unsafe { s.eq_next.as_ref() }, s.eq_pos, s.fade_len) {
+                let done = std::mem::replace(&mut s.eq, std::mem::replace(&mut s.eq_next, ptr::null_mut()));
+                trash_eq(s, done);
+                (s.eq_off, s.eq_pos) = (false, 0);
             }
             if fading {
                 s.fade_pos += len;
@@ -1186,6 +1239,50 @@ unsafe extern "C" fn cleanup(h: ffi::Handle) {
         worker::free(s.retiring);
         worker::free(s.shared.pending.swap(ptr::null_mut(), Ordering::AcqRel));
         worker::free(s.shared.retired.swap(ptr::null_mut(), Ordering::AcqRel));
+    }
+    for p in [s.eq, s.eq_next, s.shared.retired_eq.swap(ptr::null_mut(), Ordering::AcqRel)].into_iter().chain(s.eq_trash) {
+        worker::free_eq(p);
+    }
+}
+
+/// An EQ done with: freed by the worker (`Shared::retired_eq`), never here.
+fn trash_eq(s: &mut Instance, p: *mut eqk::EqRun) {
+    if p.is_null() {
+        return;
+    }
+    if let Some(slot) = s.eq_trash.iter_mut().find(|t| t.is_null()) {
+        *slot = p;
+    } else if let Some(set) = unsafe { s.current.as_mut() }.filter(|c| c.eq.is_none()) {
+        // All slots waiting for the worker: freed with the current set instead.
+        set.eq = Some(unsafe { Box::from_raw(p) });
+    }
+}
+
+/// A new design came in: the EQ playing stays when the new one is the same
+/// (its key), else the transition to it, or to none, starts.
+fn eq_switch(s: &mut Instance) {
+    let cur = unsafe { &mut *s.current };
+    let incoming = cur.eq.as_ref().map(|e| e.key);
+    let target = if !s.eq_next.is_null() {
+        Some(unsafe { (*s.eq_next).key })
+    } else if s.eq_off {
+        None
+    } else {
+        unsafe { s.eq.as_ref() }.map(|e| e.key)
+    };
+    if incoming == target {
+        return;
+    }
+    // An edit's transition still running is abandoned for this one.
+    let abandoned = std::mem::replace(&mut s.eq_next, ptr::null_mut());
+    trash_eq(s, abandoned);
+    s.eq_off = false;
+    s.eq_pos = 0;
+    let running = unsafe { s.eq.as_ref() }.map(|e| e.key);
+    match unsafe { &mut *s.current }.eq.take() {
+        Some(new) if Some(new.key) == running => trash_eq(s, Box::into_raw(new)),
+        Some(new) => s.eq_next = Box::into_raw(new),
+        None => s.eq_off = !s.eq.is_null(),
     }
 }
 

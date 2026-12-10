@@ -7,8 +7,14 @@
 //! coefficients are data (the user chose precompiled variants over machine
 //! code generated at run time).
 
-use crate::fused::section;
+use std::ptr;
+
+use crate::config::{ALL, Config};
+use crate::engine::{self, Fir, History, Pair, Timing};
+use crate::eq::{self, Kind};
+use crate::fused::{Bits, GWORDS, Silence, section};
 use crate::kernel::TILE;
+use crate::positions::{NAMES, N_POS};
 
 /// Lanes per block: two AVX2 vectors of f64 per coefficient and state (the
 /// bass stage's lanes: the two share `fused::section`).
@@ -66,7 +72,7 @@ unsafe fn peq_none(_: &mut PeqBlock, _: &[*mut f32], _: usize, _: usize) -> u64 
 /// from silence, its tile silenced, and is counted: one check per tile.
 #[allow(clippy::needless_range_loop)]
 unsafe fn peq_tile<const S: usize>(b: &mut PeqBlock, outs: &[*mut f32], t: usize, tl: usize) -> u64 {
-    debug_assert!(b.c.len() >= S && b.z.len() >= S && tl <= TILE);
+    debug_assert!(b.s == S && b.c.len() >= S && b.z.len() >= S && tl <= TILE);
     // The block was built with S sections (`kernelize_peq`): no checks here.
     let (cs, zs) = unsafe { (&*(b.c.as_ptr() as *const [Coefs; S]), &mut *(b.z.as_mut_ptr() as *mut [State; S])) };
     let mut v = [[0.0f64; LANES]; TILE];
@@ -242,6 +248,240 @@ pub fn graphic_fir(points: &[(f64, f64)], rate: f64) -> (Vec<f32>, f64) {
     });
     h.truncate(len);
     (h.iter().map(|&x| x as f32).collect(), dev)
+}
+
+/// A GraphicEQ at run time: the project's convolution engine (zero latency)
+/// on the EQ's own inputs, the device's channels after the crossfade; dense
+/// slots, one per channel with a curve.
+pub struct Geq {
+    fir: Fir,
+    st: engine::State,
+    hist: History,
+    ch: Vec<u8>,
+    /// The tile each slot reads (dense x TILE) and its granule bits.
+    x: Vec<f32>,
+    bits: Vec<Bits>,
+    now: u64,
+}
+
+impl Geq {
+    /// One tile, in place: each channel's samples copied out, pushed into the
+    /// history, its output cleared, then the filters added back.
+    unsafe fn tile(&mut self, outs: &[*mut f32], t: usize, tl: usize) -> u64 {
+        let n = self.ch.len();
+        let mut replaced = 0;
+        let mut ins = [ptr::null::<f32>(); N_POS];
+        let mut dst = [ptr::null_mut::<f32>(); N_POS];
+        for k in 0..n {
+            let o = unsafe { outs[self.ch[k] as usize].add(t) };
+            let x = &mut self.x[k * TILE..k * TILE + tl];
+            x.copy_from_slice(unsafe { std::slice::from_raw_parts(o, tl) });
+            if self.hist.push_scan(k, x, &mut self.bits[k]).non_finite {
+                // A sample that is not finite (an overflow in the mix) is zeroed
+                // and counted, as the NaN guard does (push_scan wrote nothing).
+                for v in x.iter_mut().filter(|v| !v.is_finite()) {
+                    *v = 0.0;
+                    replaced += 1;
+                }
+                self.hist.push_scan(k, x, &mut self.bits[k]);
+            }
+            unsafe { ptr::write_bytes(o, 0, tl) };
+            ins[k] = x.as_ptr();
+            dst[k] = o;
+        }
+        self.hist.advance(tl);
+        let silence = Silence { bits: &self.bits[..n], g0: 0 };
+        unsafe { self.st.render(&self.fir, &ins[..n], &dst[..n], tl, &silence, &self.hist, 0, self.now, TILE, None) };
+        self.now += tl as u64;
+        replaced
+    }
+}
+
+/// A device's EQ as one plugin instance runs it (built on the worker with
+/// every design, kept by the instance while `key` stays the same).
+pub struct EqRun {
+    /// The curves, the active type, the toggle, the rate and the channels.
+    pub key: u64,
+    /// The channels it changes.
+    pub chans: u64,
+    pub peq: Vec<PeqBlock>,
+    pub geq: Option<Box<Geq>>,
+    /// Samples it needs, started from silence, before it is exact (an edit's
+    /// new EQ fades in after them): its chains' settle-in, or its longest FIR.
+    pub ready_after: usize,
+    /// Its curves' warnings and what it plays, for the status.
+    pub warnings: Vec<String>,
+    pub describe: String,
+}
+
+impl EqRun {
+    /// Back to silence (a new start of the instance's signal). Not on the
+    /// audio thread: a GraphicEQ's engine state is rebuilt.
+    pub fn reset(&mut self) {
+        self.peq.iter_mut().for_each(PeqBlock::clear);
+        if let Some(g) = self.geq.as_mut() {
+            g.st = engine::State::new(&g.fir);
+            g.hist.restart();
+            g.now = engine::CLOCK_START;
+        }
+    }
+}
+
+/// The EQ of `cfg` (its active type's curves, read by `Config::load`) over
+/// the design's live outputs `live` at `rate`; None without one.
+pub fn build(cfg: &Config, rate: u32, live: u64) -> Option<Box<EqRun>> {
+    let kind = cfg.eq?;
+    if cfg.eq_text.is_empty() {
+        return None;
+    }
+    let r = rate as f64;
+    let mut warnings = Vec::new();
+    let mut per: Vec<(u8, eq::Curve)> = Vec::new();
+    for (pos, text) in &cfg.eq_text {
+        let curve = eq::parse(kind, text);
+        let name = if *pos == ALL { "all" } else { NAMES[*pos as usize] };
+        warnings.extend(curve.warnings.iter().map(|w| format!("eq {name}: {w}")));
+        if curve.is_empty() {
+            warnings.push(format!("eq {name}: nothing in it plays"));
+        } else if *pos == ALL {
+            per.extend((0..N_POS).filter(|&c| live >> c & 1 != 0).map(|c| (c as u8, curve.clone())));
+        } else if live >> *pos & 1 != 0 {
+            per.push((*pos, curve));
+        }
+    }
+    let (mut chans, mut ready_after, mut peq, mut geq) = (0u64, 0usize, Vec::new(), None);
+    match kind {
+        Kind::Parametric => {
+            let mut chains = Vec::new();
+            for (ch, c) in &per {
+                let mut secs = Vec::new();
+                for f in &c.filters {
+                    match eq::biquad(f, r) {
+                        Some(b) => secs.push(b),
+                        None => warnings.push(format!("eq {}: the filter at {} Hz is at or above half the rate ({rate} Hz): dropped", NAMES[*ch as usize], f.fc)),
+                    }
+                }
+                if !secs.is_empty() {
+                    ready_after = ready_after.max(settle_samples(&secs));
+                    chans |= 1 << ch;
+                    chains.push((*ch, secs));
+                }
+            }
+            peq = kernelize_peq(&chains);
+        }
+        Kind::Graphic if !per.is_empty() => {
+            let (mut pairs, mut chs, mut longest) = (Vec::new(), Vec::new(), 0);
+            for (ch, c) in &per {
+                let (h, dev) = graphic_fir(&c.points, r);
+                if dev > 0.1 {
+                    warnings.push(format!(
+                        "eq {}: plays within {dev:.2} dB of the curve (it needs more time than the engine's {} taps at {rate} Hz)",
+                        NAMES[*ch as usize],
+                        engine::MAX_TAPS
+                    ));
+                }
+                longest = longest.max(h.len());
+                pairs.push(Pair { input: chs.len(), output: chs.len(), taps: h });
+                chs.push(*ch);
+                chans |= 1 << ch;
+            }
+            let n = chs.len();
+            match Fir::new(pairs, Timing::ZeroLatency, crate::design::best_block(n, n, n, longest), TILE) {
+                Ok(fir) => {
+                    ready_after = longest;
+                    let st = engine::State::new(&fir);
+                    geq = Some(Box::new(Geq { fir, st, hist: History::new(n), ch: chs, x: vec![0.0; n * TILE], bits: vec![[0; GWORDS]; n], now: engine::CLOCK_START }));
+                }
+                Err(e) => {
+                    warnings.push(format!("eq: {e}"));
+                    chans = 0;
+                }
+            }
+        }
+        Kind::Graphic => {}
+    }
+    let mut key_bytes = format!("{}|{}|{rate}|{live:x}|", kind.name(), cfg.eq_all).into_bytes();
+    for (pos, text) in &cfg.eq_text {
+        key_bytes.push(*pos);
+        key_bytes.extend_from_slice(text.as_bytes());
+        key_bytes.push(0);
+    }
+    let names: Vec<&str> = (0..N_POS).filter(|&c| chans >> c & 1 != 0).map(|c| NAMES[c]).collect();
+    let describe = format!("{}{} {}", kind.name(), if cfg.eq_all { " (all)" } else { "" }, if names.is_empty() { "none".to_string() } else { names.join(",") });
+    Some(Box::new(EqRun { key: crate::hash::xxh64(&key_bytes), chans, peq, geq, ready_after, warnings, describe }))
+}
+
+/// One tile of `run`, in place on the device's channels; returns how many
+/// values it reset or replaced (not finite).
+pub unsafe fn eq_tile(run: &mut EqRun, outs: &[*mut f32], t: usize, tl: usize) -> u64 {
+    let mut replaced = 0;
+    for b in run.peq.iter_mut() {
+        replaced += unsafe { (b.f)(b, outs, t, tl) };
+    }
+    if let Some(g) = run.geq.as_mut() {
+        replaced += unsafe { g.tile(outs, t, tl) };
+    }
+    replaced
+}
+
+/// The EQ step of the output pass (per-speaker EQ, after the crossfade):
+/// the EQ playing, and an edit's new one (or turning it off) running on a
+/// copy of the same tile until it is ready, then a crossfade to it over
+/// `fade_len` samples. The weight of every sample is counted from the edit
+/// (`pos`), so it is the same in any call size.
+pub struct EqCall<'a> {
+    pub run: Option<&'a mut EqRun>,
+    pub next: Option<&'a mut EqRun>,
+    pub off: bool,
+    pub pos: &'a mut usize,
+    pub fade_len: usize,
+    /// N_POS x TILE: the tile before the EQ, for the new one.
+    pub scratch: &'a mut [f32],
+}
+
+/// See `EqCall`; returns how many values were reset or replaced.
+///
+/// # Safety
+/// `outs[c]` valid at `t` for `tl` samples for every channel either EQ names.
+#[inline(never)]
+pub unsafe fn eq_step(e: &mut EqCall, outs: &[*mut f32], t: usize, tl: usize) -> u64 {
+    if e.next.is_none() && !e.off {
+        return match e.run.as_deref_mut() {
+            Some(r) => unsafe { eq_tile(r, outs, t, tl) },
+            None => 0,
+        };
+    }
+    let union = e.run.as_ref().map_or(0, |r| r.chans) | e.next.as_ref().map_or(0, |n| n.chans);
+    let mut sp = [ptr::null_mut::<f32>(); N_POS];
+    for c in (0..N_POS).filter(|&c| union >> c & 1 != 0) {
+        sp[c] = e.scratch[c * TILE..].as_mut_ptr();
+        unsafe { ptr::copy_nonoverlapping(outs[c].add(t), sp[c], tl) };
+    }
+    let mut replaced = 0;
+    if let Some(r) = e.run.as_deref_mut() {
+        replaced += unsafe { eq_tile(r, outs, t, tl) };
+    }
+    let ready = e.next.as_ref().map_or(0, |n| n.ready_after);
+    if let Some(n) = e.next.as_deref_mut() {
+        replaced += unsafe { eq_tile(n, &sp, 0, tl) };
+    }
+    let (pos, len) = (*e.pos as isize - ready as isize, e.fade_len as f32);
+    if pos + tl as isize > 0 {
+        for c in (0..N_POS).filter(|&c| union >> c & 1 != 0) {
+            let (y, z) = unsafe { (std::slice::from_raw_parts_mut(outs[c].add(t), tl), std::slice::from_raw_parts(sp[c], tl)) };
+            for k in 0..tl {
+                let w = ((pos + k as isize + 1) as f32 / len).clamp(0.0, 1.0);
+                y[k] = y[k] * (1.0 - w) + z[k] * w;
+            }
+        }
+    }
+    *e.pos += tl;
+    replaced
+}
+
+/// The transition is over: the new EQ alone plays.
+pub fn eq_done(next: Option<&EqRun>, pos: usize, fade_len: usize) -> bool {
+    pos >= next.map_or(0, |n| n.ready_after) + fade_len
 }
 
 #[cfg(test)]

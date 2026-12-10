@@ -315,6 +315,8 @@ pub struct OutPass<'a> {
     /// and how many of their filters were reset (state not finite).
     pub bass: Option<Stage<'a>>,
     pub bass_old: Option<Stage<'a>>,
+    /// Per-speaker EQ, after the crossfade (None without one).
+    pub eq: Option<crate::eqk::EqCall<'a>>,
     pub replaced: u64,
 }
 
@@ -563,6 +565,9 @@ unsafe fn out_tile<const N_OUT: usize, const SD: bool, const FADE: bool, const S
                 yy[k] = yy[k] * w[k] + xx[k] * (1.0 - w[k]);
             }
         }
+    }
+    if let Some(e) = p.eq.as_mut() {
+        p.replaced += unsafe { crate::eqk::eq_step(e, p.outs, t, tl) };
     }
     if HR == HR_STEADY {
         let g = p.hr.gain;
@@ -1168,7 +1173,7 @@ mod tests {
             let pb: Vec<*mut f32> = ob.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let pob: Vec<*mut f32> = olb.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let f = out_fn(n_live, sd, fade, sdo, mode);
-            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, fade_lead: 0, hr: &mut hr_b, lim: &mut lim_b, n_lim: live.len(), lim_bass: &mut Limiter::new(48000.0), bass: None, bass_old: None, replaced: 0 };
+            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, fade_lead: 0, hr: &mut hr_b, lim: &mut lim_b, n_lim: live.len(), lim_bass: &mut Limiter::new(48000.0), bass: None, bass_old: None, eq: None, replaced: 0 };
             unsafe { f(&mut p) };
             for o in 0..N_POS {
                 for k in 0..len {

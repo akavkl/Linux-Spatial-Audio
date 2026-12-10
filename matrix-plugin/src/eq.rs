@@ -343,6 +343,7 @@ pub fn graphic_db(points: &[(f64, f64)], f: f64) -> f64 {
 }
 
 /// The gain of a biquad at `f`.
+#[allow(dead_code)] // the GUI's plot (control) and the tests
 pub fn biquad_db(c: &[f64; 5], f: f64, rate: f64) -> f64 {
     let w = 2.0 * PI * f / rate;
     let (s1, c1) = w.sin_cos();
@@ -354,6 +355,7 @@ pub fn biquad_db(c: &[f64; 5], f: f64, rate: f64) -> f64 {
 
 /// The curve's gain at `f` (a GraphicEQ's interpolation; a ParametricEQ's
 /// filters at `rate`, those at or above rate / 2 left out).
+#[allow(dead_code)] // the GUI's plot (control) and the tests
 pub fn response_db(c: &Curve, f: f64, rate: f64) -> f64 {
     match c.kind {
         Kind::Graphic => graphic_db(&c.points, f),

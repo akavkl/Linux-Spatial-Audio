@@ -194,8 +194,10 @@ const LAYOUTS: [&str; 5] = ["FL,FR", "FL,FR,FC,LFE,SL,SR", "FL,FR,FC,LFE,RL,RR,S
 /// distances and levels set, without virtual speakers on any layout (the
 /// gain path grouped by delay) and with them (delayed crosstalk filters);
 /// bass management (crossovers) with distances, without and with virtual
-/// speakers.
-const VARIANTS: usize = 12;
+/// speakers; per-speaker EQ, a ParametricEQ per channel with distances and a
+/// GraphicEQ on all channels (consecutive configurations switch it on, change
+/// its type and turn it off: an edit's transition each time).
+const VARIANTS: usize = 14;
 
 fn write_settings(dir: &std::path::Path, variant: usize) {
     let fir = dir.join("fir.txt");
@@ -231,6 +233,14 @@ fn write_settings(dir: &std::path::Path, variant: usize) {
         // bass dropped); bus rows into LFE by delay group (5.1 and 7.1)
         10 if kemar => format!("mode = speakers\n{DISTANCES}crossover = FL:100, FR:100\n"),
         11 => format!("mode = speakers\nvirtual = none\n{DISTANCES}{CROSSOVERS}"),
+        12 => {
+            curves(dir);
+            format!("mode = speakers\nvirtual = none\n{DISTANCES}eq = parametric\n")
+        }
+        13 => {
+            curves(dir);
+            "mode = passthrough\n[device \"test\"]\neq = graphic\neq_all = on\n".to_string()
+        }
         _ => "mode = passthrough\n".to_string(),
     };
     std::fs::write(dir.join("settings.ini"), format!("[global]\n{extra}")).unwrap();
@@ -238,6 +248,25 @@ fn write_settings(dir: &std::path::Path, variant: usize) {
 
 /// Three distances (three delay groups where the layout has the speakers) and a level.
 const DISTANCES: &str = "[device \"test\"]\ndistances = FL:1.5, FR:3, FC:2\nlevels = SL:-3\n";
+/// The curve files of device "test" (per-speaker EQ): ParametricEQ per
+/// channel and for all, GraphicEQ for all.
+fn curves(dir: &std::path::Path) {
+    let base = dir.join("eq").join("test");
+    if base.exists() {
+        return;
+    }
+    let peq = "Preamp: -4 dB\nFilter 1: ON LSC Fc 105 Hz Gain 3 dB Q 0.7\nFilter 2: ON PK Fc 900 Hz Gain -2 dB Q 1.4\nFilter 3: ON HSC Fc 9000 Hz Gain 2 dB Q 0.7\n";
+    for name in ["FL", "FR", "LFE", "SL", "all"] {
+        let p = base.join("parametric").join(format!("{name}.txt"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, peq).unwrap();
+    }
+    let geq: Vec<String> = (0..127).map(|k| format!("{} {:.1}", (20.0 * 1.0563f64.powi(k)).round(), 4.0 / (1.0 + (20.0 * 1.0563f64.powi(k) / 90.0).powi(2)))).collect();
+    let p = base.join("graphic").join("all.txt");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, format!("GraphicEQ: {}\n", geq.join("; "))).unwrap();
+}
+
 /// Every speaker of 7.1 small (in a device section, after DISTANCES).
 const CROSSOVERS: &str = "crossover = FL:80, FR:80, FC:80, SL:80, SR:80, RL:80, RR:100\n";
 

@@ -1,0 +1,358 @@
+//! Per-speaker EQ through the plugin's C interface (v3 item 9). The EQ runs
+//! last before the headroom and the limiters, once per plugin, so with the
+//! headroom off and quiet signals every case checks one rule: the output with
+//! EQ is the curve applied to the same run's output without it. One test:
+//! the configuration files are process-wide.
+
+use std::f64::consts::PI;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use master_ambisonics::{ffi, ladspa_descriptor};
+
+const N_POS: usize = 35;
+const RATE: u32 = 48000;
+const FL: usize = 0;
+const FR: usize = 1;
+const LFE: usize = 3;
+const SL: usize = 4;
+const SERIAL: usize = 2 * N_POS;
+const APPLIED: usize = 2 * N_POS + 1;
+const MAX_CALL: usize = 8192;
+const NAMES: [&str; 8] = ["FL", "FR", "FC", "LFE", "SL", "SR", "RL", "RR"];
+
+fn dir() -> PathBuf {
+    std::env::temp_dir().join(format!("spatial-audio-eq-{}", std::process::id()))
+}
+
+/// The curve files of device "d" (`eq/d/<type>/<NAME>.txt` beside settings.ini).
+fn curves(kind: &str, files: &[(&str, &str)]) {
+    let base = dir().join("eq").join("d");
+    let _ = std::fs::remove_dir_all(&base);
+    for (name, text) in files {
+        let p = base.join(kind).join(format!("{name}.txt"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+}
+
+/// Settings first, then the serial; the headroom off (the EQ is checked alone).
+fn configure(serial: u32, positions: &str, settings: &str) {
+    let d = dir();
+    std::fs::write(d.join("settings.ini"), format!("[global]\ntest_no_headroom = 1\n[device \"d\"]\n{settings}")).unwrap();
+    std::fs::write(d.join("active"), format!("[spatial-audio-active]\nserial={serial}\ndevice=d\npositions={positions}\ntype=speakers\n")).unwrap();
+}
+
+struct Master {
+    desc: &'static ffi::Descriptor,
+    h: ffi::Handle,
+    ports: Vec<Vec<f32>>,
+    out: Vec<Vec<f32>>,
+}
+
+impl Master {
+    fn new(serial: u32) -> Master {
+        let desc = unsafe { &*ladspa_descriptor(0) };
+        let mut ports: Vec<Vec<f32>> = (0..desc.port_count).map(|_| vec![0.0f32; MAX_CALL]).collect();
+        let h = unsafe { (desc.instantiate.unwrap())(desc, RATE as _) };
+        assert!(!h.is_null());
+        ports[SERIAL][0] = serial as f32;
+        for (p, buf) in ports.iter_mut().enumerate() {
+            unsafe { (desc.connect_port.unwrap())(h, p as _, buf.as_mut_ptr()) };
+        }
+        unsafe { (desc.activate.unwrap())(h) };
+        let m = Master { desc, h, ports, out: vec![Vec::new(); N_POS] };
+        let t = Instant::now();
+        while m.ports[APPLIED][0] != serial as f32 || !status().contains(&format!("serial={serial}\n")) {
+            unsafe { (m.desc.run.unwrap())(m.h, 64) };
+            assert!(t.elapsed() < Duration::from_secs(120), "serial {serial} never applied:\n{}", status());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for _ in 0..RATE as usize / 1024 {
+            unsafe { (m.desc.run.unwrap())(m.h, 1024) };
+        }
+        m
+    }
+
+    fn call(&mut self, input: &[(usize, &[f32])], at: usize, len: usize) {
+        for &(p, x) in input {
+            self.ports[p][..len].copy_from_slice(&x[at..at + len]);
+        }
+        unsafe { (self.desc.run.unwrap())(self.h, len as _) };
+        for (o, v) in self.out.iter_mut().enumerate() {
+            v.extend_from_slice(&self.ports[N_POS + o][..len]);
+        }
+    }
+
+    /// Plays `input` in calls of `call`; at `switch` (a sample count, a
+    /// multiple of `call`) `change` writes the new configuration, then after
+    /// one more call the test waits, making no calls, until the worker has
+    /// published the new serial: the switch falls on the same call in every run.
+    fn play(mut self, input: &[(usize, &[f32])], call: usize, switch: Option<(usize, &dyn Fn())>) -> Vec<Vec<f32>> {
+        let n = input[0].1.len();
+        let mut at = 0;
+        while at < n {
+            let len = call.min(n - at);
+            if let Some((s, change)) = switch
+                && at == s
+            {
+                change();
+                self.ports[SERIAL][0] = 2.0;
+                self.call(input, at, len);
+                at += len;
+                let t = Instant::now();
+                while !status().contains("serial=2\n") {
+                    assert!(t.elapsed() < Duration::from_secs(60), "serial 2 never built");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            self.call(input, at, len);
+            at += len;
+        }
+        std::mem::take(&mut self.out)
+    }
+}
+
+impl Drop for Master {
+    fn drop(&mut self) {
+        unsafe { (self.desc.cleanup.unwrap())(self.h) };
+    }
+}
+
+fn status() -> String {
+    std::fs::read_to_string(dir().join("spatial-audio").join("master.status")).unwrap_or_default()
+}
+
+/// The Master's outputs for `input` with these settings and curves.
+fn render(positions: &str, settings: &str, input: &[(usize, &[f32])], call: usize) -> Vec<Vec<f32>> {
+    configure(1, positions, settings);
+    Master::new(1).play(input, call, None)
+}
+
+/// RBJ's peaking filter (the cookbook), independent of the plugin's code.
+fn peaking(fc: f64, gain_db: f64, q: f64) -> [f64; 5] {
+    let w0 = 2.0 * PI * fc / RATE as f64;
+    let (sn, cs) = w0.sin_cos();
+    let (a, alpha) = (10f64.powf(gain_db / 40.0), sn / (2.0 * q));
+    let a0 = 1.0 + alpha / a;
+    [(1.0 + alpha * a) / a0, -2.0 * cs / a0, (1.0 - alpha * a) / a0, -2.0 * cs / a0, (1.0 - alpha / a) / a0]
+}
+
+fn apply(chain: &[[f64; 5]], x: &[f32]) -> Vec<f64> {
+    let mut z = vec![[0.0f64; 2]; chain.len()];
+    x.iter()
+        .map(|&v| {
+            let mut v = v as f64;
+            for (c, z) in chain.iter().zip(z.iter_mut()) {
+                let y = c[0] * v + z[0];
+                z[0] = c[1] * v - c[3] * y + z[1];
+                z[1] = c[2] * v - c[4] * y;
+                v = y;
+            }
+            v
+        })
+        .collect()
+}
+
+fn worst(got: &[f32], want: &[f64]) -> (f64, usize) {
+    got.iter().zip(want).enumerate().map(|(k, (&g, &w))| ((g as f64 - w).abs(), k)).fold((0.0, 0), |m, v| if v.0 > m.0 { v } else { m })
+}
+
+fn noise(n: usize, seed: u32) -> Vec<f32> {
+    let mut walk = 0.0f32;
+    (0..n as u32)
+        .map(|k| {
+            let r = ((k ^ seed).wrapping_mul(2654435761) >> 8) as f32 / 16777216.0 - 0.5;
+            walk = 0.995 * walk + 0.05 * r;
+            0.05 * r + 0.3 * walk
+        })
+        .collect()
+}
+
+const PK_FL: &str = "Filter 1: ON PK Fc 1000 Hz Gain 6 dB Q 1.0\nFilter 2: ON PK Fc 80 Hz Gain -4 dB Q 2.0\n";
+const PK_SL: &str = "Preamp: -3 dB\nFilter 1: ON PK Fc 300 Hz Gain 4 dB Q 0.7\n";
+
+fn a_parametric_curve_per_channel_plays() {
+    let x = noise(24000, 1);
+    let input = [(FL, &x[..]), (SL, &x[..]), (FR, &x[..])];
+    let plain = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\n", &input, 1024);
+    curves("parametric", &[("FL", PK_FL), ("SL", PK_SL)]);
+    let eq = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = parametric\n", &input, 1024);
+    for (o, chain) in [(FL, vec![peaking(1000.0, 6.0, 1.0), peaking(80.0, -4.0, 2.0)]), (SL, vec![peaking(300.0, 4.0, 0.7)])] {
+        let (e, k) = worst(&eq[o], &apply(&chain, &plain[o]));
+        assert!(e < 1e-5, "output {o}: off by {e} at sample {k}");
+    }
+    assert!(eq[FR] == plain[FR], "a channel without a curve plays as before");
+    assert!(status().contains("eq=parametric"), "the status:\n{}", status());
+}
+
+fn the_all_channels_toggle_plays_one_curve_everywhere() {
+    let x = noise(12000, 2);
+    let input: Vec<(usize, &[f32])> = [FL, FR, LFE, SL].iter().map(|&o| (o, &x[..])).collect();
+    let plain = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\n", &input, 1024);
+    curves("parametric", &[("all", PK_SL), ("FL", PK_FL)]);
+    let eq = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = parametric\neq_all = on\n", &input, 1024);
+    for o in [FL, FR, LFE, SL] {
+        let (e, k) = worst(&eq[o], &apply(&[peaking(300.0, 4.0, 0.7)], &plain[o]));
+        assert!(e < 1e-5, "{}: off by {e} at sample {k}", NAMES[o]);
+    }
+}
+
+fn headphones_ears_get_their_own_curve() {
+    // HRTF tables: optimised builds only (unoptimised they take minutes), as no_alloc.rs.
+    if cfg!(debug_assertions) || !std::path::Path::new("/usr/share/libmysofa/default.sofa").exists() {
+        return;
+    }
+    let x = noise(24000, 3);
+    let input = [(FL, &x[..]), (SL, &x[..])];
+    let plain = render("FL,FR", "mode = headphones\n", &input, 1024);
+    curves("parametric", &[("FL", PK_FL), ("FR", PK_SL)]);
+    let eq = render("FL,FR", "mode = headphones\neq = parametric\n", &input, 1024);
+    let (e, k) = worst(&eq[FL], &apply(&[peaking(1000.0, 6.0, 1.0), peaking(80.0, -4.0, 2.0)], &plain[FL]));
+    assert!(e < 1e-5, "the left ear: off by {e} at sample {k}");
+    let (e, k) = worst(&eq[FR], &apply(&[peaking(300.0, 4.0, 0.7)], &plain[FR]));
+    assert!(e < 1e-5, "the right ear: off by {e} at sample {k}");
+}
+
+/// AutoEQ-like: a bass shelf and a presence dip at AutoEQ's frequencies.
+fn graphic_line() -> (String, Vec<(f64, f64)>) {
+    let pts: Vec<(f64, f64)> = (0..127)
+        .map(|k| {
+            let f = (20.0 * 1.0563f64.powi(k)).round();
+            let g = 5.0 / (1.0 + (f / 90.0).powi(2)) - 3.5 * (-((f / 3000.0).ln() / 0.35).powi(2)).exp();
+            (f, (g * 10.0).round() / 10.0)
+        })
+        .collect();
+    (format!("GraphicEQ: {}\n", pts.iter().map(|(f, g)| format!("{f} {g}")).collect::<Vec<_>>().join("; ")), pts)
+}
+
+fn interpolate(p: &[(f64, f64)], f: f64) -> f64 {
+    if f <= p[0].0 {
+        return p[0].1;
+    }
+    let i = p.iter().position(|q| q.0 > f).unwrap_or(p.len());
+    if i == p.len() {
+        return p[p.len() - 1].1;
+    }
+    let (a, b) = (p[i - 1], p[i]);
+    a.1 + (f / a.0).ln() / (b.0 / a.0).ln() * (b.1 - a.1)
+}
+
+fn a_graphic_curve_plays_within_0_1_db() {
+    let (line, pts) = graphic_line();
+    curves("graphic", &[("FL", &line)]);
+    let mut x = vec![0.0f32; RATE as usize];
+    x[0] = 0.5;
+    let out = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = graphic\n", &[(FL, &x)], 1024);
+    let h: Vec<f64> = out[FL].iter().map(|&v| v as f64 / 0.5).collect();
+    assert!(h[0].abs() > 0.1, "the EQ adds no latency: the response starts at sample 0 ({})", h[0]);
+    for f in [25.0, 60.0, 200.0, 1000.0, 3000.0, 12000.0] {
+        let w = 2.0 * PI * f / RATE as f64;
+        let (re, im) = h.iter().enumerate().fold((0.0, 0.0), |(re, im), (k, &v)| (re + v * (w * k as f64).cos(), im - v * (w * k as f64).sin()));
+        let got = 10.0 * (re * re + im * im).log10();
+        assert!((got - interpolate(&pts, f)).abs() < 0.1, "{f} Hz: {got} dB against {}", interpolate(&pts, f));
+    }
+}
+
+fn a_design_change_keeps_the_eq() {
+    let x = noise(48000, 4);
+    let input = [(FL, &x[..])];
+    let before = "mode = speakers\nvirtual = none\n";
+    let after = "mode = speakers\nvirtual = none\ndistances = FL:2, FR:3\n";
+    configure(1, "FL,FR,FC,LFE,SL,SR,RL,RR", before);
+    let plain = Master::new(1).play(&input, 512, Some((12288, &|| configure(2, "FL,FR,FC,LFE,SL,SR,RL,RR", after))));
+    curves("parametric", &[("FL", PK_FL)]);
+    let eq_on = |s: &str| format!("{s}eq = parametric\n");
+    configure(1, "FL,FR,FC,LFE,SL,SR,RL,RR", &eq_on(before));
+    let eq = Master::new(1).play(&input, 512, Some((12288, &|| configure(2, "FL,FR,FC,LFE,SL,SR,RL,RR", &eq_on(after)))));
+    let (e, k) = worst(&eq[FL], &apply(&[peaking(1000.0, 6.0, 1.0), peaking(80.0, -4.0, 2.0)], &plain[FL]));
+    assert!(e < 1e-5, "the EQ runs on through the design's crossfade: off by {e} at sample {k}");
+}
+
+fn an_eq_edit_crossfades_old_to_new() {
+    let x = noise(48000, 5);
+    let input = [(FL, &x[..])];
+    let plain = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\n", &input, 512);
+    curves("parametric", &[("FL", PK_FL)]);
+    configure(1, "FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = parametric\n");
+    let edit = || {
+        curves("parametric", &[("FL", PK_SL)]);
+        configure(2, "FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = parametric\n");
+    };
+    let out = Master::new(1).play(&input, 512, Some((12288, &edit)));
+    let old = apply(&[peaking(1000.0, 6.0, 1.0), peaking(80.0, -4.0, 2.0)], &plain[FL]);
+    let new = apply(&[peaking(300.0, 4.0, 0.7)], &plain[FL]);
+    // Where the fade starts: the first sample visibly off the old EQ is at or
+    // after it (a weight of 1/960 can hide a small difference), so the start
+    // is the one, of the 64 samples up to there, that explains the output.
+    let seen = (12288..x.len()).find(|&k| (out[FL][k] as f64 - old[k]).abs() > 1e-5).expect("the new EQ fades in");
+    assert!(seen < x.len() - 2000, "fades in after the switch at 12288 (seen from {seen})");
+    let blend = |fade: usize, k: usize| {
+        let w = if k + 1 < fade { 0.0 } else { (((k + 1 - fade) as f32) / 960.0).min(1.0) as f64 };
+        (1.0 - w) * old[k] + w * new[k]
+    };
+    let err = |fade: usize| (0..x.len()).map(|k| (out[FL][k] as f64 - blend(fade, k)).abs()).fold(0.0, f64::max);
+    let fade = (seen - 64..=seen).min_by(|&a, &b| err(a).total_cmp(&err(b))).unwrap();
+    for k in 0..x.len() {
+        let want = blend(fade, k);
+        assert!((out[FL][k] as f64 - want).abs() < 1e-5, "sample {k} (fading from {fade}): {} against {want}", out[FL][k]);
+    }
+    assert!(fade > 12288 + 512, "the new EQ became ready before it faded in (from {fade})");
+}
+
+fn exact_in_any_call_size() {
+    let x = noise(20000, 6);
+    let (line, _) = graphic_line();
+    curves("graphic", &[("FL", &line), ("SL", &line)]);
+    let input = [(FL, &x[..]), (SL, &x[..])];
+    let reference = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = graphic\n", &input, 1024);
+    // A convolution is exact in any call size, but its rounding follows the
+    // engine's block sizes (as the design filters'): equal to rounding.
+    for call in [1, 63, 64, 1000, 8192] {
+        let out = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = graphic\n", &input, call);
+        for o in [FL, SL] {
+            let r: Vec<f64> = reference[o].iter().map(|&v| v as f64).collect();
+            let (e, k) = worst(&out[o], &r);
+            assert!(e < 1e-6, "GraphicEQ, calls of {call}, output {o}: off by {e} at sample {k}");
+        }
+    }
+    curves("parametric", &[("FL", PK_FL), ("SL", PK_SL)]);
+    let reference = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = parametric\n", &input, 1024);
+    for call in [1, 63, 1000] {
+        let out = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = parametric\n", &input, call);
+        assert!(out[FL] == reference[FL] && out[SL] == reference[SL], "ParametricEQ, calls of {call}");
+    }
+}
+
+fn nothing_set_is_as_before() {
+    let x = noise(12000, 7);
+    curves("parametric", &[("FL", PK_FL)]);
+    let out = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\n", &[(FL, &x)], 1000);
+    assert!(out[FL] == x, "curve files without `eq` change nothing");
+    let out = render("FL,FR,FC,LFE,SL,SR,RL,RR", "mode = passthrough\neq = off\n", &[(FL, &x)], 1000);
+    assert!(out[FL] == x, "`eq = off` changes nothing");
+}
+
+#[test]
+fn per_speaker_eq() {
+    let d = dir();
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("cache")).unwrap();
+    unsafe {
+        std::env::set_var("SPATIAL_AUDIO_CONFIG", d.join("active"));
+        std::env::set_var("SPATIAL_AUDIO_SETTINGS", d.join("settings.ini"));
+        std::env::set_var("XDG_RUNTIME_DIR", &d);
+        std::env::set_var("SPATIAL_AUDIO_CACHE", d.join("cache"));
+    }
+    nothing_set_is_as_before();
+    a_parametric_curve_per_channel_plays();
+    the_all_channels_toggle_plays_one_curve_everywhere();
+    a_graphic_curve_plays_within_0_1_db();
+    exact_in_any_call_size();
+    a_design_change_keeps_the_eq();
+    an_eq_edit_crossfades_old_to_new();
+    headphones_ears_get_their_own_curve();
+    let _ = std::fs::remove_dir_all(&d);
+}

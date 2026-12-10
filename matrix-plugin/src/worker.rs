@@ -98,6 +98,10 @@ pub struct RenderSet {
     /// an output port) and bass management's stage (None without one).
     pub bus: Vec<f32>,
     pub stage: Option<crate::fused::BassState>,
+    /// The device's per-speaker EQ for this design (`attach_eq`): the
+    /// instance takes it to play, or keeps the one playing when it is the
+    /// same; a copy left here is freed with the set.
+    pub eq: Option<Box<crate::eqk::EqRun>>,
 }
 
 impl RenderSet {
@@ -171,6 +175,7 @@ impl RenderSet {
             groups,
             idle_out: (0..N_POS).filter(|o| !is_live(o)).map(|o| o as u8).collect(),
             stage: bass.map(crate::fused::BassState::new),
+            eq: None,
             gains,
             live,
             bus,
@@ -186,6 +191,27 @@ impl RenderSet {
             feed_key: None,
             mix_scratch: std::cell::RefCell::new(mix),
         }))
+    }
+}
+
+/// Builds the device's per-speaker EQ into `set` (over its design's live
+/// outputs); returns its status lines: what plays, and the curves' warnings.
+pub fn attach_eq(set: *mut RenderSet, cfg: &Config, rate: u32) -> String {
+    let s = unsafe { &mut *set };
+    s.eq = crate::eqk::build(cfg, rate, s.design.live);
+    s.eq.as_ref().map_or(String::new(), |e| {
+        let mut out = format!("eq={}\n", e.describe);
+        for w in &e.warnings {
+            out += &format!("warning={w}\n");
+        }
+        out
+    })
+}
+
+/// Frees an EQ the instance is done with. Never called on the audio thread.
+pub fn free_eq(p: *mut crate::eqk::EqRun) {
+    if !p.is_null() {
+        drop(unsafe { Box::from_raw(p) });
     }
 }
 
@@ -205,6 +231,8 @@ pub struct Shared {
     pub rate: u32,
     pub pending: AtomicPtr<RenderSet>,
     pub retired: AtomicPtr<RenderSet>,
+    /// A per-speaker EQ done with (replaced by an edit), for the worker to free.
+    pub retired_eq: AtomicPtr<crate::eqk::EqRun>,
     /// Latest `Serial` control value seen by `run()`.
     pub requested: AtomicU32,
     /// The latency `activate()` last wrote to the `latency` port (u32::MAX: none yet).
@@ -231,6 +259,7 @@ impl Shared {
             rate,
             pending: AtomicPtr::new(ptr::null_mut()),
             retired: AtomicPtr::new(ptr::null_mut()),
+            retired_eq: AtomicPtr::new(ptr::null_mut()),
             requested: AtomicU32::new(serial),
             reported_latency: AtomicU32::new(u32::MAX),
             extra_latency: 0,
@@ -327,7 +356,7 @@ pub fn fallback(kind: Kind, cfg: &Config, rate: u32, e: &str, allow_slow: bool) 
     build(kind, &stereo_fallback(), rate, allow_slow).ok().map(|d| (d, format!("{e}; rendering the stereo fallback")))
 }
 
-pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Option<String>) -> std::io::Result<JoinHandle<()>> {
+pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Option<String>, eq_lines: String) -> std::io::Result<JoinHandle<()>> {
     // What the status file shows now (written by `instantiate`), read here and
     // not in the thread: PipeWire may call `activate` before the new thread
     // first runs, and the worker must still see that as a change.
@@ -355,6 +384,8 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
         };
         let mut pb = Prebuild::plan(&shared, &shown.0, &shown.1);
         let mut pb_waiting = false;
+        // The per-speaker EQ's status lines of the set published last.
+        let mut eq_lines = eq_lines;
         loop {
             if !pending && (pb.todo.is_empty() || pb_waiting) {
                 thread::park_timeout(Duration::from_secs(1));
@@ -363,6 +394,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                 break;
             }
             unsafe { free(shared.retired.swap(ptr::null_mut(), Ordering::AcqRel)) };
+            free_eq(shared.retired_eq.swap(ptr::null_mut(), Ordering::AcqRel));
             let reported = shared.reported_latency.load(Ordering::Acquire);
             let headroom = shared.headroom_centi_db.load(Ordering::Relaxed);
             let replaced = shared.replaced.load(Ordering::Relaxed);
@@ -370,7 +402,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                 shown_latency = reported;
                 shown_headroom = headroom;
                 shown_replaced = replaced;
-                rewrite(&shown, &shown_error, &rejected, &pb.lines());
+                rewrite(&shown, &shown_error, &rejected, &format!("{}{eq_lines}", pb.lines()));
             }
             let serial = shared.requested.load(Ordering::Acquire);
             let stamps = config::stamps_for(&shown.0.device);
@@ -389,8 +421,9 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                 match build(shared.kind, &cfg, shared.rate, true) {
                     Ok(d) => {
                         pb = Prebuild::plan(&shared, &cfg, &d);
-                        write_status(&shared, &cfg, Some(&d), None, &pb.lines());
                         let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
+                        eq_lines = attach_eq(set, &cfg, shared.rate);
+                        write_status(&shared, &cfg, Some(&d), None, &format!("{}{eq_lines}", pb.lines()));
                         unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
                         shown = (cfg, d);
                         shown_error = None;
@@ -404,8 +437,9 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                     Err(e) if shown.1.pending || shown_error.is_some() => match fallback(shared.kind, &cfg, shared.rate, &e, true) {
                         Some((d, fe)) => {
                             pb = Prebuild::plan(&shared, &cfg, &d);
-                            write_status(&shared, &cfg, Some(&d), Some(&fe), &pb.lines());
                             let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
+                            eq_lines = attach_eq(set, &cfg, shared.rate);
+                            write_status(&shared, &cfg, Some(&d), Some(&fe), &format!("{}{eq_lines}", pb.lines()));
                             unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
                             shown = (cfg, d);
                             shown_error = Some(fe);
@@ -450,7 +484,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                     pb.failed.push(format!("{rate} Hz: {e}"));
                 }
             }
-            rewrite(&shown, &shown_error, &rejected, &pb.lines());
+            rewrite(&shown, &shown_error, &rejected, &format!("{}{eq_lines}", pb.lines()));
         }
     })
 }
