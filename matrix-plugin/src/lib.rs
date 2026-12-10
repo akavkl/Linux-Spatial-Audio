@@ -69,6 +69,9 @@ const DROP_S: f32 = 0.005;
 /// delayed gain-path inputs).
 pub(crate) const CHUNK: usize = 1024;
 
+/// Rows of a gain plan: the 35 outputs, then at most BUS_MAX bass bus rows.
+pub(crate) const OUT_ROWS: usize = N_POS + design::BUS_MAX;
+
 /// `master_objects`: distance between two channels of the encoded scene, one
 /// cache line more than MAX_N, so a tile of every channel falls in a different
 /// cache set when the gain kernel mixes them (at exactly MAX_N, a power of
@@ -268,6 +271,9 @@ struct Instance {
     clock: u64,
     fade_pos: usize,
     fade_len: usize,
+    /// The fade's first samples, in which the new set only settles its bass
+    /// stage (`BassState::settle`) while the old one still plays alone.
+    fade_lead: usize,
     /// The old set's outputs during a fade: N_POS x CHUNK.
     scratch: Vec<f32>,
     /// Gain-path inputs read `gain_delay` samples late: n_in x CHUNK.
@@ -359,6 +365,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         clock: engine::CLOCK_START,
         fade_pos: 0,
         fade_len: ((FADE_S * rate) as usize).max(1),
+        fade_lead: 0,
         scratch: vec![0.0; N_POS * CHUNK],
         delayed: vec![0.0; n_in * CHUNK],
         hist: History::new(n_in),
@@ -426,10 +433,14 @@ fn start_over(s: &mut Instance) {
     unsafe { worker::free(s.fading) };
     s.fading = ptr::null_mut();
     s.fade_pos = 0;
+    s.fade_lead = 0;
     for set in [s.current, s.preparing] {
         if let Some(set) = unsafe { set.as_mut() } {
             set.fir = set.design.fir.as_ref().map(engine::State::new);
             set.ready = set.fir.is_none() && set.max_delay <= set.design.gain_delay;
+            if let Some(b) = set.stage.as_mut() {
+                b.reset();
+            }
         }
     }
     s.quiet = [u32::MAX; 64];
@@ -486,7 +497,7 @@ unsafe fn render(tile: kernel::TileFn, plan: &Plan, ins: &[*const f32], outs: &[
 
 fn rebuild_plan(set: &mut RenderSet, n_in: usize, active: u64) {
     if set.plan_key != Some(active) {
-        set.plan.rebuild(&set.design.gains, n_in, active, set.design.live);
+        set.plan.rebuild(&set.gains, n_in, active, set.live);
         set.plan_key = Some(active);
     }
 }
@@ -552,7 +563,7 @@ const DELAY_GROUPED: u8 = 2;
 /// As `render_set`.
 #[inline(always)]
 unsafe fn render_groups<const N_IN: usize>(c: &mut SetCall, set: &mut RenderSet) {
-    let RenderSet { design, groups, idle_out, .. } = set;
+    let RenderSet { gains, groups, idle_out, .. } = set;
     let len = c.len;
     let n_t = len.div_ceil(TILE);
     // Where a tile's inputs come from: the history's rings, or the rows of `delayed`.
@@ -568,7 +579,7 @@ unsafe fn render_groups<const N_IN: usize>(c: &mut SetCall, set: &mut RenderSet)
     }
     // Per group: where its window starts in the rings (NONE: nothing to render in the rounds).
     const NONE: usize = usize::MAX;
-    let mut start = [NONE; N_POS];
+    let mut start = [NONE; OUT_ROWS];
     for (g, s) in groups.iter_mut().zip(&mut start) {
         let back = c.after + g.delay;
         let mut act = 0u64;
@@ -581,7 +592,7 @@ unsafe fn render_groups<const N_IN: usize>(c: &mut SetCall, set: &mut RenderSet)
             }
         }
         if g.plan_key != Some(act) {
-            g.plan.rebuild_within(&design.gains, N_IN, act, g.outs);
+            g.plan.rebuild_within(gains, N_IN, act, g.outs);
             g.plan_key = Some(act);
         }
         unsafe { kernel::clear_dead(c.outs, &g.plan, len) };
@@ -861,6 +872,8 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         s.current = s.preparing;
         s.preparing = ptr::null_mut();
         s.fade_pos = 0;
+        // Its bass stage starts from silence: it settles before the set fades in.
+        s.fade_lead = unsafe { (*s.current).stage.as_ref() }.map_or(0, |b| b.settle);
     }
 
     if let Some(o) = s.objects.as_mut() {
@@ -941,7 +954,10 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
             active
         };
         if s.headroom {
-            update_headroom(s, &cur.design, n_in, &live[..n_live]);
+            // While a new set settles its bass stage, the old one plays alone.
+            let playing = if !s.fading.is_null() && s.fade_pos < s.fade_lead { s.fading } else { s.current };
+            let d = unsafe { &(*playing).design };
+            update_headroom(s, playing as usize, d, n_in, &live[..n_live]);
         }
         let mut t = 0;
         while t < sub {
@@ -949,18 +965,23 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
             let after = sub - t - len;
             let at = done + t; // in the plugin's buffers
             let mut ins_at = [ptr::null::<f32>(); 64];
-            let mut outs_at = [ptr::null_mut::<f32>(); N_POS];
+            // The outputs, then the current set's bass bus rows.
+            let mut outs_at = [ptr::null_mut::<f32>(); OUT_ROWS];
             for i in 0..n_in {
                 ins_at[i] = unsafe { ins_sub[i].add(t) };
             }
             for o in 0..N_POS {
                 outs_at[o] = unsafe { s.outs[o].add(at) };
             }
+            let n_cur = N_POS + cur.rows();
+            for r in 0..cur.rows() {
+                outs_at[N_POS + r] = unsafe { cur.bus.as_mut_ptr().add(r * CHUNK) };
+            }
             let now = s.clock + at as u64;
             let mut call = SetCall {
                 tile: s.tile,
                 ins: &ins_at[..n_in],
-                outs: &outs_at,
+                outs: &outs_at[..n_cur],
                 len,
                 after,
                 active,
@@ -973,15 +994,20 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                 donor: None,
             };
             // The old set first: the new one reuses its spectra of shared inputs.
-            let mut old_at = [ptr::null_mut::<f32>(); N_POS];
+            let mut old_at = [ptr::null_mut::<f32>(); OUT_ROWS];
+            let mut n_old = N_POS;
             if let Some(render_old) = render_old {
                 let old = unsafe { &mut *s.fading };
-                for (o, p) in old_at.iter_mut().enumerate() {
+                for (o, p) in old_at.iter_mut().take(N_POS).enumerate() {
                     *p = unsafe { s.scratch.as_mut_ptr().add(o * CHUNK) };
                 }
-                call.outs = &old_at;
+                n_old += old.rows();
+                for r in 0..old.rows() {
+                    old_at[N_POS + r] = unsafe { old.bus.as_mut_ptr().add(r * CHUNK) };
+                }
+                call.outs = &old_at[..n_old];
                 unsafe { render_old(&mut call, old) };
-                call.outs = &outs_at;
+                call.outs = &outs_at[..n_cur];
                 call.donor = lender(old);
             }
             unsafe { render_cur(&mut call, cur) };
@@ -994,15 +1020,19 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
             // One pass over the outputs: sum_diff, crossfade, headroom, limiter.
             let fading = render_old.is_some();
             let out = fused::out_fn(n_live, cur.design.sum_diff, fading, sd_old, fused::hr_mode(&s.hr));
+            let bass_old = if fading { unsafe { (*s.fading).stage.as_mut() } } else { None };
             let mut p = OutPass {
-                outs: &outs_at,
-                old: &old_at,
+                outs: &outs_at[..N_POS],
+                old: &old_at[..N_POS],
                 live: &live[..n_live],
                 len,
                 fade_pos: s.fade_pos,
                 fade_step: step,
+                fade_lead: s.fade_lead,
                 hr: &mut s.hr,
                 lim: &mut s.limiter,
+                bass: cur.stage.as_mut().map(|st| fused::Stage { st, rows: &outs_at[N_POS..n_cur] }),
+                bass_old: bass_old.map(|st| fused::Stage { st, rows: &old_at[N_POS..n_old] }),
             };
             unsafe { out(&mut p) };
             if fading {
@@ -1012,7 +1042,7 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         }
         done += sub;
     }
-    if !s.fading.is_null() && s.fade_pos >= s.fade_len {
+    if !s.fading.is_null() && s.fade_pos >= s.fade_len + s.fade_lead {
         if retire(&s.shared, s.fading, &mut s.retiring)
             && let Some(t) = &s.worker_thread
         {
@@ -1038,14 +1068,14 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
 /// updated the quiet counters; the output pass glides and applies it.
 /// `d`: the current set's design, passed in from `run()`'s own reference to
 /// the set (re-deriving it from `s.current` here would alias that `&mut`).
-fn update_headroom(s: &mut Instance, d: &Design, n_in: usize, live: &[u8]) {
+fn update_headroom(s: &mut Instance, owner: usize, d: &Design, n_in: usize, live: &[u8]) {
     let mut mask = 0u64;
     for (i, &q) in s.quiet.iter().enumerate().take(n_in) {
         if q < s.hold {
             mask |= 1 << i;
         }
     }
-    let key = (s.current as usize, mask);
+    let key = (owner, mask);
     if key == s.hr_key {
         return;
     }

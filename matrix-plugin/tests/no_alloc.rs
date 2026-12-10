@@ -192,8 +192,10 @@ const LAYOUTS: [&str; 5] = ["FL,FR", "FL,FR,FC,LFE,SL,SR", "FL,FR,FC,LFE,RL,RR,S
 /// `test_fir` setting at zero latency and at two fixed latencies; headphones
 /// and speakers (virtual speakers), without and with a latency; speakers with
 /// distances and levels set, without virtual speakers on any layout (the
-/// gain path grouped by delay) and with them (delayed crosstalk filters).
-const VARIANTS: usize = 10;
+/// gain path grouped by delay) and with them (delayed crosstalk filters);
+/// bass management (crossovers) with distances, without and with virtual
+/// speakers.
+const VARIANTS: usize = 12;
 
 fn write_settings(dir: &std::path::Path, variant: usize) {
     let fir = dir.join("fir.txt");
@@ -225,6 +227,10 @@ fn write_settings(dir: &std::path::Path, variant: usize) {
         // speakers with distances and levels (the device's own section)
         8 => format!("mode = speakers\nvirtual = none\n{DISTANCES}"),
         9 if kemar => format!("mode = speakers\nlatency_ms = 3\n{DISTANCES}"),
+        // bass management: with crosstalk filters (stereo and MONO: no sub, the
+        // bass dropped); bus rows into LFE by delay group (5.1 and 7.1)
+        10 if kemar => format!("mode = speakers\n{DISTANCES}crossover = FL:100, FR:100\n"),
+        11 => format!("mode = speakers\nvirtual = none\n{DISTANCES}{CROSSOVERS}"),
         _ => "mode = passthrough\n".to_string(),
     };
     std::fs::write(dir.join("settings.ini"), format!("[global]\n{extra}")).unwrap();
@@ -232,6 +238,8 @@ fn write_settings(dir: &std::path::Path, variant: usize) {
 
 /// Three distances (three delay groups where the layout has the speakers) and a level.
 const DISTANCES: &str = "[device \"test\"]\ndistances = FL:1.5, FR:3, FC:2\nlevels = SL:-3\n";
+/// Every speaker of 7.1 small (in a device section, after DISTANCES).
+const CROSSOVERS: &str = "crossover = FL:80, FR:80, FC:80, SL:80, SR:80, RL:80, RR:100\n";
 
 fn exercise(label: &str) {
     let dir = config_dir();
@@ -241,10 +249,10 @@ fn exercise(label: &str) {
 
     let mut events = 0;
     let mut serial = 100 + if label == "master" { 0 } else { 1000 };
-    for k in 0..4 * LAYOUTS.len() {
+    for k in 0..2 * VARIANTS {
         // A new configuration: the worker builds it, run() crossfades to it.
-        // Each variant meets two layouts (with `k % LAYOUTS.len()` alone, ten
-        // variants and five layouts would pair each variant with one layout).
+        // Each variant meets two layouts (with `k % LAYOUTS.len()` alone,
+        // twelve variants and five layouts would pair some with one layout).
         let layout = LAYOUTS[(k + k / VARIANTS) % LAYOUTS.len()];
         serial += 1;
         write_settings(&dir, k % VARIANTS);
@@ -271,6 +279,9 @@ fn exercise(label: &str) {
         }
         if let Some(c) = rendering.lines().find(|l| l.starts_with("speaker_correction=")) {
             eprintln!("{label} serial {serial}: {c}");
+        }
+        if let Some(c) = rendering.lines().find(|l| l.starts_with("bass=")) {
+            eprintln!("{label} serial {serial} ({layout}): {c}");
         }
         for (p, &active) in patterns.iter().enumerate() {
             for (q, &n) in LENGTHS.iter().enumerate() {

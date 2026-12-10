@@ -89,6 +89,22 @@ pub struct RenderSet {
     pub feed_plan: Plan,
     pub feed_key: Option<u64>,
     pub mix_scratch: std::cell::RefCell<Vec<f32>>,
+    /// The gain plans' rows: the design's 35, then its bass bus rows
+    /// (`Bass::rows`, rendered like outputs N_POS..), and the rows they may
+    /// write (the live outputs and the bus rows).
+    pub gains: Vec<f32>,
+    pub live: u64,
+    /// The bus rows' samples for one chunk (rows x CHUNK; they never reach
+    /// an output port) and bass management's stage (None without one).
+    pub bus: Vec<f32>,
+    pub stage: Option<crate::fused::BassState>,
+}
+
+impl RenderSet {
+    /// Bass bus rows (outputs N_POS.. of the gain plans).
+    pub fn rows(&self) -> usize {
+        self.bus.len() / crate::CHUNK
+    }
 }
 
 impl RenderSet {
@@ -100,19 +116,31 @@ impl RenderSet {
         let mut mix = vec![0.0; scratch];
         engine::prefault(&mut feeds);
         engine::prefault(&mut mix);
-        // Per output: the inputs with a non-zero gain to it.
-        let mut row_inputs = [0u64; N_POS];
-        for (o, row) in design.gains.chunks_exact(n_in).enumerate() {
+        // Bass bus rows: more rows of the gain plans, each with its bass
+        // speaker's delay (so they join that speaker's delay group).
+        let bass = design.bass.as_ref();
+        let rows = bass.map_or(&[][..], |b| &b.rows[..]);
+        let n_out = N_POS + rows.len();
+        let mut gains = design.gains.clone();
+        if let Some(b) = bass {
+            gains.extend_from_slice(&b.bus_gains);
+        }
+        let live = design.live | ((1u64 << rows.len()) - 1) << N_POS;
+        let mut bus = vec![0.0; rows.len() * crate::CHUNK];
+        engine::prefault(&mut bus);
+        // Per row: the inputs with a non-zero gain to it.
+        let mut row_inputs = [0u64; crate::OUT_ROWS];
+        for (o, row) in gains.chunks_exact(n_in).enumerate() {
             for (i, &g) in row.iter().enumerate() {
                 if g != 0.0 {
                     row_inputs[o] |= 1 << i;
                 }
             }
         }
-        let is_live = |o: &usize| design.live >> *o & 1 != 0;
-        let gain_inputs = (0..N_POS).filter(is_live).fold(0u64, |m, o| m | row_inputs[o]);
-        let out_delay = |o: usize| design.gain_delay + design.comp.delay[o] as usize;
-        let mut delays: Vec<usize> = (0..N_POS).filter(is_live).map(out_delay).collect();
+        let is_live = |o: &usize| live >> *o & 1 != 0;
+        let gain_inputs = (0..n_out).filter(is_live).fold(0u64, |m, o| m | row_inputs[o]);
+        let out_delay = |o: usize| if o < N_POS { design.gain_delay + design.comp.delay[o] as usize } else { rows[o - N_POS].delay as usize };
+        let mut delays: Vec<usize> = (0..n_out).filter(is_live).map(out_delay).collect();
         delays.sort_unstable();
         delays.dedup();
         let max_delay = delays.last().copied().unwrap_or(0);
@@ -123,12 +151,12 @@ impl RenderSet {
                 .iter()
                 .rev()
                 .map(|&d| {
-                    let outs = (0..N_POS).filter(is_live).filter(|&o| out_delay(o) == d).fold(0u64, |m, o| m | 1 << o);
+                    let outs = (0..n_out).filter(is_live).filter(|&o| out_delay(o) == d).fold(0u64, |m, o| m | 1 << o);
                     DelayGroup {
                         delay: d,
                         skew: (max_delay - d) / TILE,
                         outs,
-                        inputs: (0..N_POS).filter(|o| outs >> o & 1 != 0).fold(0u64, |m, o| m | row_inputs[o]),
+                        inputs: (0..n_out).filter(|o| outs >> o & 1 != 0).fold(0u64, |m, o| m | row_inputs[o]),
                         plan: Plan::with_capacity(n_in, outs.count_ones() as usize),
                         plan_key: None,
                     }
@@ -142,9 +170,13 @@ impl RenderSet {
             max_delay,
             groups,
             idle_out: (0..N_POS).filter(|o| !is_live(o)).map(|o| o as u8).collect(),
+            stage: bass.map(crate::fused::BassState::new),
+            gains,
+            live,
+            bus,
             design,
             serial,
-            plan: Plan::with_capacity(n_in, N_POS),
+            plan: Plan::with_capacity(n_in, n_out),
             plan_key: None,
             gain_inputs,
             ready: fir.is_none() && !waits,

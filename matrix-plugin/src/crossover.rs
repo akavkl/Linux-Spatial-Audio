@@ -37,6 +37,7 @@ pub fn lr4_allpass(fc: f64, rate: f64) -> Biquad {
     [a2, a1, 1.0, a1, a2]
 }
 
+#[cfg(test)]
 /// The cascade's complex response at `f` Hz.
 pub fn response(c: &[Biquad], f: f64, rate: f64) -> (f64, f64) {
     let w = 2.0 * std::f64::consts::PI * f / rate;

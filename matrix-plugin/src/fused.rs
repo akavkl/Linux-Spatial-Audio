@@ -17,9 +17,11 @@
 //!   never has to shift a silent input's window at a block end.
 //! - Output pass (`out_pass::<N_OUT, SD, FADE, SDO, HR>`, 36 x 18 variants):
 //!   per `TILE`-sample tile of a chunk, over the live outputs, in this order
-//!   per sample: sum_diff of the current (SD) and the old (SDO) set, the
-//!   crossfade (FADE), the beds' headroom (HR: unity, steady, gliding) and
-//!   the limiter (its peak over all live outputs as one 64-wide maximum).
+//!   per sample: sum_diff of the current (SD) and the old (SDO) set, bass
+//!   management's stage of each set that has one (`bass_tile`, one call per
+//!   tile and set, not a variant flag), the crossfade (FADE), the beds'
+//!   headroom (HR: unity, steady, gliding) and the limiter (its peak over all
+//!   live outputs as one 64-wide maximum).
 //!
 //! Data layout: granule bits are `[u64; GWORDS]` per channel (bit g: samples
 //! [g GRAN, (g + 1) GRAN) of the sub-block); the output pass works tile-major
@@ -28,6 +30,8 @@
 
 use std::ptr;
 
+use crate::crossover::Biquad;
+use crate::design::Bass;
 use crate::engine::{History, MAX_N};
 use crate::kernel::TILE;
 use crate::limiter::Limiter;
@@ -297,8 +301,167 @@ pub struct OutPass<'a> {
     pub len: usize,
     pub fade_pos: usize,
     pub fade_step: f32,
+    /// The fade's first samples in which the new set only settles its bass
+    /// stage: it weighs 0 until then (0 without a stage).
+    pub fade_lead: usize,
     pub hr: &'a mut Headroom,
     pub lim: &'a mut Limiter,
+    /// Bass management's stage of the current set and of the fading one.
+    pub bass: Option<Stage<'a>>,
+    pub bass_old: Option<Stage<'a>>,
+}
+
+/// A set's bass stage and its bus rows (chunk-relative, as the outputs).
+pub struct Stage<'a> {
+    pub st: &'a mut BassState,
+    pub rows: &'a [*mut f32],
+}
+
+/// Filters run in lockstep: one vector per coefficient and state.
+pub const LANES: usize = 4;
+
+/// Up to LANES filters of S biquad sections each (transposed direct form II,
+/// in f64): lane l reads `src[l]` and writes, or for the bus adds to, `dst[l]`.
+pub struct Lanes<const S: usize> {
+    n: usize,
+    src: [u8; LANES],
+    dst: [u8; LANES],
+    /// Per section: b0, b1, b2, a1, a2, a value per lane (zeros in unused lanes).
+    c: [[[f64; LANES]; 5]; S],
+    /// Per section: z1, z2.
+    z: [[[f64; LANES]; 2]; S],
+}
+
+impl<const S: usize> Lanes<S> {
+    fn pack(filters: &[(u8, u8, [Biquad; S])]) -> Vec<Lanes<S>> {
+        filters
+            .chunks(LANES)
+            .map(|ch| {
+                let mut b = Lanes { n: ch.len(), src: [0; LANES], dst: [0; LANES], c: [[[0.0; LANES]; 5]; S], z: [[[0.0; LANES]; 2]; S] };
+                for (l, (src, dst, secs)) in ch.iter().enumerate() {
+                    b.src[l] = *src;
+                    b.dst[l] = *dst;
+                    for (c, sec) in b.c.iter_mut().zip(secs) {
+                        for (cj, &v) in c.iter_mut().zip(sec) {
+                            cj[l] = v;
+                        }
+                    }
+                }
+                b
+            })
+            .collect()
+    }
+
+    fn clear(&mut self) {
+        self.z = [[[0.0; LANES]; 2]; S];
+    }
+}
+
+/// Bass management's run-time state for one set (approach A, user
+/// 2026-12-10), SoA by filter: full-range speakers through their group's
+/// allpass, small speakers high-passed, bus rows low-passed into their bass
+/// speakers. Built on the worker (`RenderSet::boxed`).
+pub struct BassState {
+    ap: Vec<Lanes<1>>,
+    hp: Vec<Lanes<2>>,
+    lp: Vec<Lanes<2>>,
+    /// Samples a state started from zero needs before its output is the one
+    /// it would have had all along (to 1e-8 of the signal): a new set fades
+    /// in only after them.
+    pub settle: usize,
+}
+
+impl BassState {
+    pub fn new(b: &Bass) -> BassState {
+        let ap: Vec<_> = b.full.iter().map(|&(o, g)| (o, o, [b.ap[g]])).collect();
+        let hp: Vec<_> = b.small.iter().map(|&(o, g)| (o, o, b.hp[g])).collect();
+        let lp: Vec<_> = b.rows.iter().enumerate().map(|(r, row)| (r as u8, row.target, b.lp[row.group])).collect();
+        // The slowest group's poles: radius sqrt(a2), double in LR4, so a
+        // fresh state's error is within (1 + x) e^-x of the signal after
+        // x / ln(1/r) samples; x = 21.5 gives 1e-8.
+        let settle = b.ap.iter().map(|c| (21.5 / (-0.5 * c[4].ln())).ceil() as usize).max().unwrap_or(0);
+        BassState { ap: Lanes::pack(&ap), hp: Lanes::pack(&hp), lp: Lanes::pack(&lp), settle }
+    }
+
+    /// Back to silence (a new start of the instance's signal).
+    pub fn reset(&mut self) {
+        self.ap.iter_mut().for_each(Lanes::clear);
+        self.hp.iter_mut().for_each(Lanes::clear);
+        self.lp.iter_mut().for_each(Lanes::clear);
+    }
+}
+
+#[inline(always)]
+fn fma(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(target_feature = "fma")]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(target_feature = "fma"))]
+    {
+        a * b + c
+    }
+}
+
+/// One block of lanes over `tl` samples at `t`: gathered into a tile of
+/// vectors, filtered sample by sample, scattered back (added with ADD).
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn lanes<const S: usize, const ADD: bool>(b: &mut Lanes<S>, src: &[*mut f32], dst: &[*mut f32], t: usize, tl: usize) {
+    let mut v = [[0.0f64; LANES]; TILE];
+    for l in 0..b.n {
+        let x = unsafe { std::slice::from_raw_parts(src[b.src[l] as usize].add(t), tl) };
+        for k in 0..tl {
+            v[k][l] = x[k] as f64;
+        }
+    }
+    let c = &b.c;
+    let mut z = b.z;
+    for vk in v[..tl].iter_mut() {
+        let mut x = *vk;
+        for s in 0..S {
+            let mut y = [0.0f64; LANES];
+            for l in 0..LANES {
+                y[l] = fma(c[s][0][l], x[l], z[s][0][l]);
+                z[s][0][l] = fma(c[s][1][l], x[l], fma(-c[s][3][l], y[l], z[s][1][l]));
+                z[s][1][l] = fma(c[s][2][l], x[l], -c[s][4][l] * y[l]);
+            }
+            x = y;
+        }
+        *vk = x;
+    }
+    b.z = z;
+    for l in 0..b.n {
+        let y = unsafe { std::slice::from_raw_parts_mut(dst[b.dst[l] as usize].add(t), tl) };
+        for k in 0..tl {
+            if ADD {
+                y[k] += v[k][l] as f32;
+            } else {
+                y[k] = v[k][l] as f32;
+            }
+        }
+    }
+}
+
+/// Bass management's stage for one tile (`tl` samples at `t`) of one set:
+/// the full-range speakers through their allpass, the small ones
+/// high-passed, then the bus rows low-passed and added into the bass
+/// speakers (after the allpass: without a sub they are full-range ones).
+///
+/// # Safety
+/// `outs[o]` valid at `t` for `tl` samples for every output the stage names,
+/// `rows[r]` likewise for its bus rows.
+#[inline(never)]
+pub unsafe fn bass_tile(st: &mut BassState, rows: &[*mut f32], outs: &[*mut f32], t: usize, tl: usize) {
+    for b in st.ap.iter_mut() {
+        unsafe { lanes::<1, false>(b, outs, outs, t, tl) };
+    }
+    for b in st.hp.iter_mut() {
+        unsafe { lanes::<2, false>(b, outs, outs, t, tl) };
+    }
+    for b in st.lp.iter_mut() {
+        unsafe { lanes::<2, true>(b, rows, outs, t, tl) };
+    }
 }
 
 /// FL, FR hold A, B: replace them with A + B, A - B.
@@ -328,10 +491,16 @@ unsafe fn out_tile<const N_OUT: usize, const SD: bool, const FADE: bool, const S
     if FADE && SDO {
         unsafe { sum_diff(p.old[0].add(t), p.old[1].add(t), tl) };
     }
+    if let Some(b) = p.bass.as_mut() {
+        unsafe { bass_tile(b.st, b.rows, p.outs, t, tl) };
+    }
+    if FADE && let Some(b) = p.bass_old.as_mut() {
+        unsafe { bass_tile(b.st, b.rows, p.old, t, tl) };
+    }
     if FADE {
         let mut w = [0.0f32; TILE];
         for k in 0..tl {
-            w[k] = ((p.fade_pos + t + k) as f32 * p.fade_step).min(1.0);
+            w[k] = ((p.fade_pos + t + k).saturating_sub(p.fade_lead) as f32 * p.fade_step).min(1.0);
         }
         for j in 0..N_OUT {
             let (yy, xx) = unsafe { (std::slice::from_raw_parts_mut(y[j].add(t), tl), std::slice::from_raw_parts(x[j].add(t), tl)) };
@@ -920,7 +1089,7 @@ mod tests {
             let pb: Vec<*mut f32> = ob.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let pob: Vec<*mut f32> = olb.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let f = out_fn(n_live, sd, fade, sdo, mode);
-            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, hr: &mut hr_b, lim: &mut lim_b };
+            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, fade_lead: 0, hr: &mut hr_b, lim: &mut lim_b, bass: None, bass_old: None };
             unsafe { f(&mut p) };
             for o in 0..N_POS {
                 for k in 0..len {
