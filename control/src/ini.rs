@@ -532,7 +532,7 @@ mod tests {
                 let path = path.clone();
                 std::thread::spawn(move || {
                     update(&path, |s| {
-                        let item = [(position_index(n).unwrap(), 2.0)];
+                        let item = [(position_index(n).unwrap(), Some(2.0))];
                         let (value, _) = crate::lists::merge_items(&s.device_items("dev", "distances"), &item, 0.2, f64::INFINITY);
                         // A slow writer: the others come in between its read and its write.
                         std::thread::sleep(std::time::Duration::from_millis(5));

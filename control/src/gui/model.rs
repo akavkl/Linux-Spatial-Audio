@@ -3,11 +3,11 @@
 //! connected device as structs of arrays over the 35 positions. Effective
 //! values come from the plugin's own `config.rs`.
 
-use crate::config::{Config, LFE_GAIN_DB_RANGE, MIN_DISTANCE_M, MIN_LEVEL_DB, Mode, OBJECT_MAX_DISTANCE_RANGE, OBJECT_MIN_DISTANCE_RANGE, position_index};
+use crate::config::{Config, ELEVATION_RANGE, LFE_GAIN_DB_RANGE, MIN_DISTANCE_M, MIN_LEVEL_DB, Mode, OBJECT_MAX_DISTANCE_RANGE, OBJECT_MIN_DISTANCE_RANGE};
 use crate::fmt::g;
 use crate::ini::{Edit, Settings, apply_edits, section_name};
 use crate::layouts::mirrored;
-use crate::lists::{item_value, number, position_list};
+use crate::lists::{angle_item, item_value, merge_angles, merge_items, number, position_list, wrap_azimuth};
 use crate::positions::{IS_LFE, N_POS, NAMES};
 
 /// The scalar settings the panel edits, in display order.
@@ -74,18 +74,9 @@ fn bit(i: usize) -> u64 {
     1 << i
 }
 
-/// The positions of an `angles` list that `config.rs` accepts (a known name
-/// and a readable azimuth), and the items it does not.
-fn angle_items(v: &str) -> (u64, Vec<String>) {
-    let (mut ok, mut bad) = (0, Vec::new());
-    for item in v.split(',').filter(|s| !s.trim().is_empty()) {
-        let parts: Vec<&str> = item.split(':').map(str::trim).collect();
-        match (position_index(parts[0]), parts.get(1).map(|a| a.parse::<f64>())) {
-            (Some(i), Some(Ok(_))) => ok |= bit(i),
-            _ => bad.push(item.trim().to_string()),
-        }
-    }
-    (ok, bad)
+/// Bit `b` of `from` into `to`.
+fn take_bit(to: u64, from: u64, b: u64) -> u64 {
+    (to & !b) | (from & b)
 }
 
 pub struct Model {
@@ -98,9 +89,11 @@ pub struct Model {
     inherited_angles: [(f64, f64); N_POS],
     held: Layout,
     held_keys: [Option<Held>; KEYS.len()],
-    dirty_angles: bool,
-    dirty_dists: bool,
-    dirty_levels: bool,
+    /// Bit i: position i's angle, distance, level is edited (held until
+    /// Apply); the other positions follow the file.
+    dirty_angles: u64,
+    dirty_dists: u64,
+    dirty_levels: u64,
 }
 
 impl Model {
@@ -116,9 +109,9 @@ impl Model {
             inherited_angles: [(0.0, 0.0); N_POS],
             held: Layout::default(),
             held_keys: Default::default(),
-            dirty_angles: false,
-            dirty_dists: false,
-            dirty_levels: false,
+            dirty_angles: 0,
+            dirty_dists: 0,
+            dirty_levels: 0,
         };
         m.reload(settings_text);
         m
@@ -135,7 +128,8 @@ impl Model {
         section_name(self.device())
     }
 
-    /// The file changed outside the GUI: re-read it, keeping the held edits.
+    /// The file changed outside the GUI: re-read it, keeping the held edits
+    /// (per position for the speakers' values).
     pub fn reload(&mut self, settings_text: &str) {
         self.base_text = settings_text.to_string();
         self.base = Settings::parse(settings_text);
@@ -154,7 +148,11 @@ impl Model {
             }
             l.level[i] = c.levels[i];
         }
-        l.angle_item = angle_items(&self.base.device_items(&dev, "angles")).0;
+        for item in self.base.device_items(&dev, "angles").split(',') {
+            if let Some(i) = angle_item(item) {
+                l.angle_item |= bit(i);
+            }
+        }
         for item in self.base.device_items(&dev, "levels").split(',') {
             if let Some((i, _)) = item_value(item, MIN_LEVEL_DB, 0.0) {
                 l.level_set |= bit(i);
@@ -162,18 +160,22 @@ impl Model {
         }
         let without = apply_edits(settings_text, &[Edit::Remove { device: Some(dev), key: "angles".into() }]);
         self.inherited_angles = Config::from_text(&active, &without).angles;
-        let held = self.held;
+        // The file's layout, with the edited positions' held values on top.
         self.applied = l;
+        let held = self.held;
+        for i in 0..N_POS {
+            let b = bit(i);
+            if self.dirty_angles & b != 0 {
+                (l.az[i], l.el[i], l.angle_item) = (held.az[i], held.el[i], take_bit(l.angle_item, held.angle_item, b));
+            }
+            if self.dirty_dists & b != 0 {
+                (l.dist[i], l.dist_set) = (held.dist[i], take_bit(l.dist_set, held.dist_set, b));
+            }
+            if self.dirty_levels & b != 0 {
+                (l.level[i], l.level_set) = (held.level[i], take_bit(l.level_set, held.level_set, b));
+            }
+        }
         self.held = l;
-        if self.dirty_angles {
-            (self.held.az, self.held.el, self.held.angle_item) = (held.az, held.el, held.angle_item);
-        }
-        if self.dirty_dists {
-            (self.held.dist, self.held.dist_set) = (held.dist, held.dist_set);
-        }
-        if self.dirty_levels {
-            (self.held.level, self.held.level_set) = (held.level, held.level_set);
-        }
     }
 
     /// The device's facts changed (a profile switch, a reconnect): re-read
@@ -215,41 +217,44 @@ impl Model {
         self.held_keys[k] = Some(Held::Remove);
     }
 
+    /// Held as `config.rs` takes it (the azimuth modulo 360 into (-180, 180],
+    /// the elevation clamped to -90..90), so what is shown and checked for
+    /// pairs is the direction the plugin uses.
     pub fn set_angle(&mut self, i: usize, az: f64, el: f64) {
-        self.held.az[i] = written(az);
-        self.held.el[i] = written(el);
+        self.held.az[i] = written(wrap_azimuth(az));
+        self.held.el[i] = written(el.clamp(ELEVATION_RANGE.0, ELEVATION_RANGE.1));
         self.held.angle_item |= bit(i);
-        self.dirty_angles = true;
+        self.dirty_angles |= bit(i);
     }
 
     pub fn reset_angle(&mut self, i: usize) {
         (self.held.az[i], self.held.el[i]) = self.inherited_angles[i];
         self.held.angle_item &= !bit(i);
-        self.dirty_angles = true;
+        self.dirty_angles |= bit(i);
     }
 
     pub fn set_distance(&mut self, i: usize, d: f64) {
         self.held.dist[i] = written(d.max(MIN_DISTANCE_M));
         self.held.dist_set |= bit(i);
-        self.dirty_dists = true;
+        self.dirty_dists |= bit(i);
     }
 
     pub fn reset_distance(&mut self, i: usize) {
         self.held.dist[i] = 0.0;
         self.held.dist_set &= !bit(i);
-        self.dirty_dists = true;
+        self.dirty_dists |= bit(i);
     }
 
     pub fn set_level(&mut self, i: usize, l: f64) {
         self.held.level[i] = written(l.clamp(MIN_LEVEL_DB, 0.0));
         self.held.level_set |= bit(i);
-        self.dirty_levels = true;
+        self.dirty_levels |= bit(i);
     }
 
     pub fn reset_level(&mut self, i: usize) {
         self.held.level[i] = 0.0;
         self.held.level_set &= !bit(i);
-        self.dirty_levels = true;
+        self.dirty_levels |= bit(i);
     }
 
     fn present(&self) -> impl Iterator<Item = usize> + use<> {
@@ -261,21 +266,18 @@ impl Model {
         for i in self.present() {
             self.reset_angle(i);
         }
-        self.dirty_angles = true;
     }
 
     pub fn reset_all_distances(&mut self) {
         for i in self.present() {
             self.reset_distance(i);
         }
-        self.dirty_dists = true;
     }
 
     pub fn reset_all_levels(&mut self) {
         for i in self.present() {
             self.reset_level(i);
         }
-        self.dirty_levels = true;
     }
 
     pub fn applied(&self) -> &Layout {
@@ -305,39 +307,21 @@ impl Model {
     }
 
     pub fn has_edits(&self) -> bool {
-        self.held_keys.iter().any(Option::is_some) || self.dirty_angles || self.dirty_dists || self.dirty_levels
+        self.held_keys.iter().any(Option::is_some) || self.dirty_angles | self.dirty_dists | self.dirty_levels != 0
     }
 
     pub fn discard(&mut self) {
         self.held = self.applied;
         self.held_keys = Default::default();
-        (self.dirty_angles, self.dirty_dists, self.dirty_levels) = (false, false, false);
+        (self.dirty_angles, self.dirty_dists, self.dirty_levels) = (0, 0, 0);
     }
 
-    /// A device list rewritten: (the new value or `None` to remove the key,
-    /// the unreadable old items).
-    fn list(&self, key: &str, set: u64, value: impl Fn(usize) -> f64, lo: f64, hi: f64) -> (Option<String>, Vec<String>) {
-        let dev = self.device().unwrap_or_default();
-        let present = self.applied.present;
-        let mut values: [Option<f64>; N_POS] = [None; N_POS];
-        let mut dropped = Vec::new();
-        for item in self.base.device_items(dev, key).split(',').filter(|s| !s.trim().is_empty()) {
-            match item_value(item, lo, hi) {
-                Some((i, v)) if present & bit(i) == 0 => values[i] = Some(v),
-                Some(_) => {}
-                None => dropped.push(item.trim().to_string()),
-            }
-        }
-        for i in self.present() {
-            values[i] = (set & bit(i) != 0).then(|| value(i));
-        }
-        let items: Vec<String> = (0..N_POS).filter_map(|i| values[i].map(|v| format!("{}:{}", NAMES[i], g(v)))).collect();
-        ((!items.is_empty()).then(|| items.join(", ")), dropped)
-    }
-
-    /// The held edits as settings writes, and the unreadable items of the
-    /// rewritten lists (dropped).
-    pub fn edits(&self) -> (Vec<Edit>, Vec<String>) {
+    /// The held edits as settings writes on `current`, the file as it is when
+    /// they are written (`ini::update`): a speaker list gets the edited
+    /// positions' values and keeps every other position's items as `current`
+    /// has them. Also the items of the rewritten lists that the plugin cannot
+    /// read (dropped).
+    pub fn edits(&self, current: &Settings) -> (Vec<Edit>, Vec<String>) {
         let mut edits = self.key_edits();
         let mut dropped = Vec::new();
         let Some(dev) = self.device().map(str::to_string) else { return (edits, dropped) };
@@ -347,28 +331,24 @@ impl Model {
                 None => Edit::Remove { device: Some(dev.clone()), key: key.into() },
             })
         };
-        if self.dirty_angles {
-            let h = &self.held;
-            let mut items: Vec<String> =
-                self.present().filter(|&i| h.angle_item & bit(i) != 0).map(|i| format!("{}:{}:{}", NAMES[i], g(h.az[i]), g(h.el[i]))).collect();
-            let (_, bad) = angle_items(&self.base.device_items(&dev, "angles"));
-            for item in self.base.device_items(&dev, "angles").split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if bad.iter().any(|b| b == item) {
-                    dropped.push(item.to_string());
-                } else if position_index(item.split(':').next().unwrap_or("")).is_some_and(|i| self.applied.present & bit(i) == 0) {
-                    items.push(item.to_string());
-                }
-            }
-            put("angles", (!items.is_empty()).then(|| items.join(", ")));
-        }
-        if self.dirty_dists {
-            let (v, bad) = self.list("distances", self.held.dist_set, |i| self.held.dist[i], MIN_DISTANCE_M, f64::INFINITY);
-            put("distances", v);
+        let h = &self.held;
+        if self.dirty_angles != 0 {
+            let item = |i: usize| (h.angle_item & bit(i) != 0).then(|| format!("{}:{}:{}", NAMES[i], g(h.az[i]), g(h.el[i])));
+            let (v, bad) = merge_angles(&current.device_items(&dev, "angles"), self.dirty_angles, item);
+            put("angles", v);
             dropped.extend(bad);
         }
-        if self.dirty_levels {
-            let (v, bad) = self.list("levels", self.held.level_set, |i| self.held.level[i], MIN_LEVEL_DB, 0.0);
-            put("levels", v);
+        let changes = |dirty: u64, set: u64, value: &[f64; N_POS]| -> Vec<(usize, Option<f64>)> {
+            (0..N_POS).filter(|&i| dirty & bit(i) != 0).map(|i| (i, (set & bit(i) != 0).then_some(value[i]))).collect()
+        };
+        if self.dirty_dists != 0 {
+            let (v, bad) = merge_items(&current.device_items(&dev, "distances"), &changes(self.dirty_dists, h.dist_set, &h.dist), MIN_DISTANCE_M, f64::INFINITY);
+            put("distances", (!v.is_empty()).then_some(v));
+            dropped.extend(bad);
+        }
+        if self.dirty_levels != 0 {
+            let (v, bad) = merge_items(&current.device_items(&dev, "levels"), &changes(self.dirty_levels, h.level_set, &h.level), MIN_LEVEL_DB, 0.0);
+            put("levels", (!v.is_empty()).then_some(v));
             dropped.extend(bad);
         }
         (edits, dropped)
@@ -448,7 +428,7 @@ mod tests {
 
     /// The settings text after Apply, read back by the plugin's parser.
     fn after(m: &Model, base: &str) -> Config {
-        let (edits, _) = m.edits();
+        let (edits, _) = m.edits(&Settings::parse(base));
         Config::from_text(&active(), &apply_edits(base, &edits))
     }
 
@@ -504,7 +484,7 @@ mod tests {
         m.reset_all_distances();
         m.reset_all_levels();
         m.reset_key(LATENCY);
-        let (edits, _) = m.edits();
+        let (edits, _) = m.edits(&Settings::parse(base));
         assert_eq!(apply_edits(base, &edits), "[device \"dev\"]\n");
     }
 
@@ -515,9 +495,9 @@ mod tests {
         m.set_angle(p("FR"), -25.0, 0.0);
         m.set_distance(p("FR"), 2.5);
         m.set_level(p("FL"), -1.0);
-        let (edits, dropped) = m.edits();
+        let (edits, dropped) = m.edits(&Settings::parse(base));
         let out = apply_edits(base, &edits);
-        assert!(out.contains("angles = FL:25:0, FR:-25:0, SL:100"), "{out}");
+        assert!(out.contains("angles = FL:25, FR:-25:0, SL:100"), "{out}");
         assert!(out.contains("distances = FL:2, FR:2.5, SL:3"), "{out}");
         assert!(out.contains("levels = FL:-1, SR:-2"), "{out}");
         assert_eq!(dropped, vec!["XX:3".to_string(), "bogus".into()]);
@@ -535,10 +515,66 @@ mod tests {
         crate::ini::write_edits(&path, &[Edit::Set { device: Some(DEV.into()), key: "mode".into(), value: "headphones".into() }]).unwrap();
         m.reload(&std::fs::read_to_string(&path).unwrap());
         assert_eq!(m.own(MODE).as_deref(), Some("headphones"), "the shown value follows the file");
-        crate::ini::write_edits(&path, &m.edits().0).unwrap();
+        crate::ini::update(&path, |s| m.edits(s)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("mode = headphones") && text.contains("latency_ms = 10"), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_outside_change_to_another_speaker_survives_apply() {
+        // The GUI moves FL; meanwhile the command sets FR's distance, angle
+        // and level. Apply writes FL's and leaves FR's as the command set them.
+        let base = "[device \"dev\"]\ndistances = FL:1, FR:1\nangles = FL:30:0, FR:-30:0\nlevels = FL:-1, FR:-1\n";
+        let mut m = model(base);
+        m.set_distance(p("FL"), 3.0);
+        m.set_angle(p("FL"), 25.0, 0.0);
+        m.set_level(p("FL"), -2.0);
+        let outside = "[device \"dev\"]\ndistances = FL:1, FR:2\nangles = FL:30:0, FR:-20:0\nlevels = FL:-1, FR:-3\n";
+        m.reload(outside);
+        let c = after(&m, outside);
+        let (fl, fr) = (p("FL"), p("FR"));
+        assert_eq!((c.distances[fl], c.angles[fl], c.levels[fl]), (Some(3.0), (25.0, 0.0), -2.0), "the GUI's edits");
+        assert_eq!((c.distances[fr], c.angles[fr], c.levels[fr]), (Some(2.0), (-20.0, 0.0), -3.0), "the command's change stays");
+        let h = m.held();
+        assert_eq!((h.dist[fr], h.az[fr], h.level[fr]), (2.0, -20.0, -3.0), "the held layout shows the command's change");
+    }
+
+    #[test]
+    fn the_device_own_angles_are_the_items_config_rs_takes() {
+        // config.rs takes an item with a known name and a finite azimuth (an
+        // unreadable elevation keeps the one there); the others it refuses.
+        for item in ["FL:inf", "FL:-inf", "FL:nan", "FL:1e999", "FL:x", "XX:3", "FL", "FL:25", "FL:25:x", "FL:25:5:7", "FL:390", "fl : 25 : 5"] {
+            let text = format!("[device \"dev\"]\nangles = {item}\n");
+            let refused = Config::from_text(&active(), &text).warnings.iter().any(|w| w.starts_with("angles: cannot read"));
+            let m = model(&text);
+            assert_eq!(m.applied().angle_item & 1 != 0, !refused, "{item}");
+        }
+        // A refused item is dropped when the list is written again.
+        let base = "[device \"dev\"]\nangles = FL:inf, FR:-25\n";
+        let mut m = model(base);
+        m.set_angle(p("FR"), -20.0, 0.0);
+        let (edits, dropped) = m.edits(&Settings::parse(base));
+        assert_eq!(dropped, vec!["FL:inf".to_string()]);
+        assert!(apply_edits(base, &edits).contains("angles = FR:-20:0\n"), "{edits:?}");
+    }
+
+    #[test]
+    fn held_angles_follow_config_rs_rules() {
+        // Azimuths modulo 360 into (-180, 180], elevations clamped to -90..90:
+        // what is held (and shown and checked for pairs) is what the plugin uses.
+        let mut m = model("");
+        let fl = p("FL");
+        for (az, el, want) in [(330.0, 0.0, (-30.0, 0.0)), (-180.0, 0.0, (180.0, 0.0)), (540.0, 10.0, (180.0, 10.0)), (-390.5, 95.0, (-30.5, 90.0)), (25.0, -100.0, (25.0, -90.0))] {
+            m.set_angle(fl, az, el);
+            assert_eq!((m.held().az[fl], m.held().el[fl]), want, "{az}:{el}");
+            let c = after(&m, "");
+            assert_eq!(c.angles[fl], want, "{az}:{el}: read back by config.rs");
+        }
+        m.discard();
+        m.set_angle(fl, 330.0, 0.0);
+        m.set_angle(p("FR"), 30.0, 0.0);
+        assert_eq!(m.broken_pairs(), vec![(p("FL"), p("FR"))], "FL at 330 is FL at -30, on the right: the FL/FR pair is gone");
     }
 
     #[test]
@@ -552,9 +588,9 @@ mod tests {
         let h = m.held();
         assert_eq!((h.dist[p("FL")], h.dist[p("FR")]), (3.0, 2.0));
         assert_eq!((h.az[p("FL")], h.az[p("FR")]), (28.0, -25.0));
-        let out = apply_edits(base, &m.edits().0);
+        let out = apply_edits(base, &m.edits(&Settings::parse(base)).0);
         assert!(out.contains("distances = FL:3, FR:2"), "{out}");
-        assert!(out.contains("angles = FL:28:0, FR:-25:0"), "{out}");
+        assert!(out.contains("angles = FL:28:0, FR:-25\n"), "{out}");
     }
 
     #[test]
@@ -598,7 +634,7 @@ mod tests {
         m.discard();
         assert!(!m.has_edits());
         assert_eq!(m.held(), m.applied());
-        assert!(m.edits().0.is_empty());
+        assert!(m.edits(&Settings::default()).0.is_empty());
     }
 
     #[test]

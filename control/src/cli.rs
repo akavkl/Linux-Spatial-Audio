@@ -442,7 +442,7 @@ impl Cmd<'_, '_> {
             self.say(&format!("{dev}: {what} standard"));
             return Ok(self.apply_change());
         }
-        let new = parse_items(&args.join(" "), what, lo, hi)?;
+        let new: Vec<(usize, Option<f64>)> = parse_items(&args.join(" "), what, lo, hi)?.into_iter().map(|(i, v)| (i, Some(v))).collect();
         // Merged into the list as it is when written (`update`: one writer at a time).
         let (value, dropped) = update(&self.paths.settings, |s| {
             let (value, dropped) = merge_items(&s.device_items(&dev, key), &new, lo, hi);

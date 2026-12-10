@@ -12,7 +12,7 @@ use crate::gui::gpu::{self, GpuEntry};
 use crate::gui::model::{Model, Scope, active_text};
 use crate::gui::objects_tab::{self, ObjHeld};
 use crate::gui::{settings_panel, speakers_tab, status_tab};
-use crate::ini::{Settings, read_text, write_edits};
+use crate::ini::{Settings, read_text, update};
 use crate::pw::{Cmd, Graph};
 use crate::state::{Kv, Paths, read_statuses};
 use crate::watch::{ACTIVE, SETTINGS};
@@ -222,10 +222,10 @@ impl App {
         &mut self.objects
     }
 
-    /// Writes the held edits in one atomic write, pokes once, waits; sends
-    /// the held object values in one Props message. False when nothing could
-    /// be applied (a marked field, the settings file not writable): the held
-    /// edits stay.
+    /// Writes the held edits in one atomic write, merged into the file as it
+    /// is then (`ini::update`), pokes once, waits; sends the held object
+    /// values in one Props message. False when nothing could be applied (a
+    /// marked field, the settings file not writable): the held edits stay.
     pub fn apply(&mut self) -> bool {
         if !self.model.field_errors().is_empty() {
             self.result = "fix the marked fields first".into();
@@ -239,15 +239,18 @@ impl App {
                 self.result = "objects sent".into();
             }
         }
-        let (edits, dropped) = self.model.edits();
-        if edits.is_empty() {
+        if !self.model.has_edits() {
             return true;
         }
         let before = Kv::read(&self.paths.active).serial();
-        if let Err(e) = write_edits(&self.paths.settings, &edits) {
-            self.result = format!("cannot write {}: {e}", self.paths.settings.display());
-            return false;
-        }
+        let model = &self.model;
+        let dropped = match update(&self.paths.settings, |s| model.edits(s)) {
+            Ok(dropped) => dropped,
+            Err(e) => {
+                self.result = format!("cannot write {}: {e}", self.paths.settings.display());
+                return false;
+            }
+        };
         self.settings_text = read_text(&self.paths.settings);
         self.model.discard();
         self.model.reload(&self.settings_text);
@@ -708,6 +711,21 @@ pub(crate) mod tests {
         want.extend_from_slice(b"mode = headphones\n");
         assert_eq!(std::fs::read(&e.paths.settings).unwrap(), want, "the Latin-1 byte kept");
         assert_eq!(a.model().own(LATENCY).as_deref(), Some("9"), "read again after Apply");
+    }
+
+    #[test]
+    fn apply_merges_speaker_edits_into_the_file_as_it_is_then() {
+        // The command sets FR's distance just before Apply, before the window
+        // has seen the change: Apply still writes only FL's.
+        let e = env("merge");
+        std::fs::write(&e.paths.settings, format!("[device \"{X4}\"]\ndistances = FL:1, FR:1\n")).unwrap();
+        let mut a = app(&e);
+        a.model_mut().set_distance(0, 3.0);
+        std::fs::write(&e.paths.settings, format!("[device \"{X4}\"]\ndistances = FL:1, FR:2\n")).unwrap();
+        assert!(a.apply(), "{}", a.result_line());
+        let text = std::fs::read_to_string(&e.paths.settings).unwrap();
+        assert!(text.contains("distances = FL:3, FR:2\n"), "{text}");
+        assert_eq!(a.model().held().dist[1], 2.0, "the window shows the file as written");
     }
 
     #[test]

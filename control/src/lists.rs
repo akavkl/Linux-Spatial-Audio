@@ -58,10 +58,11 @@ pub fn parse_items(arg: &str, what: &str, lo: f64, hi: f64) -> Result<Vec<(usize
     Ok(out)
 }
 
-/// A device's list `old` with the items of `new` set: the list in position
-/// order (`NAME:%g` joined by ", "), and the items of `old` that are not valid,
-/// as written (they are dropped; the plugin ignores them anyway).
-pub fn merge_items(old: &str, new: &[(usize, f64)], lo: f64, hi: f64) -> (String, Vec<String>) {
+/// A device's list `old` with the positions of `new` set (`None`: removed):
+/// the list in position order (`NAME:%g` joined by ", "), and the items of
+/// `old` that are not valid, as written (they are dropped; the plugin ignores
+/// them anyway).
+pub fn merge_items(old: &str, new: &[(usize, Option<f64>)], lo: f64, hi: f64) -> (String, Vec<String>) {
     let mut values: [Option<f64>; NAMES.len()] = [None; NAMES.len()];
     let mut dropped = Vec::new();
     for item in old.split(',').filter(|x| !x.trim().is_empty()) {
@@ -71,10 +72,52 @@ pub fn merge_items(old: &str, new: &[(usize, f64)], lo: f64, hi: f64) -> (String
         }
     }
     for &(i, v) in new {
-        values[i] = Some(v);
+        values[i] = v;
     }
     let list: Vec<String> = (0..NAMES.len()).filter_map(|i| values[i].map(|v| format!("{}:{}", NAMES[i], g(v)))).collect();
     (list.join(", "), dropped)
+}
+
+/// The position of an `angles` item that `config.rs` takes: a known name and
+/// a finite azimuth (an elevation that cannot be read keeps the one there);
+/// `None` for an item it refuses.
+pub fn angle_item(item: &str) -> Option<usize> {
+    let parts: Vec<&str> = item.split(':').map(str::trim).collect();
+    let i = position_index(parts[0])?;
+    parts.get(1)?.parse::<f64>().ok().filter(|a| a.is_finite())?;
+    Some(i)
+}
+
+/// An azimuth as `config.rs` takes it: the same direction in (-180, 180].
+pub fn wrap_azimuth(az: f64) -> f64 {
+    let w = az.rem_euclid(360.0);
+    if w > 180.0 { w - 360.0 } else { w }
+}
+
+/// A device's `angles` list `old` with the positions in `changed` (bits)
+/// replaced by `new`'s item (`None`: no item, the position falls back to
+/// `[global]` or the standard direction). The items of other positions stay as
+/// written, in their order (an item with an unreadable elevation means what
+/// it meant), the list in position order; the items `config.rs` refuses are
+/// dropped and returned. `None` when the list is empty.
+pub fn merge_angles(old: &str, changed: u64, new: impl Fn(usize) -> Option<String>) -> (Option<String>, Vec<String>) {
+    let mut kept: [Vec<&str>; NAMES.len()] = std::array::from_fn(|_| Vec::new());
+    let mut dropped = Vec::new();
+    for item in old.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+        match angle_item(item) {
+            Some(i) => kept[i].push(item),
+            None => dropped.push(item.to_string()),
+        }
+    }
+    let mut list: Vec<String> = Vec::new();
+    for (i, items) in kept.iter().enumerate() {
+        if changed >> i & 1 != 0 {
+            list.extend(new(i));
+        } else {
+            list.extend(items.iter().map(|s| s.to_string()));
+        }
+    }
+    ((!list.is_empty()).then(|| list.join(", ")), dropped)
 }
 
 #[cfg(test)]
@@ -92,13 +135,32 @@ mod tests {
     #[test]
     fn merge_items_like_check_cli() {
         let (lo, hi) = DIST;
-        assert_eq!(merge_items("FL:2, FR:3", &[(idx("SL"), 1.8)], lo, hi), ("FL:2, FR:3, SL:1.8".into(), vec![]));
-        assert_eq!(merge_items("FL:2, FR:3", &[(idx("FR"), 2.5)], lo, hi), ("FL:2, FR:2.5".into(), vec![]));
+        assert_eq!(merge_items("FL:2, FR:3", &[(idx("SL"), Some(1.8))], lo, hi), ("FL:2, FR:3, SL:1.8".into(), vec![]));
+        assert_eq!(merge_items("FL:2, FR:3", &[(idx("FR"), Some(2.5))], lo, hi), ("FL:2, FR:2.5".into(), vec![]));
         assert_eq!(
-            merge_items("FL:x, bogus, FR:0.1, SL:2", &[(idx("FL"), 2.0)], lo, hi),
+            merge_items("FL:x, bogus, FR:0.1, SL:2", &[(idx("FL"), Some(2.0))], lo, hi),
             ("FL:2, SL:2".into(), vec!["FL:x".to_string(), "bogus".into(), "FR:0.1".into()])
         );
         assert_eq!(merge_items("", &[], lo, hi), (String::new(), vec![]));
+        assert_eq!(merge_items("FL:2, FR:3", &[(idx("FL"), None)], lo, hi), ("FR:3".into(), vec![]), "None removes");
+    }
+
+    #[test]
+    fn wrap_azimuth_is_config_rs_rule() {
+        let active = "[spatial-audio-active]\ndevice=d\npositions=FL,FR\n";
+        for az in [0.0, 30.0, -30.0, 180.0, -180.0, 179.9, -179.9, 330.0, -330.0, 360.0, 540.0, -540.0, 720.25, -1e6] {
+            let c = crate::config::Config::from_text(active, &format!("[global]\nangles = FL:{az}\n"));
+            assert_eq!(c.angles[0].0, wrap_azimuth(az), "{az}");
+        }
+    }
+
+    #[test]
+    fn merge_angles_keeps_the_items_of_other_positions_as_written() {
+        let fl = 1u64 << idx("FL");
+        let new = |_| Some("FL:20:0".to_string());
+        assert_eq!(merge_angles("SL:100, FR:-25:x, FL:30, XX:1, FL:inf", fl, new), (Some("FL:20:0, FR:-25:x, SL:100".into()), vec!["XX:1".to_string(), "FL:inf".into()]));
+        assert_eq!(merge_angles("FR:-20, FR:-25:5", fl, new), (Some("FL:20:0, FR:-20, FR:-25:5".into()), vec![]), "in their order");
+        assert_eq!(merge_angles("FL:30", fl, |_| None), (None, vec![]), "an empty list");
     }
 
     #[test]
