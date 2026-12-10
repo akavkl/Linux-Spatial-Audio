@@ -291,8 +291,9 @@ impl PrivateSession {
         String::from_utf8_lossy(&o.stdout).into_owned()
     }
 
-    /// Starts `program`, its output to `log` in the session's dir.
-    fn spawn(&mut self, program: &str, args: &[&str], log: &str) {
+    /// Starts `program`, its output to `log` in the session's dir; its index
+    /// in `children`.
+    fn spawn(&mut self, program: &str, args: &[&str], log: &str) -> usize {
         let log = std::fs::File::create(self.dir.join(log)).unwrap();
         let child = self
             .cmd(program)
@@ -302,6 +303,18 @@ impl PrivateSession {
             .spawn()
             .unwrap_or_else(|e| panic!("{program} starts: {e}"));
         self.children.push(child);
+        self.children.len() - 1
+    }
+
+    /// Whether child `k` is still running.
+    fn running(&mut self, k: usize) -> bool {
+        self.children[k].try_wait().expect("the child's status").is_none()
+    }
+
+    /// Stops child `k`.
+    fn stop(&mut self, k: usize) {
+        let _ = self.children[k].kill();
+        let _ = self.children[k].wait();
     }
 
     /// The script's state file.
@@ -532,6 +545,21 @@ fn the_script_and_generated_config_in_a_private_session() {
     std::fs::copy(data.join("session-wireplumber.conf"), home.join(".config/wireplumber/wireplumber.conf.d/10-session-test.conf")).unwrap();
     s.spawn("pipewire", &["-c", "pipewire.conf"], "pipewire.log");
     wait_until("the private daemon's socket", 5, || s.run_dir().join(REMOTE).exists());
+
+    // A script that cannot load (a syntax error, a missing file, an API change
+    // after an update) must not stop WirePlumber, as a plugin that cannot load
+    // does not stop PipeWire (nofail): it runs without the script, and the
+    // Master still plays into the default device.
+    std::fs::write(&script, "this is not Lua (\n").unwrap();
+    let wp = s.spawn("wireplumber", &[], "wireplumber-broken-script.log");
+    wait_until("the Master's output linked by WirePlumber without the script", 5, || {
+        assert!(s.running(wp), "WirePlumber exited with the broken script (wireplumber-broken-script.log)");
+        s.links().contains(&("master_position.output".to_string(), "sink71".to_string()))
+    });
+    assert!(s.running(wp), "WirePlumber runs without the script");
+    assert!(s.active().is_empty(), "the broken script wrote no state file");
+    s.stop(wp);
+    std::fs::copy(project.join("wireplumber/spatial-audio.lua"), &script).unwrap();
     s.spawn("wireplumber", &[], "wireplumber.log");
 
     // The generated config: the three plugin sinks with their channels,

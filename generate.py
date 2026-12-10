@@ -911,7 +911,15 @@ WP_CONF_TEXT = """# Load the Linux Spatial Audio script (installed by
 wireplumber.components = [
   {
     name = spatial-audio.lua, type = script/lua
-    provides = custom.spatial-audio
+    provides = custom.spatial-audio.script
+  }
+  # Required, and it only wants the script (as WirePlumber's own hardware.audio
+  # wants its monitors): a script that cannot load is logged and skipped, and
+  # WirePlumber runs without it, as PipeWire runs without a plugin that cannot
+  # load (nofail). A required script would stop WirePlumber, and all audio.
+  {
+    type = virtual, provides = custom.spatial-audio
+    wants = [ custom.spatial-audio.script ]
   }
 ]
 
