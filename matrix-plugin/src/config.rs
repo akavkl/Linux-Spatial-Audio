@@ -32,7 +32,7 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use crate::positions::{AZ, EL, NAMES, N_POS};
+use crate::positions::{AZ, EL, IS_LFE, NAMES, N_POS};
 
 /// The nearest a speaker's distance may be set (m), and the lowest level trim (dB).
 pub const MIN_DISTANCE_M: f64 = 0.2;
@@ -41,6 +41,8 @@ pub const MIN_LEVEL_DB: f64 = -20.0;
 pub const LFE_GAIN_DB_RANGE: (f64, f64) = (-40.0, 20.0);
 /// The range of an elevation in `angles` (degrees; user, 2026-12-10).
 pub const ELEVATION_RANGE: (f64, f64) = (-90.0, 90.0);
+/// `crossover` (Hz): out of range, clamped with a warning.
+pub const CROSSOVER_RANGE: (f64, f64) = (40.0, 250.0);
 /// The ranges of `object_max_distance` and `object_min_distance` (m).
 pub const OBJECT_MAX_DISTANCE_RANGE: (f64, f64) = (0.0, 1000.0);
 pub const OBJECT_MIN_DISTANCE_RANGE: (f64, f64) = (0.01, 100.0);
@@ -107,6 +109,9 @@ pub struct Config {
     /// (m; `None`: not set, as far as the farthest one set) and its level
     /// trim (dB, 0 to `MIN_LEVEL_DB`). Only from the device's own section.
     pub distances: [Option<f64>; N_POS],
+    /// Speakers mode and pass-through: the crossover frequency (Hz) of each
+    /// small speaker (a device section's `crossover`); `None` = full range.
+    pub crossover: [Option<f64>; N_POS],
     pub levels: [f64; N_POS],
     /// Hidden, for tests: a file of filters (`input output tap0 tap1 ...` per
     /// line, channel indices) run through the convolution engine.
@@ -221,6 +226,7 @@ impl Config {
             hrtf: "/usr/share/libmysofa/default.sofa".to_string(),
             virtual_: "auto".to_string(),
             distances: [None; N_POS],
+            crossover: [None; N_POS],
             levels: [0.0; N_POS],
             test_fir: String::new(),
             test_virtual_out: false,
@@ -302,7 +308,22 @@ impl Config {
                     }
                     "hrtf" => c.hrtf = v.clone(),
                     "virtual" => c.virtual_ = v.clone(),
-                    "distances" | "levels" if pass == 0 => c.warnings.push(format!("{k}: only in a device section")),
+                    "distances" | "levels" | "crossover" if pass == 0 => c.warnings.push(format!("{k}: only in a device section")),
+                    "crossover" => {
+                        for item in v.split(',').filter(|s| !s.trim().is_empty()) {
+                            let parts: Vec<&str> = item.split(':').map(str::trim).collect();
+                            match (position_index(parts[0]), parts.get(1)) {
+                                (Some(i), _) if IS_LFE[i] => c.warnings.push(format!("crossover: ignored {:?} (subs are not high-passed)", item.trim())),
+                                (Some(i), Some(hz)) if parts.len() == 2 => {
+                                    let key = format!("crossover of {}", NAMES[i]);
+                                    if let Some(x) = number(&mut c.warnings, &key, hz, CROSSOVER_RANGE) {
+                                        c.crossover[i] = Some(x);
+                                    }
+                                }
+                                _ => c.warnings.push(format!("crossover: ignored {:?} (NAME:HZ)", item.trim())),
+                            }
+                        }
+                    }
                     "distances" | "levels" => {
                         for item in v.split(',').filter(|s| !s.trim().is_empty()) {
                             let parts: Vec<&str> = item.split(':').map(str::trim).collect();
@@ -483,6 +504,19 @@ mod tests {
         let c = Config::from_text(ACTIVE, "[global]\nangles = FL:25, FR:-25:90\n");
         assert_eq!((c.angles[fl], c.angles[fr]), ((25.0, EL[fl]), (-25.0, 90.0)));
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn crossovers_follow_the_rules_of_distances() {
+        let [fl, fr, sl, lfe] = ["FL", "FR", "SL", "LFE"].map(|n| position_index(n).unwrap());
+        let s = "[device \"alsa_output.x\"]\ncrossover = FL:80, FR:300, SL:x, LFE:80, AUX9:100\n";
+        let c = Config::from_text(ACTIVE, s);
+        assert_eq!((c.crossover[fl], c.crossover[fr], c.crossover[sl], c.crossover[lfe]), (Some(80.0), Some(250.0), None, None));
+        assert_eq!(c.warnings.len(), 4, "FR clamped, SL unreadable, LFE a sub, AUX9 unknown: {:?}", c.warnings);
+        let c = Config::from_text(ACTIVE, "[global]\ncrossover = FL:80\n");
+        assert!(c.crossover.iter().all(Option::is_none) && c.warnings.len() == 1, "{:?}", c.warnings);
+        let c = Config::from_text(ACTIVE, "");
+        assert!(c.crossover.iter().all(Option::is_none) && c.warnings.is_empty());
     }
 
     #[test]
