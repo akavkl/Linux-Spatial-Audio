@@ -1,10 +1,23 @@
 //! The PipeWire side against a private PipeWire daemon (its own socket,
-//! runtime and config directories; a dummy driver and a null sink, no real
-//! device). Skipped when the `pipewire` binary is missing. One test function:
-//! the PipeWire environment variables are process-wide.
+//! runtime and config directories; a dummy driver and null sinks, no real
+//! device).
+//!
+//! `against_a_private_daemon`: the command's PipeWire code, in this process.
+//! Skipped when the `pipewire` binary is missing. It sets the PipeWire
+//! environment variables, which are process-wide, so it is the only test here
+//! that uses PipeWire in this process.
+//!
+//! `the_script_and_generated_config_in_a_private_session`: generate.py's
+//! install into a temporary HOME, then the PipeWire config it writes and the
+//! WirePlumber script it installs, in a private PipeWire and WirePlumber. Only
+//! child processes, each given an environment of its own (nothing of the
+//! user's session), so it runs beside the other. Needs a built plugin:
+//! `SPATIAL_AUDIO_TEST_PLUGIN=<built .so>`; skipped without it.
 
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -169,4 +182,388 @@ fn against_a_private_daemon() {
     std::fs::write(&tmp, "serial=1\n").unwrap();
     std::fs::rename(&tmp, paths.status(0)).unwrap();
     wait_until("the status file seen", 3, || shared.lock().unwrap().files & STATUS != 0);
+}
+
+// ---------------------------------------------------------------- the session
+
+/// generate.py's own `main()`, with its two build steps swapped for built
+/// files and positions.rs written to a path of the test's.
+const INSTALL: &str = "\
+import sys
+project, so, cli, gui, positions = sys.argv[1:6]
+sys.path.insert(0, project)
+import generate as g
+g.build_plugin = lambda intrinsics, target_dir=None: so
+g.build_control = lambda: (cli, gui)
+g.POSITIONS_RS = positions
+sys.argv = ['generate.py']
+g.main()
+";
+
+/// The private daemon's socket name (`session-pipewire.conf`).
+const REMOTE: &str = "session-0";
+
+/// v1's files, which generate.py removes (its `V1_FILES`, under HOME).
+const V1_FILES: [&str; 3] = [
+    ".config/pipewire/pipewire.conf.d/60-master-ambisonics.conf",
+    ".local/share/wireplumber/scripts/master-ambisonics.lua",
+    ".config/wireplumber/wireplumber.conf.d/60-master-ambisonics.conf",
+];
+
+/// The plugin sinks and their Serial controls.
+const SERIAL_CONTROLS: [(&str, &str); 3] =
+    [("master_position", "master:Serial"), ("master_ambisonics", "dec:Serial"), ("master_objects", "obj:Serial")];
+
+/// A temporary HOME and runtime dir, and the processes started in them.
+struct PrivateSession {
+    dir: PathBuf,
+    children: Vec<Child>,
+}
+
+impl PrivateSession {
+    fn home(&self) -> PathBuf {
+        self.dir.join("home")
+    }
+
+    fn run_dir(&self) -> PathBuf {
+        self.dir.join("run")
+    }
+
+    /// `program` with this session's environment only.
+    fn cmd(&self, program: &str) -> Command {
+        let mut c = Command::new(program);
+        c.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home())
+            .env("XDG_RUNTIME_DIR", self.run_dir())
+            .env("PIPEWIRE_RUNTIME_DIR", self.run_dir())
+            .env("PIPEWIRE_CONFIG_DIR", self.home().join(".config/pipewire"))
+            .env("PIPEWIRE_REMOTE", REMOTE)
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", self.run_dir().join("no-bus").display()))
+            .stdin(Stdio::null());
+        c
+    }
+
+    /// Runs `program` to its end; its standard output.
+    fn out(&self, program: &str, args: &[&str]) -> String {
+        let o = self.cmd(program).args(args).output().unwrap_or_else(|e| panic!("{program} runs: {e}"));
+        assert!(o.status.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    /// Starts `program`, its output to `log` in the session's dir.
+    fn spawn(&mut self, program: &str, args: &[&str], log: &str) {
+        let log = std::fs::File::create(self.dir.join(log)).unwrap();
+        let child = self
+            .cmd(program)
+            .args(args)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap_or_else(|e| panic!("{program} starts: {e}"));
+        self.children.push(child);
+    }
+
+    /// The script's state file.
+    fn active(&self) -> HashMap<String, String> {
+        keyfile(&self.home().join(".local/state/wireplumber/spatial-audio-active"))
+    }
+
+    fn serial(&self) -> u64 {
+        self.active().get("serial").and_then(|v| v.parse().ok()).expect("a serial in the state file")
+    }
+
+    /// Whether the state file holds all of `want`.
+    fn active_has(&self, want: &[(&str, &str)]) -> bool {
+        let a = self.active();
+        want.iter().all(|(k, v)| a.get(*k).map(String::as_str) == Some(*v))
+    }
+
+    /// node.name -> (id, object.serial), from `pw-cli ls Node`.
+    fn nodes(&self) -> HashMap<String, (u32, String)> {
+        let mut out = HashMap::new();
+        let (mut id, mut serial) = (None, None);
+        for l in self.out("pw-cli", &["ls", "Node"]).lines().map(str::trim) {
+            if let Some(rest) = l.strip_prefix("id ") {
+                id = rest.split(',').next().and_then(|v| v.parse().ok());
+                serial = None;
+            } else if let Some(v) = l.strip_prefix("object.serial = ") {
+                serial = Some(v.trim_matches('"').to_string());
+            } else if let Some(v) = l.strip_prefix("node.name = ")
+                && let (Some(i), Some(s)) = (id, serial.clone())
+            {
+                out.insert(v.trim_matches('"').to_string(), (i, s));
+            }
+        }
+        out
+    }
+
+    /// The value that follows `String "<key>"` in a node's Props
+    /// (`pw-cli enum-params`): `Int 3` gives "3", `String "none"` gives "none".
+    fn props_value(&self, node: &str, key: &str) -> Option<String> {
+        let (id, _) = self.nodes().get(node).cloned()?;
+        let text = self.out("pw-cli", &["enum-params", &id.to_string(), "Props"]);
+        let want = format!("String \"{key}\"");
+        let mut lines = text.lines().map(str::trim);
+        while let Some(l) = lines.next() {
+            if l == want {
+                let v = lines.next()?;
+                return Some(v.split_once(' ').map_or(v, |(_, x)| x).trim_matches('"').to_string());
+            }
+        }
+        None
+    }
+
+    /// Subject id -> `target.object`, from the default metadata.
+    fn targets(&self) -> HashMap<u32, String> {
+        self.out("pw-metadata", &["-n", "default"])
+            .lines()
+            .filter_map(|l| {
+                let (id, rest) = l.strip_prefix("update: id:")?.split_once(' ')?;
+                let value = rest.strip_prefix("key:'target.object' value:'")?.split('\'').next()?;
+                Some((id.parse().ok()?, value.to_string()))
+            })
+            .collect()
+    }
+
+    /// (output node, input node) of every link, from `pw-link -l`.
+    fn links(&self) -> HashSet<(String, String)> {
+        let node = |port: &str| port.rsplit_once(':').map_or(port, |(n, _)| n).to_string();
+        let mut out = HashSet::new();
+        let mut port = String::new();
+        for l in self.out("pw-link", &["-l"]).lines() {
+            match l.trim_start().strip_prefix("|<- ") {
+                Some(from) => {
+                    out.insert((node(from), node(&port)));
+                }
+                None if !l.trim_start().starts_with('|') => port = l.trim().to_string(),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// How many input ports `pw-link -i` lists for `node`.
+    fn input_ports(&self, node: &str) -> usize {
+        self.out("pw-link", &["-i"]).lines().filter(|l| l.split_once(':').is_some_and(|(n, _)| n == node)).count()
+    }
+
+    /// Waits until the three plugins' Serial controls hold `serial`.
+    fn wait_serial_controls(&self, serial: u64) {
+        wait_until(&format!("the Serial controls at {serial}"), 5, || {
+            SERIAL_CONTROLS.iter().all(|(node, control)| {
+                self.props_value(node, control).and_then(|v| v.parse::<f64>().ok()) == Some(serial as f64)
+            })
+        });
+    }
+
+    /// Waits until Master Ambisonics' and Master Objects' outputs target
+    /// `device` and the three outputs are linked to it.
+    fn wait_routed_to(&self, device: &str) {
+        wait_until(&format!("the outputs routed to {device}"), 5, || {
+            let (nodes, targets, links) = (self.nodes(), self.targets(), self.links());
+            let Some((_, dserial)) = nodes.get(device) else { return false };
+            let targeted = ["master_ambisonics.output", "master_objects.output"]
+                .iter()
+                .all(|o| nodes.get(*o).and_then(|(id, _)| targets.get(id)) == Some(dserial));
+            let linked = ["master_position.output", "master_ambisonics.output", "master_objects.output"]
+                .iter()
+                .all(|o| links.contains(&(o.to_string(), device.to_string())));
+            targeted && linked
+        });
+    }
+
+    /// Makes `name` the default sink.
+    fn set_default_sink(&self, name: &str) {
+        let value = format!("{{ \"name\": \"{name}\" }}");
+        self.out("pw-metadata", &["0", "default.configured.audio.sink", &value, "Spa:String:JSON"]);
+    }
+}
+
+impl Drop for PrivateSession {
+    fn drop(&mut self) {
+        for c in self.children.iter_mut().rev() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if std::thread::panicking() {
+            eprintln!("the session test's files and logs are kept in {}", self.dir.display());
+        } else {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// `key=value` lines (a keyfile or a plugin status file); empty when missing.
+fn keyfile(path: &Path) -> HashMap<String, String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+/// A WAV file of `secs` seconds of silence (16-bit stereo, 48 kHz).
+fn write_silence(path: &Path, secs: u32) {
+    let (rate, channels, bytes) = (48_000u32, 2u16, 2u16);
+    let frame = u32::from(channels * bytes);
+    let data = rate * secs * frame;
+    let mut w = Vec::with_capacity(44 + data as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&channels.to_le_bytes());
+    w.extend_from_slice(&rate.to_le_bytes());
+    w.extend_from_slice(&(rate * frame).to_le_bytes());
+    w.extend_from_slice(&(channels * bytes).to_le_bytes());
+    w.extend_from_slice(&(bytes * 8).to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data.to_le_bytes());
+    w.resize(44 + data as usize, 0);
+    std::fs::write(path, w).unwrap();
+}
+
+#[test]
+fn the_script_and_generated_config_in_a_private_session() {
+    let Some(plugin) = std::env::var_os("SPATIAL_AUDIO_TEST_PLUGIN") else {
+        eprintln!("skipped: SPATIAL_AUDIO_TEST_PLUGIN=<built .so> runs the session test");
+        return;
+    };
+    let plugin = std::fs::canonicalize(&plugin).expect("SPATIAL_AUDIO_TEST_PLUGIN names a built plugin");
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (project, data) = (crate_dir.parent().unwrap().to_path_buf(), crate_dir.join("tests/data"));
+    let dir = std::env::temp_dir().join(format!("sa-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["home", "run", "built"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let mut s = PrivateSession { dir: dir.clone(), children: Vec::new() };
+    let home = s.home();
+
+    // generate.py's install: its main() into the temporary HOME, with the
+    // given plugin and stand-ins for the command and the GUI.
+    for f in V1_FILES {
+        let p = home.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "v1\n").unwrap();
+    }
+    let (cli, gui, positions) = (dir.join("built/spatial-audio"), dir.join("built/spatial-audio-gui"), dir.join("built/positions.rs"));
+    std::fs::write(&cli, "#!/bin/sh\necho the command's stand-in\n").unwrap();
+    std::fs::write(&gui, "#!/bin/sh\necho the GUI's stand-in\n").unwrap();
+    let project_positions = project.join("matrix-plugin/src/positions.rs");
+    let positions_mtime = std::fs::metadata(&project_positions).unwrap().modified().unwrap();
+    let o = s
+        .cmd("python3")
+        // Bytecode only in the session's dir: none read from or left in the project.
+        .args(["-I", "-X", &format!("pycache_prefix={}", dir.join("pycache").display()), "-c", INSTALL])
+        .args([&project, &plugin, &cli, &gui, &positions])
+        .output()
+        .expect("python3 runs");
+    assert!(o.status.success(), "generate.py's main(): {}", String::from_utf8_lossy(&o.stderr));
+    let same = |a: &Path, b: &Path| matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y);
+    let installed_so = home.join(".local/lib/ladspa/master-ambisonics.so");
+    assert!(same(&installed_so, &plugin), "the plugin installed");
+    let script = home.join(".local/share/wireplumber/scripts/spatial-audio.lua");
+    assert!(same(&script, &project.join("wireplumber/spatial-audio.lua")), "the script installed");
+    for (dest, built) in [(".local/bin/spatial-audio", &cli), (".local/bin/spatial-audio-gui", &gui)] {
+        let p = home.join(dest);
+        assert!(same(&p, built), "{dest} installed");
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o755, "{dest} is executable");
+    }
+    let pw_conf = std::fs::read_to_string(home.join(".config/pipewire/pipewire.conf.d/60-spatial-audio.conf")).expect("the PipeWire config");
+    assert!(pw_conf.contains(&format!("plugin = \"{}\"", installed_so.display())), "the config loads the installed plugin");
+    assert!(home.join(".config/wireplumber/wireplumber.conf.d/60-spatial-audio.conf").exists(), "the WirePlumber config");
+    let desktop = std::fs::read_to_string(home.join(".local/share/applications/spatial-audio.desktop")).expect("the menu entry");
+    assert!(desktop.contains(&format!("Exec={}", home.join(".local/bin/spatial-audio-gui").display())), "the menu entry starts the GUI");
+    for f in V1_FILES {
+        assert!(!home.join(f).exists(), "v1's {f} removed");
+    }
+    assert!(std::fs::read_to_string(&positions).unwrap().contains("pub const"), "positions.rs written where it was sent");
+    assert_eq!(std::fs::metadata(&project_positions).unwrap().modified().unwrap(), positions_mtime, "the project's positions.rs untouched");
+
+    // A private PipeWire with what generate.py wrote, and WirePlumber with the
+    // script it installed (no hardware monitors, no session bus).
+    let pw_dir = home.join(".config/pipewire");
+    std::fs::copy(data.join("session-pipewire.conf"), pw_dir.join("pipewire.conf")).unwrap();
+    std::fs::copy("/usr/share/pipewire/client.conf", pw_dir.join("client.conf")).unwrap();
+    std::fs::copy(data.join("session-wireplumber.conf"), home.join(".config/wireplumber/wireplumber.conf.d/10-session-test.conf")).unwrap();
+    s.spawn("pipewire", &["-c", "pipewire.conf"], "pipewire.log");
+    wait_until("the private daemon's socket", 5, || s.run_dir().join(REMOTE).exists());
+    s.spawn("wireplumber", &[], "wireplumber.log");
+
+    // The generated config: the three plugin sinks with their channels,
+    // their outputs linked to the default sink (the outputs' ports follow the
+    // device's channels once linked).
+    s.wait_routed_to("sink71");
+    for (node, n) in [("master_position", 35), ("master_ambisonics", 64), ("master_objects", 64)] {
+        assert_eq!(s.input_ports(node), n, "{node}'s input ports");
+    }
+
+    // The state file: the device's facts and PipeWire's clock settings, with
+    // a serial that the three plugins' Serial controls get.
+    wait_until("the state file for sink71", 5, || {
+        s.active_has(&[
+            ("device", "sink71"),
+            ("positions", "FL,FR,FC,LFE,RL,RR,SL,SR"),
+            ("type", "speakers"),
+            ("allowed_rates", "44100,48000"),
+            ("min_quantum", "64"),
+            ("clock_rate", "48000"),
+        ])
+    });
+    let mut serial = s.serial();
+    s.wait_serial_controls(serial);
+
+    // A poke (what the command sets after a settings change): a new serial.
+    s.out("pw-metadata", &["-n", "spatial-audio", "0", "spatial-audio.changed", "1"]);
+    wait_until("a new serial after the poke", 5, || s.serial() > serial);
+    serial = s.serial();
+    s.wait_serial_controls(serial);
+
+    // Following the device: headphones by form factor, outputs moved.
+    s.set_default_sink("phones");
+    wait_until("the state file for phones", 5, || s.active_has(&[("device", "phones"), ("positions", "FL,FR"), ("type", "headphones")]));
+    assert!(s.serial() > serial, "a new serial for a new device");
+    serial = s.serial();
+    s.wait_serial_controls(serial);
+    s.wait_routed_to("phones");
+
+    // PipeWire's clock settings followed.
+    s.out("pw-metadata", &["-n", "settings", "0", "clock.min-quantum", "128"]);
+    wait_until("min_quantum 128 in the state file", 5, || s.active_has(&[("min_quantum", "128")]));
+    assert!(s.serial() > serial, "a new serial for a new min-quantum");
+    serial = s.serial();
+    s.wait_serial_controls(serial);
+
+    // A 16-bit device: shaped5 while the Master plays into it; the plugin
+    // runs from the generated config, its status in the private runtime dir.
+    s.set_default_sink("sink16");
+    wait_until("the state file for sink16", 5, || s.active_has(&[("device", "sink16")]));
+    s.wait_routed_to("sink16");
+    let silence = dir.join("silence.wav");
+    write_silence(&silence, 60);
+    s.spawn("pw-play", &[silence.to_str().unwrap()], "pw-play.log");
+    wait_until("dither shaped5 on sink16", 5, || s.props_value("sink16", "dither.method").as_deref() == Some("shaped5"));
+    let status = s.run_dir().join("spatial-audio/master.status");
+    wait_until("the Master's status for sink16, tables built", 10, || {
+        let k = keyfile(&status);
+        k.get("device").map(String::as_str) == Some("sink16") && k.get("hrtf_tables").map(String::as_str) == Some("built")
+    });
+
+    // spatial-audio.reactivate suspends the Master's sinks: a new plugin
+    // instance writes its status anew; nothing rewrites it without the key.
+    let inode = || std::fs::metadata(&status).map(|m| m.ino()).ok();
+    let before = inode();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(inode(), before, "the status file stays while nothing changes");
+    s.out("pw-metadata", &["-n", "spatial-audio", "0", "spatial-audio.reactivate", "1"]);
+    wait_until("a new plugin instance after the reactivate", 5, || inode() != before);
+
+    // Moving on from the 16-bit device restores its dither.
+    s.set_default_sink("sink71");
+    wait_until("the state file for sink71 again", 5, || s.active_has(&[("device", "sink71")]));
+    wait_until("sink16's dither restored", 5, || s.props_value("sink16", "dither.method").as_deref() == Some("none"));
 }
