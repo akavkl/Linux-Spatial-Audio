@@ -25,6 +25,7 @@ use crate::engine::{self, Fir, Pair, Timing};
 use crate::geometry::Hull;
 use crate::virt::{self, Virtualization};
 use crate::ctc;
+use crate::crossover::{self, Biquad};
 use crate::positions::{IS_LFE, NAMES, N_POS, ZERO};
 use crate::sh::{self, NCH, ORDER};
 
@@ -84,11 +85,54 @@ pub struct Design {
     /// filters and `latency`: the gain path of output o reads its inputs
     /// `gain_delay + comp.delay[o]` samples late. None in every other mode.
     pub comp: Compensation,
+    /// Bass management (a device section's `crossover`): None when no live
+    /// speaker has a crossover, in headphones mode and with test filters.
+    pub bass: Option<Bass>,
 }
 
 /// Speakers mode's correction per output: each real speaker is delayed and
 /// turned down as if it stood at the farthest one's distance, then trimmed by
 /// its level setting.
+/// Bass rows at most: the gain path renders them as outputs N_POS.., and the
+/// live mask is 64 bits.
+pub const BUS_MAX: usize = 28;
+/// With virtual speakers the crosstalk filters pan only below ~168 Hz
+/// (`ctc.rs`), which approach A needs below the crossover.
+pub const CROSSOVER_MAX_VIRTUAL: f64 = 120.0;
+
+/// One bass row: a crossover group's bus for one bass speaker, with that
+/// speaker's delay (the gain path's own plus its distance compensation).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BusRow {
+    pub group: usize,
+    pub target: u8,
+    pub delay: u32,
+}
+
+/// Bass management for a design (approach A, user 2026-12-10).
+#[derive(Clone, Debug)]
+pub struct Bass {
+    /// Crossover frequency (Hz) of each group.
+    pub groups: Vec<f64>,
+    pub rows: Vec<BusRow>,
+    /// rows x n_in: each input's low-band gain onto the group's small
+    /// speakers, times the target's compensation gain / the bass speakers.
+    pub bus_gains: Vec<f32>,
+    /// (output, group): high-passed.
+    pub small: Vec<(u8, usize)>,
+    /// (output, group): the group's allpass.
+    pub full: Vec<(u8, usize)>,
+    /// The bass speakers (the subs, else the full-range speakers).
+    pub targets: Vec<u8>,
+    pub lp: Vec<[Biquad; 2]>,
+    pub hp: Vec<[Biquad; 2]>,
+    pub ap: Vec<Biquad>,
+    /// No speaker can play the bass (every speaker small, no sub).
+    pub dropped: bool,
+    /// The crossovers were held to CROSSOVER_MAX_VIRTUAL (virtual speakers).
+    pub capped: bool,
+}
+
 pub struct Compensation {
     /// Samples.
     pub delay: [u32; N_POS],
@@ -542,6 +586,7 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
         rendering: format!("headphones: {what} from {} ({:?}, blocks up to {b_max})", cfg.hrtf, timing),
         imaginary: Vec::new(),
         comp: Compensation::none(),
+        bass: None,
     })
 }
 
@@ -571,6 +616,7 @@ fn stand_in(kind: Kind, cfg: &Config, rate: u32) -> Design {
         rendering: "headphones: panning while the HRTF tables are built".to_string(),
         imaginary,
         comp: Compensation::none(),
+        bass: None,
     }
 }
 
@@ -624,6 +670,7 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
         rendering,
         imaginary,
         comp: Compensation::none(),
+        bass: None,
     })
 }
 
@@ -667,6 +714,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             rendering: format!("speakers: panning, no virtual speaker needed{dropped}{note}"),
             imaginary,
             comp,
+            bass: None,
         });
     }
     if cfg.test_virtual_out {
@@ -695,6 +743,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             rendering: format!("speakers (test): virtual {} on spare outputs{note}", virt::names(&v.virt)),
             imaginary,
             comp,
+            bass: None,
         });
     }
     let tau = ctc::tau_samples(rate as f64);
@@ -724,6 +773,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             rendering: format!("speakers: panning while the HRTF tables are built{note}"),
             imaginary: imag0,
             comp,
+            bass: None,
         });
     };
     // The limits a speaker's delay must keep, before anything is computed or
@@ -788,7 +838,140 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
         ),
         imaginary,
         comp,
+        bass: None,
     })
+}
+
+/// Bass management (approach A): the small speakers (a crossover), the
+/// bass speakers (the subs, else the full-range speakers), and per crossover
+/// group a bus row for each bass speaker: every input's low-band gain onto
+/// the group's small speakers (the direct gains before compensation, plus
+/// the virtual feeds through the crosstalk filters' low-band pan), summed
+/// coherently, at the bass speaker's compensation gain / their number and
+/// with its delay. Without a sub, LFE-type inputs go to the full-range
+/// speakers too. The bus counts in the energies through the low-pass.
+fn bass_plan(kind: Kind, cfg: &Config, rate: u32, d: &mut Design) -> Result<Option<Bass>, String> {
+    if cfg.mode == Mode::Headphones || !cfg.test_fir.is_empty() {
+        return Ok(None);
+    }
+    let n_in = kind.n_in();
+    let live = |o: usize| d.live >> o & 1 != 0;
+    let virtual_speakers = d.feeds.as_ref().is_some_and(|f| !f.virt.is_empty());
+    let mut capped = false;
+    let mut small_f = Vec::new();
+    for o in (0..N_POS).filter(|&o| live(o) && !IS_LFE[o]) {
+        if let Some(mut f) = cfg.crossover[o] {
+            if virtual_speakers && f > CROSSOVER_MAX_VIRTUAL {
+                f = CROSSOVER_MAX_VIRTUAL;
+                capped = true;
+            }
+            small_f.push((o, f));
+        }
+    }
+    if small_f.is_empty() {
+        return Ok(None);
+    }
+    let mut groups: Vec<f64> = small_f.iter().map(|&(_, f)| f).collect();
+    groups.sort_by(f64::total_cmp);
+    groups.dedup();
+    let small: Vec<(u8, usize)> = small_f.iter().map(|&(o, f)| (o as u8, groups.iter().position(|&g| g == f).unwrap())).collect();
+    // The device's LFE-type channels (the scene's design never feeds them,
+    // so they are not live there until a bass row targets them).
+    let subs: Vec<usize> = (0..N_POS).filter(|&o| cfg.positions >> o & 1 != 0 && IS_LFE[o]).collect();
+    let fulls: Vec<usize> = (0..N_POS).filter(|&o| live(o) && !IS_LFE[o] && cfg.crossover[o].is_none()).collect();
+    // Without a sub, LFE-type inputs go to the full-range speakers (split, coherent).
+    if kind == Kind::Master && subs.is_empty() && !fulls.is_empty() {
+        let lfe_g = 10f64.powf(cfg.lfe_gain_db / 20.0);
+        for i in (0..N_POS).filter(|&i| IS_LFE[i]) {
+            for o in 0..N_POS {
+                d.gains[o * n_in + i] = 0.0;
+                d.energy[o * n_in + i] = 0.0;
+            }
+            for &t in &fulls {
+                let g = (lfe_g / fulls.len() as f64 * d.comp.gain[t]) as f32;
+                d.gains[t * n_in + i] = g;
+                d.energy[t * n_in + i] = g * g;
+            }
+        }
+    }
+    // Low-band gains onto every output, before compensation.
+    let mut low = vec![0f64; N_POS * n_in];
+    for o in (0..N_POS).filter(|&o| d.comp.gain[o] > 0.0) {
+        for i in 0..n_in {
+            low[o * n_in + i] = d.gains[o * n_in + i] as f64 / d.comp.gain[o];
+        }
+    }
+    if let Some(feeds) = d.feeds.as_ref().filter(|f| !f.virt.is_empty()) {
+        let v = virt::choose(cfg)?;
+        for (k, (&t, &(a, b))) in v.virt.iter().zip(&v.pairs).enumerate() {
+            let (pl, pr) = ctc::pan(cfg.angles[t].0, cfg.angles[a].0, cfg.angles[b].0);
+            for i in 0..n_in {
+                let x = feeds.gains[k * n_in + i] as f64;
+                low[a * n_in + i] += x * pl;
+                low[b * n_in + i] += x * pr;
+            }
+        }
+    }
+    let targets = if subs.is_empty() { fulls.clone() } else { subs };
+    let n_rows = if targets.is_empty() { 0 } else { groups.len() * targets.len() };
+    if n_rows > BUS_MAX {
+        return Err(format!("bass management needs {n_rows} bus rows (crossover groups x bass speakers), more than the {BUS_MAX} supported"));
+    }
+    let (mut rows, mut bus_gains) = (Vec::new(), Vec::new());
+    for (g, &fc) in groups.iter().enumerate() {
+        if targets.is_empty() {
+            break;
+        }
+        let bus: Vec<f64> = (0..n_in).map(|i| small.iter().filter(|s| s.1 == g).map(|&(o, _)| low[o as usize * n_in + i]).sum()).collect();
+        let e_lp = crossover::lowpass_energy(fc, rate as f64) as f32;
+        for &t in &targets {
+            d.live |= 1 << t;
+            let k = d.comp.gain[t] / targets.len() as f64;
+            rows.push(BusRow { group: g, target: t as u8, delay: d.gain_delay as u32 + d.comp.delay[t] });
+            for (i, &b) in bus.iter().enumerate() {
+                let x = (b * k) as f32;
+                bus_gains.push(x);
+                d.energy[t * n_in + i] += x * x * e_lp;
+            }
+        }
+    }
+    // Each full-range speaker: the allpass of the group whose small speakers
+    // share most of its sources (group 0 when it shares none).
+    let full = fulls
+        .iter()
+        .map(|&f| {
+            let share = |g: usize| -> f64 {
+                (0..n_in).map(|i| low[f * n_in + i].abs() * small.iter().filter(|s| s.1 == g).map(|&(o, _)| low[o as usize * n_in + i].abs()).sum::<f64>()).sum()
+            };
+            let best = (0..groups.len()).max_by(|&a, &b| share(a).total_cmp(&share(b))).unwrap_or(0);
+            (f as u8, if share(best) > 0.0 { best } else { 0 })
+        })
+        .collect();
+    let r = rate as f64;
+    Ok(Some(Bass {
+        lp: groups.iter().map(|&f| crossover::lr4_lowpass(f, r)).collect(),
+        hp: groups.iter().map(|&f| crossover::lr4_highpass(f, r)).collect(),
+        ap: groups.iter().map(|&f| crossover::lr4_allpass(f, r)).collect(),
+        dropped: targets.is_empty(),
+        targets: targets.iter().map(|&t| t as u8).collect(),
+        groups,
+        rows,
+        bus_gains,
+        small,
+        full,
+        capped,
+    }))
+}
+
+impl Bass {
+    /// For the status: what is high-passed and where its bass goes.
+    pub fn describe(&self) -> String {
+        let names = |v: &mut dyn Iterator<Item = u8>| v.map(|o| NAMES[o as usize]).collect::<Vec<_>>().join(",");
+        let hz = self.groups.iter().map(|f| format!("{f} Hz")).collect::<Vec<_>>().join(", ");
+        let to = if self.dropped { "dropped (no speaker plays it)".to_string() } else { names(&mut self.targets.iter().copied()) };
+        let cap = if self.capped { format!("; crossover held to {CROSSOVER_MAX_VIRTUAL} Hz with virtual speakers") } else { String::new() };
+        format!("{} -> {to} ({hz}){cap}", names(&mut self.small.iter().map(|s| s.0)))
+    }
 }
 
 /// The part of a configuration a design depends on (the rate is keyed apart).
@@ -818,6 +1001,7 @@ pub fn get(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Arc<
     }
     let mut d = compute(kind, &key, rate, allow_slow)?;
     d.no_headroom = key.test_no_headroom;
+    d.bass = bass_plan(kind, &key, rate, &mut d)?;
     // lfe_gain_db is the LFE's own level, not a fold: the beds' headroom counts
     // an LFE-type input at no more than unity level, so a boost turns no other
     // input down while LFE plays (user, 2026-12-10: "volume should match for
@@ -997,6 +1181,101 @@ mod tests {
                 assert!(d.gain_delay + d.comp.max_delay() as usize + engine::MAX_N <= engine::RING, "{rate}");
             }
         }
+    }
+
+    fn bass_cfg(positions: &str, settings: &str) -> Config {
+        Config::from_text(&format!("[a]\nserial=1\ndevice=d\npositions={positions}\ntype=speakers\n"), &format!("[device \"d\"]\n{settings}"))
+    }
+
+    fn pos(n: &str) -> usize {
+        NAMES.iter().position(|m| *m == n).unwrap()
+    }
+
+    #[test]
+    fn no_crossover_means_no_bass_plan() {
+        for (p, mode) in [("FL,FR,FC,LFE,RL,RR,SL,SR", "passthrough"), ("FL,FR,FC,LFE,RL,RR,SL,SR", "speakers\nvirtual = none")] {
+            assert!(get(Kind::Master, &bass_cfg(p, &format!("mode = {mode}\n")), 48000, true).unwrap().bass.is_none());
+        }
+    }
+
+    #[test]
+    fn small_mains_send_their_bass_to_the_sub() {
+        let c = bass_cfg("FL,FR,FC,LFE,RL,RR,SL,SR", "mode = passthrough\ncrossover = FL:80, FR:80, FC:80, RL:80, RR:80, SL:80, SR:80\n");
+        let d = get(Kind::Master, &c, 48000, true).unwrap();
+        let b = d.bass.as_ref().expect("a bass plan");
+        assert_eq!((b.groups.clone(), b.rows.len(), b.small.len(), b.full.len()), (vec![80.0], 1, 7, 0));
+        assert_eq!(b.rows[0].target as usize, pos("LFE"));
+        let g = |n: &str| b.bus_gains[pos(n)];
+        assert_eq!((g("FL"), g("FC"), g("LFE")), (1.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn bass_without_a_sub_goes_to_the_full_range_speakers() {
+        let c = bass_cfg("FL,FR,FC,SL,SR", "mode = passthrough\ncrossover = SL:80, SR:80\n");
+        let b = get(Kind::Master, &c, 48000, true).unwrap().bass.clone().expect("a bass plan");
+        let targets: Vec<usize> = b.rows.iter().map(|r| r.target as usize).collect();
+        assert_eq!(targets, vec![pos("FL"), pos("FR"), pos("FC")]);
+        for r in 0..3 {
+            assert!((b.bus_gains[r * N_POS + pos("SL")] - 1.0 / 3.0).abs() < 1e-6, "row {r}");
+        }
+    }
+
+    #[test]
+    fn lfe_without_a_sub_goes_to_the_full_range_speakers() {
+        let d = get(Kind::Master, &bass_cfg("FL,FR,FC,SL,SR", "mode = passthrough\ncrossover = SL:80, SR:80\n"), 48000, true).unwrap();
+        let lfe = pos("LFE");
+        for n in ["FL", "FR", "FC"] {
+            assert!((d.gains[pos(n) * N_POS + lfe] - 1.0 / 3.0).abs() < 1e-6, "{n}: {}", d.gains[pos(n) * N_POS + lfe]);
+        }
+        for n in ["SL", "SR"] {
+            assert_eq!(d.gains[pos(n) * N_POS + lfe], 0.0, "{n}");
+        }
+    }
+
+    #[test]
+    fn all_small_no_sub_drops_the_bass() {
+        let b = get(Kind::Master, &bass_cfg("FL,FR", "mode = passthrough\ncrossover = FL:80, FR:80\n"), 48000, true).unwrap().bass.clone().expect("a bass plan");
+        assert!(b.dropped && b.rows.is_empty() && b.small.len() == 2);
+    }
+
+    #[test]
+    fn rows_carry_the_bass_speakers_timing() {
+        let c = bass_cfg("FL,FR,FC,LFE,RL,RR,SL,SR", "mode = speakers\nvirtual = none\ncrossover = FL:80, FR:80\ndistances = FL:2, FR:2, LFE:1, FC:3\n");
+        let d = get(Kind::Master, &c, 48000, true).unwrap();
+        let b = d.bass.as_ref().expect("a bass plan");
+        assert!(d.comp.delay[pos("LFE")] > 0);
+        assert_eq!(b.rows, vec![BusRow { group: 0, target: pos("LFE") as u8, delay: d.gain_delay as u32 + d.comp.delay[pos("LFE")] }]);
+    }
+
+    #[test]
+    fn virtual_speakers_cap_the_crossover() {
+        let d = get(Kind::Master, &bass_cfg("FL,FR,LFE", "mode = speakers\ncrossover = FL:200, FR:200\n"), 48000, true).unwrap();
+        let b = d.bass.as_ref().expect("a bass plan");
+        assert_eq!((b.groups.clone(), b.capped), (vec![CROSSOVER_MAX_VIRTUAL], true));
+    }
+
+    #[test]
+    fn the_scene_follows_the_same_routing() {
+        let c = bass_cfg("FL,FR,FC,LFE,RL,RR,SL,SR", "mode = passthrough\ncrossover = FL:80, FR:80, SL:80, SR:80\n");
+        let d = get(Kind::Decoder, &c, 48000, true).unwrap();
+        let b = d.bass.as_ref().expect("a bass plan");
+        for k in 0..NCH {
+            let want: f32 = ["FL", "FR", "SL", "SR"].iter().map(|n| d.gains[pos(n) * NCH + k]).sum();
+            assert!((b.bus_gains[k] - want).abs() < 1e-6, "ACN {k}");
+        }
+    }
+
+    #[test]
+    fn too_many_bus_rows_are_refused() {
+        let c = bass_cfg("FL,FR,FC,SL,SR,RL,RR,TFL,TFR,TRL,TRR,TFC,TRC,FLW,FRW,RLC,RRC", "mode = passthrough\ncrossover = RLC:80, RRC:100\n");
+        let e = get(Kind::Master, &c, 48000, true).err().expect("refused: 2 groups x 15 speakers");
+        assert!(e.contains("bus rows"), "{e}");
+    }
+
+    #[test]
+    fn full_range_speakers_get_the_allpass_of_their_group() {
+        let b = get(Kind::Master, &bass_cfg("FL,FR,FC,LFE,SL,SR", "mode = passthrough\ncrossover = SL:80, SR:80\n"), 48000, true).unwrap().bass.clone().expect("a bass plan");
+        assert!(b.full.contains(&(pos("FL") as u8, 0)), "{:?}", b.full);
     }
 
     #[test]

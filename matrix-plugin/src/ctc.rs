@@ -38,7 +38,7 @@ pub fn taps(set: &HrtfSet, rate: f64) -> usize {
 /// pair spans the shorter arc between them (a rear pair the back), measured
 /// from its middle towards `a`; a direction outside the arc goes to the
 /// nearer speaker, and one straight opposite the middle to both alike.
-fn pan(az: f64, a: f64, b: f64) -> (f64, f64) {
+pub(crate) fn pan(az: f64, a: f64, b: f64) -> (f64, f64) {
     use crate::geometry::wrap180;
     let arc = wrap180(a - b); // signed: positive when `a` lies anticlockwise of `b`
     let half = 0.5 * arc.abs();

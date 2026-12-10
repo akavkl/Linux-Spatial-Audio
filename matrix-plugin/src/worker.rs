@@ -440,6 +440,9 @@ pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Op
     if let Some(d) = d {
         let live: Vec<&str> = (0..N_POS).filter(|i| d.live >> i & 1 != 0).map(|i| NAMES[i]).collect();
         s += &format!("rendering={}\noutputs={}\nlatency_samples={}\n", d.rendering, live.join(","), d.latency + shared.extra_latency);
+        if let Some(b) = &d.bass {
+            s += &format!("bass={}\n", b.describe());
+        }
         let r = shared.reported_latency.load(Ordering::Acquire);
         if r != u32::MAX {
             s += &format!("reported_latency={r}\n");
