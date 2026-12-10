@@ -20,6 +20,13 @@
 //!   at least 0.2) and `levels` (`FL:-1.5`: a trim in dB, 0 to -20), speakers
 //!   mode's distance compensation and level trim.
 //!
+//! A number that cannot be read or is not finite is ignored with a warning (in
+//! the status file), so what was there stays; one out of range is clamped into
+//! it, with a warning (user, 2026-12-10): `lfe_gain_db` -40 to 20 dB, `angles`
+//! elevations -90 to 90, `latency_ms` at least 0, `object_max_distance` 0 to
+//! 1000 m, `object_min_distance` 0.01 to 100 m. `distances` and `levels` keep
+//! their own rule: an item out of range is ignored, with a warning.
+//!
 //! `SPATIAL_AUDIO_CONFIG` and `SPATIAL_AUDIO_SETTINGS` override the two paths (tests).
 
 use std::path::PathBuf;
@@ -30,6 +37,34 @@ use crate::positions::{AZ, EL, NAMES, N_POS};
 /// The nearest a speaker's distance may be set (m), and the lowest level trim (dB).
 pub const MIN_DISTANCE_M: f64 = 0.2;
 pub const MIN_LEVEL_DB: f64 = -20.0;
+/// The range of `lfe_gain_db` (dB; user, 2026-12-10).
+pub const LFE_GAIN_DB_RANGE: (f64, f64) = (-40.0, 20.0);
+/// The range of an elevation in `angles` (degrees; user, 2026-12-10).
+pub const ELEVATION_RANGE: (f64, f64) = (-90.0, 90.0);
+/// The ranges of `object_max_distance` and `object_min_distance` (m).
+pub const OBJECT_MAX_DISTANCE_RANGE: (f64, f64) = (0.0, 1000.0);
+pub const OBJECT_MIN_DISTANCE_RANGE: (f64, f64) = (0.01, 100.0);
+
+/// A setting's number (user, 2026-12-10): a value that cannot be read or is
+/// not finite (`inf` and `nan` parse as numbers) is ignored with a warning,
+/// so what was there stays (the default, or the `[global]` value under a
+/// device's own); one outside `lo..=hi` is clamped into it, with a warning.
+fn number(warnings: &mut Vec<String>, key: &str, v: &str, (lo, hi): (f64, f64)) -> Option<f64> {
+    let range = if hi.is_finite() { format!("from {lo} to {hi}") } else { format!("at least {lo}") };
+    match v.trim().parse::<f64>() {
+        Ok(x) if x.is_finite() => {
+            let y = x.clamp(lo, hi);
+            if y != x {
+                warnings.push(format!("{key}: {x} is out of range, using {y} ({range})"));
+            }
+            Some(y)
+        }
+        _ => {
+            warnings.push(format!("{key}: ignored {:?} (a number {range})", v.trim()));
+            None
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -221,17 +256,32 @@ impl Config {
                     "angles" => {
                         for item in v.split(',').filter(|s| !s.trim().is_empty()) {
                             let parts: Vec<&str> = item.split(':').map(str::trim).collect();
-                            match (parts.first().and_then(|n| position_index(n)), parts.get(1).map(|a| a.parse::<f64>())) {
-                                (Some(i), Some(Ok(az))) => {
-                                    let el = parts.get(2).and_then(|e| e.parse::<f64>().ok()).unwrap_or(EL[i]);
+                            // An azimuth that cannot be read or is not finite refuses the item.
+                            let az = parts.get(1).and_then(|a| a.parse::<f64>().ok()).filter(|a| a.is_finite());
+                            match (parts.first().and_then(|n| position_index(n)), az) {
+                                (Some(i), Some(az)) => {
+                                    // No elevation, or one that cannot be read: the standard one.
+                                    let key = format!("angles: elevation of {}", NAMES[i]);
+                                    let el = match parts.get(2) {
+                                        Some(e) => number(&mut c.warnings, &key, e, ELEVATION_RANGE).unwrap_or(EL[i]),
+                                        None => EL[i],
+                                    };
                                     c.angles[i] = (az, el);
                                 }
                                 _ => c.warnings.push(format!("angles: cannot read {item:?}")),
                             }
                         }
                     }
-                    "lfe_gain_db" => c.lfe_gain_db = v.parse().unwrap_or(0.0),
-                    "latency_ms" => c.latency_ms = v.parse::<f64>().unwrap_or(0.0).max(0.0),
+                    "lfe_gain_db" => {
+                        if let Some(x) = number(&mut c.warnings, k, v, LFE_GAIN_DB_RANGE) {
+                            c.lfe_gain_db = x;
+                        }
+                    }
+                    "latency_ms" => {
+                        if let Some(x) = number(&mut c.warnings, k, v, (0.0, f64::INFINITY)) {
+                            c.latency_ms = x;
+                        }
+                    }
                     "hrtf" => c.hrtf = v.clone(),
                     "virtual" => c.virtual_ = v.clone(),
                     "distances" | "levels" if pass == 0 => c.warnings.push(format!("{k}: only in a device section")),
@@ -253,8 +303,16 @@ impl Config {
                     "test_fir" => c.test_fir = v.clone(),
                     "test_virtual_out" => c.test_virtual_out = v == "1" || v == "true",
                     "test_no_headroom" => c.test_no_headroom = v == "1" || v == "true",
-                    "object_max_distance" => c.object_max_distance = v.parse::<f64>().unwrap_or(100.0).clamp(0.0, 1000.0),
-                    "object_min_distance" => c.object_min_distance = v.parse::<f64>().unwrap_or(1.0).clamp(0.01, 100.0),
+                    "object_max_distance" => {
+                        if let Some(x) = number(&mut c.warnings, k, v, OBJECT_MAX_DISTANCE_RANGE) {
+                            c.object_max_distance = x;
+                        }
+                    }
+                    "object_min_distance" => {
+                        if let Some(x) = number(&mut c.warnings, k, v, OBJECT_MIN_DISTANCE_RANGE) {
+                            c.object_min_distance = x;
+                        }
+                    }
                     _ => c.warnings.push(format!("unknown setting {k:?}")),
                 }
             }
@@ -360,6 +418,53 @@ mod tests {
         assert_eq!(c.distances[position_index("SL").unwrap()], Some(2.0));
         assert_eq!((c.levels[0], c.levels[1], c.levels[2]), (0.0, 0.0, -3.0));
         assert_eq!(c.warnings.len(), 5, "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn unreadable_or_non_finite_numbers_are_ignored_with_a_warning() {
+        let s = "[global]\nlfe_gain_db = x\nlatency_ms = nan\nobject_max_distance = inf\nobject_min_distance = abc\n";
+        let c = Config::from_text(ACTIVE, s);
+        assert_eq!((c.lfe_gain_db, c.latency_ms, c.object_max_distance, c.object_min_distance), (0.0, 0.0, 100.0, 1.0));
+        assert_eq!(c.warnings.len(), 4, "{:?}", c.warnings);
+        // A device's unreadable value leaves the global one in place.
+        let s = "[global]\nlfe_gain_db = -6\n[device \"alsa_output.x\"]\nlfe_gain_db = -inf\n";
+        let c = Config::from_text(ACTIVE, s);
+        assert_eq!(c.lfe_gain_db, -6.0);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_clamped_with_a_warning() {
+        let s = "[global]\nlfe_gain_db = 500\nlatency_ms = -5\nobject_max_distance = 5000\nobject_min_distance = 0\n";
+        let c = Config::from_text(ACTIVE, s);
+        assert_eq!((c.lfe_gain_db, c.latency_ms, c.object_max_distance, c.object_min_distance), (20.0, 0.0, 1000.0, 0.01));
+        assert_eq!(c.warnings.len(), 4, "{:?}", c.warnings);
+        let c = Config::from_text(ACTIVE, "[global]\nlfe_gain_db = -100\n");
+        assert_eq!((c.lfe_gain_db, c.warnings.len()), (-40.0, 1));
+        // The ends of each range are in range.
+        let s = "[global]\nlfe_gain_db = -40\nobject_max_distance = 1000\nobject_min_distance = 0.01\nlatency_ms = 0\n";
+        let c = Config::from_text(ACTIVE, s);
+        assert_eq!((c.lfe_gain_db, c.object_max_distance, c.object_min_distance), (-40.0, 1000.0, 0.01));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        let c = Config::from_text(ACTIVE, "[global]\nlfe_gain_db = 20\n");
+        assert_eq!((c.lfe_gain_db, c.warnings.len()), (20.0, 0));
+    }
+
+    #[test]
+    fn angles_refuse_non_finite_values_and_clamp_elevations() {
+        let (fl, fr, fc, sl, sr) = ["FL", "FR", "FC", "SL", "SR"].map(|n| position_index(n).unwrap()).into();
+        let s = "[device \"alsa_output.x\"]\nangles = FL:inf, FR:-30:120, FC:5:x, SL:nan:0, SR:-100:-95\n";
+        let c = Config::from_text(ACTIVE, s);
+        assert_eq!(c.angles[fl], (AZ[fl], EL[fl]), "a non-finite azimuth: the item is refused");
+        assert_eq!(c.angles[fr], (-30.0, 90.0), "an elevation above 90 is clamped");
+        assert_eq!(c.angles[fc], (5.0, EL[fc]), "an unreadable elevation: the standard one");
+        assert_eq!(c.angles[sl], (AZ[sl], EL[sl]), "a NaN azimuth: the item is refused");
+        assert_eq!(c.angles[sr], (-100.0, -90.0), "an elevation below -90 is clamped");
+        assert_eq!(c.warnings.len(), 5, "{:?}", c.warnings);
+        // Without an elevation, the standard one, and no warning.
+        let c = Config::from_text(ACTIVE, "[global]\nangles = FL:25, FR:-25:90\n");
+        assert_eq!((c.angles[fl], c.angles[fr]), ((25.0, EL[fl]), (-25.0, 90.0)));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
 
     #[test]

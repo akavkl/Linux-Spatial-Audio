@@ -3,7 +3,7 @@
 
 use eframe::egui;
 
-use crate::config::Mode;
+use crate::config::{LFE_GAIN_DB_RANGE, Mode, OBJECT_MAX_DISTANCE_RANGE, OBJECT_MIN_DISTANCE_RANGE};
 use crate::fmt::g;
 use crate::gui::model::{KEYS, Model, Scope};
 use crate::lists::number;
@@ -96,9 +96,9 @@ fn value_widget(ui: &mut egui::Ui, model: &mut Model, bufs: &mut [String; KEYS.l
         key => {
             let (lo, hi, speed, suffix) = match key {
                 "latency_ms" => (0.0, 400.0, 0.5, " ms"),
-                "object_max_distance" => (0.0, 1000.0, 1.0, " m"),
-                "object_min_distance" => (0.01, 100.0, 0.05, " m"),
-                _ => (f64::MIN, f64::MAX, 0.1, " dB"),
+                "object_max_distance" => (OBJECT_MAX_DISTANCE_RANGE.0, OBJECT_MAX_DISTANCE_RANGE.1, 1.0, " m"),
+                "object_min_distance" => (OBJECT_MIN_DISTANCE_RANGE.0, OBJECT_MIN_DISTANCE_RANGE.1, 0.05, " m"),
+                _ => (LFE_GAIN_DB_RANGE.0, LFE_GAIN_DB_RANGE.1, 0.1, " dB"),
             };
             let mut v = number(cur).unwrap_or(0.0);
             if ui.add(egui::DragValue::new(&mut v).range(lo..=hi).clamp_existing_to_range(false).speed(speed).suffix(suffix)).changed() {

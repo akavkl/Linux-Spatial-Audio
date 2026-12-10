@@ -3,7 +3,7 @@
 //! connected device as structs of arrays over the 35 positions. Effective
 //! values come from the plugin's own `config.rs`.
 
-use crate::config::{Config, MIN_DISTANCE_M, MIN_LEVEL_DB, Mode, position_index};
+use crate::config::{Config, LFE_GAIN_DB_RANGE, MIN_DISTANCE_M, MIN_LEVEL_DB, Mode, OBJECT_MAX_DISTANCE_RANGE, OBJECT_MIN_DISTANCE_RANGE, position_index};
 use crate::fmt::g;
 use crate::ini::{Edit, Settings, apply_edits, section_name};
 use crate::layouts::mirrored;
@@ -389,9 +389,9 @@ impl Model {
                 "virtual" => position_list(v).err(),
                 "latency_ms" => range(0.0, 400.0),
                 "hrtf" => (!std::path::Path::new(v).is_file()).then(|| format!("no such file: {v}")),
-                "lfe_gain_db" => range(f64::MIN, f64::MAX),
-                "object_max_distance" => range(0.0, 1000.0),
-                "object_min_distance" => range(0.01, 100.0),
+                "lfe_gain_db" => range(LFE_GAIN_DB_RANGE.0, LFE_GAIN_DB_RANGE.1),
+                "object_max_distance" => range(OBJECT_MAX_DISTANCE_RANGE.0, OBJECT_MAX_DISTANCE_RANGE.1),
+                "object_min_distance" => range(OBJECT_MIN_DISTANCE_RANGE.0, OBJECT_MIN_DISTANCE_RANGE.1),
                 _ => None,
             };
             if let Some(e) = err {
@@ -639,5 +639,14 @@ mod tests {
         m.set_key(LATENCY, "400".into());
         m.reset_key(HRTF);
         assert!(m.field_errors().is_empty());
+    }
+
+    #[test]
+    fn lfe_gain_has_the_plugins_range() {
+        let mut m = model("");
+        for (v, ok) in [("-40", true), ("20", true), ("-3.5", true), ("20.5", false), ("-41", false), ("inf", false), ("x", false)] {
+            m.set_key(LFE_GAIN, v.into());
+            assert_eq!(m.field_errors().is_empty(), ok, "lfe_gain_db = {v}: {:?}", m.field_errors());
+        }
     }
 }
