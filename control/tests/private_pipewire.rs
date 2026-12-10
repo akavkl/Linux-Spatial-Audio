@@ -623,12 +623,19 @@ fn the_script_and_generated_config_in_a_private_session() {
 
     // spatial-audio.reactivate suspends the Master's sinks: a new plugin
     // instance writes its status anew; nothing rewrites it without the key.
-    let inode = || std::fs::metadata(&status).map(|m| m.ino()).ok();
-    let before = inode();
+    // The status read first is kept open, so no new file can get its inode.
+    // The suspend keeps the serial: a new serial (what any other key does)
+    // also rewrites the status, through a rebuild.
+    let held = std::fs::File::open(&status).expect("the Master's status");
+    let held_ino = held.metadata().unwrap().ino();
+    let same = || std::fs::metadata(&status).is_ok_and(|m| m.ino() == held_ino);
     std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(inode(), before, "the status file stays while nothing changes");
+    assert!(same(), "the status file stays while nothing changes");
+    let before = s.serial();
     s.out("pw-metadata", &["-n", "spatial-audio", "0", "spatial-audio.reactivate", "1"]);
-    wait_until("a new plugin instance after the reactivate", 5, || inode() != before);
+    wait_until("a new plugin instance after the reactivate", 5, || !same());
+    assert_eq!(s.serial(), before, "the reactivate made a new serial instead of suspending the sinks");
+    drop(held);
 
     // Moving on from the 16-bit device restores its dither.
     s.set_default_sink("sink71");
