@@ -4,7 +4,7 @@
 //! (`reported_latency`): the `spatial-audio` command compares it with the
 //! design's latency to decide whether PipeWire must re-activate the plugin.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use master_ambisonics::ladspa_descriptor;
 
@@ -46,8 +46,17 @@ fn the_status_records_the_latency_read_at_activation() {
         }
         unsafe { (desc.activate.unwrap())(h) };
         let latency = ports[desc.port_count as usize - 1][0];
-        std::thread::sleep(Duration::from_millis(1300));
-        let text = std::fs::read_to_string(&status).unwrap_or_default();
+        // The worker's rewrite after activate records it; it can run only once
+        // this thread sleeps (30 s leaves room for a loaded machine).
+        let start = Instant::now();
+        let mut text = String::new();
+        while start.elapsed() < Duration::from_secs(30) {
+            text = std::fs::read_to_string(&status).unwrap_or_default();
+            if text.contains("reported_latency=") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         unsafe { (desc.cleanup.unwrap())(h) };
         assert!(
             text.contains(&format!("reported_latency={}\n", latency as u32)),
