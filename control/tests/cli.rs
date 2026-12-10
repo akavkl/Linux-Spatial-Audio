@@ -153,6 +153,30 @@ fn a_list_split_over_lines_is_merged_as_the_plugin_reads_it() {
 }
 
 #[test]
+fn distance_commands_at_once_keep_every_speaker() {
+    // Each command reads the list and writes it back with its speaker set:
+    // one at a time, so none writes back a list without another's speaker.
+    let f = Files::new("at-once");
+    let names = ["FL", "FR", "FC", "SL", "SR", "RL", "RR", "TFL", "TFR", "TRL", "TRR", "RC"];
+    for round in 0..10 {
+        let _ = std::fs::remove_file(&f.paths.settings);
+        std::thread::scope(|s| {
+            for n in names {
+                let f = &f;
+                s.spawn(move || {
+                    let (code, _, err) = cmd(f, &mut quiet(), &format!("distance {n}:2 --device dev"));
+                    assert_eq!(code, 0, "{err}");
+                });
+            }
+        });
+        let c = plugin(&f, "dev");
+        for n in names {
+            assert_eq!(c.distances[position_index(n).unwrap()], Some(2.0), "round {round}, {n}: {}", f.settings());
+        }
+    }
+}
+
+#[test]
 fn a_repeated_key_is_set_where_the_plugin_reads_it() {
     let f = Files::new("repeated-key");
     f.write(&f.paths.settings, "[device \"dev\"]\nmode = speakers\nmode = headphones\n\n[device  \"dev\"]\nmode = speakers\n");

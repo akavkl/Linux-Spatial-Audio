@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::apply::{MSG_NOTHING, MSG_REACTIVATE, MSG_TIMEOUT, MSG_UNREACHABLE, Outcome, Settle, TIMEOUT};
 use crate::fmt::{g, repr};
-use crate::ini::{Edit, Settings, write_edits};
+use crate::ini::{Edit, Settings, update, write_edits};
 use crate::lists::{merge_items, number, parse_items, position_list};
 use crate::positions::NAMES;
 use crate::pw::{OBJ_CONTROLS, ObjValues, Session};
@@ -431,8 +431,8 @@ impl Cmd<'_, '_> {
         }
         let (dev, args) = self.target_device(args)?;
         let dev = dev.unwrap_or_default();
-        let current = self.settings().device_items(&dev, key).to_string();
         if args.is_empty() {
+            let current = self.settings().device_items(&dev, key);
             let v = if current.is_empty() { "standard" } else { current.as_str() };
             self.say(&format!("{dev}: {what} {v}"));
             return Ok(0);
@@ -443,11 +443,15 @@ impl Cmd<'_, '_> {
             return Ok(self.apply_change());
         }
         let new = parse_items(&args.join(" "), what, lo, hi)?;
-        let (value, dropped) = merge_items(&current, &new, lo, hi);
+        // Merged into the list as it is when written (`update`: one writer at a time).
+        let (value, dropped) = update(&self.paths.settings, |s| {
+            let (value, dropped) = merge_items(&s.device_items(&dev, key), &new, lo, hi);
+            (vec![Edit::Set { device: Some(dev.clone()), key: key.into(), value: value.clone() }], (value, dropped))
+        })
+        .map_err(|e| format!("cannot write {}: {e}", self.paths.settings.display()))?;
         for item in dropped {
             self.say(&format!("dropped unreadable item {item}"));
         }
-        self.write(Some(&dev), key, &value)?;
         self.say(&format!("{dev}: {what} {value}"));
         Ok(self.apply_change())
     }

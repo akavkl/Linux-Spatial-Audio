@@ -9,8 +9,9 @@
 //! means what the edit says, and keeps every other line byte for byte.
 
 use std::borrow::Cow;
-use std::io;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 /// The file's `key = value` lines, in file order.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -229,21 +230,77 @@ pub fn apply_edits(text: &str, edits: &[Edit]) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Applies the edits to the file as it is now (missing: empty), through a
-/// temporary file and a rename; the directory is created if needed.
-pub fn write_edits(path: &Path, edits: &[Edit]) -> io::Result<()> {
-    let text = match std::fs::read(path) {
+/// The file `path` names: a symlink's target (followed to the end), else `path`.
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let target = std::fs::read_link(&p)?;
+                // Relative to the link's directory; an absolute target replaces it.
+                p = p.parent().map_or_else(|| target.clone(), |d| d.join(&target));
+            }
+            _ => return Ok(p),
+        }
+    }
+    Err(io::Error::other(format!("{}: too many levels of symbolic links", path.display())))
+}
+
+/// A new temporary file in `dir` for `name`, named for this process.
+fn temp_file(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    for n in 0..1000 {
+        let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other(format!("no free temporary name for {name} in {}", dir.display())))
+}
+
+/// A read-modify-write of the settings file, one writer at a time: every
+/// writer (the command, the GUI) holds an exclusive lock on the file's
+/// directory meanwhile. `f` gets the file as it is now and returns the edits
+/// and a result. The new file goes to a temporary file of this writer's own,
+/// with the old file's permissions, and is renamed onto the file (onto its
+/// target if it is a symlink, which stays): a reader sees the old file or the
+/// new one, never a part. No edits: nothing is written. The directory is
+/// created if needed.
+pub fn update<T>(path: &Path, f: impl FnOnce(&Settings) -> (Vec<Edit>, T)) -> io::Result<T> {
+    let path = resolve(path)?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+    std::fs::create_dir_all(&dir)?;
+    let lock = File::open(&dir)?;
+    lock.lock()?;
+    let old = match std::fs::read(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    let (edits, out) = f(&Settings::parse(&String::from_utf8_lossy(&old)));
+    if edits.is_empty() {
+        return Ok(out);
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    std::fs::write(&tmp, apply_edits_bytes(&text, edits))?;
-    std::fs::rename(&tmp, path)
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (tmp, mut file) = temp_file(&dir, &name)?;
+    let written = (|| {
+        file.write_all(&apply_edits_bytes(&old, &edits))?;
+        if let Ok(m) = std::fs::metadata(&path) {
+            file.set_permissions(m.permissions())?;
+        }
+        drop(file);
+        std::fs::rename(&tmp, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| out)
+}
+
+/// Applies the edits to the file as it is now (missing: empty): `update`.
+pub fn write_edits(path: &Path, edits: &[Edit]) -> io::Result<()> {
+    update(path, |_| (edits.to_vec(), ()))
 }
 
 #[cfg(test)]
@@ -404,16 +461,120 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A fresh directory for one test.
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sa-ini-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn write_edits_is_atomic_and_creates_the_directory() {
-        let dir = std::env::temp_dir().join(format!("sa-ini-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp("atomic");
         let path = dir.join("sub").join("settings.ini");
         write_edits(&path, &[set(None, "mode", "auto")]).unwrap();
+        // A reader that opened the old file keeps reading the old file: the
+        // new one replaces it whole (an in-place write would change it under
+        // the reader, and keep its inode).
+        let mut reader = std::fs::File::open(&path).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
         write_edits(&path, &[set(Some("dev"), "mode", "speakers")]).unwrap();
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "[global]\nmode = auto\n", "the old file is not written in place");
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode, "a new file took the old one's place");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[global]\nmode = auto\n\n[device \"dev\"]\nmode = speakers\n");
         let names: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, vec![std::ffi::OsString::from("settings.ini")], "no temporary file left behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writers_at_once_lose_nothing() {
+        // The GUI's Apply and a command, or two commands, at the same time:
+        // every edit lands, and none fails.
+        let dir = temp("writers");
+        let path = dir.join("settings.ini");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for n in 0..25 {
+                        write_edits(&path, &[set(Some("dev"), &format!("key{t}"), &n.to_string())]).expect("a write");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("no writer failed");
+        }
+        let s = Settings::read(&path);
+        for t in 0..8 {
+            assert_eq!(s.setting(Some("dev"), &format!("key{t}")), Some("24"), "{}", read_text(&path));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn updates_at_once_each_start_from_the_last_ones_file() {
+        // Read-modify-writes at once (the command's `distance`, the GUI's
+        // list edits): each one reads the file the one before it wrote, so no
+        // item is lost.
+        let dir = temp("updates");
+        let path = dir.join("settings.ini");
+        let names = ["FL", "FR", "FC", "SL", "SR", "RL", "RR", "TFL"];
+        let threads: Vec<_> = names
+            .iter()
+            .map(|&n| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    update(&path, |s| {
+                        let item = [(position_index(n).unwrap(), 2.0)];
+                        let (value, _) = crate::lists::merge_items(&s.device_items("dev", "distances"), &item, 0.2, f64::INFINITY);
+                        // A slow writer: the others come in between its read and its write.
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        (vec![set(Some("dev"), "distances", &value)], ())
+                    })
+                    .expect("an update")
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("no writer failed");
+        }
+        let c = plugin("dev", &read_text(&path));
+        for n in names {
+            assert_eq!(c.distances[position_index(n).unwrap()], Some(2.0), "{n}: {}", read_text(&path));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_file_is_written_through_the_link() {
+        let dir = temp("symlink");
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let (target, link) = (dir.join("real/settings.ini"), dir.join("config/settings.ini"));
+        std::fs::write(&target, "[global]\nmode = auto\n").unwrap();
+        std::os::unix::fs::symlink("../real/settings.ini", &link).unwrap();
+        write_edits(&link, &[set(None, "latency_ms", "3")]).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "[global]\nmode = auto\nlatency_ms = 3\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_keeps_the_files_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("mode");
+        let path = dir.join("settings.ini");
+        std::fs::write(&path, "[global]\nmode = auto\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_edits(&path, &[set(None, "latency_ms", "3")]).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

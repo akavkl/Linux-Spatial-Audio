@@ -2,7 +2,8 @@
 //! settings file, the active-device file and the plugins' status files. All
 //! three writers replace their files by rename, so whole directories are
 //! watched and events are matched by file name. A directory that does not
-//! exist yet is watched through its parent until it appears.
+//! exist yet is watched through its parent until it appears. A settings file
+//! that is a symlink is watched at its target too, where it is written.
 
 use std::ffi::OsString;
 use std::io;
@@ -47,6 +48,12 @@ impl Watcher {
             ],
             buf: vec![0; 4096],
         };
+        // A symlinked settings file is written where its target is (`ini::update`).
+        if let Ok(real) = crate::ini::resolve(&paths.settings)
+            && real != paths.settings
+        {
+            w.targets.push(target(parent(&real), file_of(&real), SETTINGS));
+        }
         for i in 0..w.targets.len() {
             w.arm(i);
         }
@@ -186,6 +193,23 @@ mod tests {
         std::fs::write(p.status_dir.join("notes.txt"), "x").unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(w.drain(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_behind_a_symlink_is_watched_where_it_is_written() {
+        // The writers write through a symlinked settings.ini to its target,
+        // in another directory.
+        let root = temp("symlink");
+        let p = paths(&root);
+        for d in [p.settings.parent().unwrap(), p.active.parent().unwrap(), &p.status_dir, &root.join("real")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(root.join("real/settings.ini"), "[global]\n").unwrap();
+        std::os::unix::fs::symlink(root.join("real/settings.ini"), &p.settings).unwrap();
+        let mut w = Watcher::new(&p).unwrap();
+        crate::ini::write_edits(&p.settings, &[crate::ini::Edit::Set { device: None, key: "mode".into(), value: "auto".into() }]).unwrap();
+        assert_eq!(wait_for(&mut w, SETTINGS) & SETTINGS, SETTINGS);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
