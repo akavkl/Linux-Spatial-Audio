@@ -17,6 +17,7 @@
 
 mod cache;
 mod config;
+mod crossover;
 mod ctc;
 mod design;
 mod engine;
