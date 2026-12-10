@@ -1,7 +1,7 @@
 -- Linux Spatial Audio: WirePlumber side of the PipeWire Master (v2).
 -- Installed by generate.py from wireplumber/spatial-audio.lua in the project.
 --
--- Follows the device the Master plays into (the node master_position.output
+-- Follows the device the Master plays into (the sink master_position.output
 -- links to) and tells the plugins about it:
 --   * writes the device's facts (node name, channel positions, headphones or
 --     speakers), PipeWire's clock.allowed-rates (the rates the plugins
@@ -63,15 +63,22 @@ local function node_by_id (id)
   return nodes_om:lookup { Constraint { "bound-id", "=", id, type = "gobject" } }
 end
 
--- The device the Master's output is linked to.
+-- The classes WirePlumber picks a default sink from.
+local SINK_CLASSES = { ["Audio/Sink"] = true, ["Audio/Duplex"] = true }
+
+-- The device: the sink the Master's output is linked to. Links to anything
+-- else, such as a recorder of the Master's output (OBS, qpwgraph), are not
+-- followed: while only those are left, the Master plays into no device.
 local function master_device ()
   local out = node_by_name (MASTER_OUT)
   if not out then return nil end
-  local link = links_om:lookup {
+  for link in links_om:iterate {
     Constraint { "link.output.node", "=", out ["bound-id"], type = "pw-global" },
-  }
-  if not link then return nil end
-  return node_by_id (tonumber (link.properties ["link.input.node"]))
+  } do
+    local node = node_by_id (tonumber (link.properties ["link.input.node"]))
+    if node and SINK_CLASSES [node.properties ["media.class"]] then return node end
+  end
+  return nil
 end
 
 local function positions_of (dev)

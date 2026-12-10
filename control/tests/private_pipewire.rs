@@ -431,6 +431,21 @@ impl PrivateSession {
         let value = format!("{{ \"name\": \"{name}\" }}");
         self.out("pw-metadata", &["0", "default.configured.audio.sink", &value, "Spa:String:JSON"]);
     }
+
+    /// Links (or with `unlink`, unlinks) the Master's output to `node`'s
+    /// ports by hand, one per position (`input` names them: `playback` for a
+    /// sink, `input` for a stream). Links made with pw-link stay after it
+    /// exits, and WirePlumber leaves them alone.
+    fn link_master(&self, node: &str, input: &str, positions: &[&str], unlink: bool) {
+        for p in positions {
+            let (from, to) = (format!("master_position.output:output_{p}"), format!("{node}:{input}_{p}"));
+            let mut args = vec![from.as_str(), to.as_str()];
+            if unlink {
+                args.insert(0, "-d");
+            }
+            self.out("pw-link", &args);
+        }
+    }
 }
 
 impl Drop for PrivateSession {
@@ -641,4 +656,27 @@ fn the_script_and_generated_config_in_a_private_session() {
     s.set_default_sink("sink71");
     wait_until("the state file for sink71 again", 5, || s.active_has(&[("device", "sink71")]));
     wait_until("sink16's dither restored", 5, || s.props_value("sink16", "dither.method").as_deref() == Some("none"));
+
+    // Only a sink is the device: a recorder linked to the Master's output (OBS,
+    // qpwgraph) is not, also when its links are the only ones left. Here the
+    // Master's output is linked to a recorder, then unlinked from sink71 by
+    // hand (WirePlumber leaves hand-made links alone): the device stays sink71
+    // while the Master plays into no sink (the script reacts within
+    // milliseconds; the window is 1 s), then follows the sink linked next.
+    const SINK71: [&str; 8] = ["FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR"];
+    let rec = "rec_master_out";
+    s.spawn("pw-record", &["-P", &format!("{{ node.autoconnect = false node.name = {rec} }}"), "--channels", "2", "/dev/null"], "pw-record.log");
+    wait_until("the recorder's input ports", 5, || s.input_ports(rec) == 2);
+    s.link_master(rec, "input", &["FL", "FR"], false);
+    s.link_master("sink71", "playback", &SINK71, true);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        assert!(s.active_has(&[("device", "sink71")]), "the Master's device is no longer sink71: {:?}", s.active());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    s.link_master("phones", "playback", &["FL", "FR"], false);
+    wait_until("the state file for phones, linked after the recorder", 5, || {
+        s.active_has(&[("device", "phones"), ("positions", "FL,FR"), ("type", "headphones")])
+    });
+    s.wait_routed_to("phones");
 }
