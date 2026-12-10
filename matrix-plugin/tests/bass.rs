@@ -249,6 +249,28 @@ fn a_shared_source_stays_flat_in_mixed_layouts() {
     assert!(e < 1e-5, "FL + SL + LFE differ from the allpass by {e} at sample {k}");
 }
 
+/// The bass speakers' own limiter (user, 2026-12-10): five inputs' bass in
+/// phase overloads the sub; only the sub is turned down. At an eighth of the
+/// level nothing limits, and everything here scales exactly by powers of two.
+fn a_bass_overload_turns_only_the_bass_down() {
+    let n = RATE as usize / 2;
+    let sine: Vec<f32> = (0..n).map(|k| 0.9 * (2.0 * PI * 40.0 * k as f64 / RATE as f64).sin() as f32).collect();
+    let low: Vec<f32> = sine.iter().map(|&v| v * 0.125).collect();
+    let mains = [FL, 1, 2, SL, 5];
+    let settings = "mode = passthrough\ncrossover = FL:80, FR:80, FC:80, SL:80, SR:80, RL:80, RR:80\n";
+    let full = render(settings, &mains.map(|o| (o, &sine[..])), 1024);
+    let quiet = render(settings, &mains.map(|o| (o, &low[..])), 1024);
+    let thr = 10f32.powf(-0.5 / 20.0);
+    let peak = full[LFE].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    assert!(peak <= thr * (1.0 + 1e-6) && peak > 0.9 * thr, "the sub's peak is {peak} (threshold {thr})");
+    let quiet_peak = quiet[LFE].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    assert!(quiet_peak < thr, "at an eighth nothing limits ({quiet_peak})");
+    for o in mains {
+        let k = (0..n).find(|&k| full[o][k] != 8.0 * quiet[o][k]);
+        assert!(k.is_none(), "output {o} was turned down at sample {k:?}: {} against {}", full[o][k.unwrap()], 8.0 * quiet[o][k.unwrap()]);
+    }
+}
+
 /// No crossover: the outputs are what they were before bass management (the
 /// side-by-side comparison with v3.0.1's build is the gate's, Task 9).
 fn nothing_set_is_bit_identical() {
@@ -279,5 +301,6 @@ fn bass_management() {
     a_shared_source_stays_flat_in_mixed_layouts();
     the_stage_is_exact_in_any_call_size();
     a_crossover_change_crossfades();
+    a_bass_overload_turns_only_the_bass_down();
     let _ = std::fs::remove_dir_all(&d);
 }

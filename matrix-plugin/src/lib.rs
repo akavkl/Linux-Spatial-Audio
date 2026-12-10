@@ -289,6 +289,8 @@ struct Instance {
     clean: Vec<f32>,
     last_serial: f32,
     limiter: Limiter,
+    /// The bass speakers' own limiter while a set has a bass stage.
+    limiter_bass: Limiter,
     /// `master_objects`: the objects' state, the encoded scene (NCH x SCENE_STRIDE),
     /// and the latency the encoder adds (half the interpolator).
     objects: Option<Box<objects::Objects>>,
@@ -373,6 +375,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         clean: vec![0.0; n_in * fused::CLEAN_STRIDE],
         last_serial: cfg.serial as f32,
         limiter: Limiter::new(rate),
+        limiter_bass: Limiter::new(rate),
         scene: if objs.is_some() { vec![0.0; sh::NCH * SCENE_STRIDE] } else { Vec::new() },
         objects: objs,
         extra_latency,
@@ -409,6 +412,7 @@ unsafe extern "C" fn activate(h: ffi::Handle) {
         start_over(s);
     }
     s.limiter.reset();
+    s.limiter_bass.reset();
     // filter-graph reads the latency port right after activate.
     let lat = s.ports[s.n_in + N_POS + 2];
     let latency = unsafe { &*s.current }.design.latency + s.extra_latency;
@@ -898,12 +902,25 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
         s.hist.restart();
     }
     s.hist_on = need_hist;
+    // The live outputs, the bass speakers last: they have their own limiter.
+    let mut bass_mask = cur.stage.as_ref().map_or(0, |b| b.targets);
+    if !s.fading.is_null() {
+        bass_mask |= unsafe { &*s.fading }.stage.as_ref().map_or(0, |b| b.targets);
+    }
+    if bass_mask == 0 {
+        s.limiter_bass.reset();
+    }
     let mut live = [0u8; N_POS];
-    let mut n_live = 0;
-    for o in 0..N_POS {
-        if live_mask >> o & 1 != 0 {
-            live[n_live] = o as u8;
-            n_live += 1;
+    let (mut n_live, mut n_lim) = (0, 0);
+    for bass in [false, true] {
+        for o in 0..N_POS {
+            if live_mask >> o & 1 != 0 && (bass_mask >> o & 1 != 0) == bass {
+                live[n_live] = o as u8;
+                n_live += 1;
+            }
+        }
+        if !bass {
+            n_lim = n_live;
         }
     }
     // The precompiled variants for this call.
@@ -1031,6 +1048,8 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                 fade_lead: s.fade_lead,
                 hr: &mut s.hr,
                 lim: &mut s.limiter,
+                n_lim,
+                lim_bass: &mut s.limiter_bass,
                 bass: cur.stage.as_mut().map(|st| fused::Stage { st, rows: &outs_at[N_POS..n_cur] }),
                 bass_old: bass_old.map(|st| fused::Stage { st, rows: &old_at[N_POS..n_old] }),
             };

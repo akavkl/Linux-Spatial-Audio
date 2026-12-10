@@ -305,7 +305,11 @@ pub struct OutPass<'a> {
     /// stage: it weighs 0 until then (0 without a stage).
     pub fade_lead: usize,
     pub hr: &'a mut Headroom,
+    /// The limiter of the first `n_lim` live outputs, and the bass speakers'
+    /// own for the rest (`n_lim` = N_OUT without a bass stage).
     pub lim: &'a mut Limiter,
+    pub n_lim: usize,
+    pub lim_bass: &'a mut Limiter,
     /// Bass management's stage of the current set and of the fading one.
     pub bass: Option<Stage<'a>>,
     pub bass_old: Option<Stage<'a>>,
@@ -369,6 +373,9 @@ pub struct BassState {
     /// it would have had all along (to 1e-8 of the signal): a new set fades
     /// in only after them.
     pub settle: usize,
+    /// The bass speakers (outputs the bus is added into): they have their
+    /// own limiter.
+    pub targets: u64,
 }
 
 impl BassState {
@@ -380,7 +387,8 @@ impl BassState {
         // fresh state's error is within (1 + x) e^-x of the signal after
         // x / ln(1/r) samples; x = 21.5 gives 1e-8.
         let settle = b.ap.iter().map(|c| (21.5 / (-0.5 * c[4].ln())).ceil() as usize).max().unwrap_or(0);
-        BassState { ap: Lanes::pack(&ap), hp: Lanes::pack(&hp), lp: Lanes::pack(&lp), settle }
+        let targets = b.rows.iter().fold(0u64, |m, r| m | 1 << r.target);
+        BassState { ap: Lanes::pack(&ap), hp: Lanes::pack(&hp), lp: Lanes::pack(&lp), settle, targets }
     }
 
     /// Back to silence (a new start of the instance's signal).
@@ -530,31 +538,46 @@ unsafe fn out_tile<const N_OUT: usize, const SD: bool, const FADE: bool, const S
             }
         }
     }
-    // Limiter. At unity, one integer max of |x| over the tile decides that
-    // nothing exceeds the threshold (the order of |x| bits is that of |x|);
-    // only otherwise the per-sample peaks over the live outputs, then gains.
-    if p.lim.at_unity() {
+    // Limiter: one joint gain over the live outputs, except the bass
+    // speakers of a set with a bass stage, which sit last in the live list
+    // and have their own (user, 2026-12-10).
+    if p.n_lim == N_OUT {
+        unsafe { limit(p.lim, y, 0, N_OUT, t, tl) };
+    } else {
+        unsafe { limit(p.lim, y, 0, p.n_lim, t, tl) };
+        unsafe { limit(p.lim_bass, y, p.n_lim, N_OUT, t, tl) };
+    }
+}
+
+/// One limiter over live outputs `a..b` of a tile. At unity, one integer max
+/// of |x| over the tile decides that nothing exceeds the threshold (the order
+/// of |x| bits is that of |x|); only otherwise the per-sample peaks over
+/// those outputs, then gains.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn limit<const N_OUT: usize>(lim: &mut Limiter, y: &[*mut f32; N_OUT], a: usize, b: usize, t: usize, tl: usize) {
+    if lim.at_unity() {
         let mut m = 0u32;
-        for j in 0..N_OUT {
+        for j in a..b {
             let yy = unsafe { std::slice::from_raw_parts(y[j].add(t), tl) };
             for &v in yy {
                 m = m.max(v.to_bits() & 0x7fff_ffff);
             }
         }
-        if m <= p.lim.threshold_bits() {
+        if m <= lim.threshold_bits() {
             return;
         }
     }
     let mut peak = [0.0f32; TILE];
-    for j in 0..N_OUT {
+    for j in a..b {
         let yy = unsafe { std::slice::from_raw_parts(y[j].add(t), tl) };
         for k in 0..tl {
             peak[k] = peak[k].max(yy[k].abs());
         }
     }
     let mut g = [1.0f32; TILE];
-    if p.lim.tile_gains(&peak[..tl], &mut g[..tl]) {
-        for j in 0..N_OUT {
+    if lim.tile_gains(&peak[..tl], &mut g[..tl]) {
+        for j in a..b {
             let yy = unsafe { std::slice::from_raw_parts_mut(y[j].add(t), tl) };
             for k in 0..tl {
                 yy[k] *= g[k];
@@ -1089,7 +1112,7 @@ mod tests {
             let pb: Vec<*mut f32> = ob.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let pob: Vec<*mut f32> = olb.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let f = out_fn(n_live, sd, fade, sdo, mode);
-            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, fade_lead: 0, hr: &mut hr_b, lim: &mut lim_b, bass: None, bass_old: None };
+            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, fade_lead: 0, hr: &mut hr_b, lim: &mut lim_b, n_lim: live.len(), lim_bass: &mut Limiter::new(48000.0), bass: None, bass_old: None };
             unsafe { f(&mut p) };
             for o in 0..N_POS {
                 for k in 0..len {
