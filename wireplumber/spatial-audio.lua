@@ -164,7 +164,8 @@ end
 local function update_dither (dev)
   local serial = dev and dev.properties ["object.serial"]
   if dithered and dithered.serial ~= serial then
-    -- Gone (its serial is not reused): nothing to restore.
+    -- Found by serial, which PipeWire never reuses: once that node is gone,
+    -- nothing is restored, and no other node is touched.
     local old = node_by_serial (dithered.serial)
     if old then
       old:set_param ("Props", dither_pod (dithered.previous))
