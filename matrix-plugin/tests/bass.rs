@@ -271,6 +271,36 @@ fn a_bass_overload_turns_only_the_bass_down() {
     }
 }
 
+/// Finite inputs whose sum overflows to inf in the mix poison a recursive
+/// filter for good: the stage resets it and counts it in the status.
+fn an_overflow_in_the_stage_is_reset_and_counted() {
+    let n = RATE as usize / 2;
+    let mut x: Vec<f32> = noise(n).iter().map(|v| 0.05 * v).collect();
+    x[..64].fill(3e38);
+    // FLC (22.5°) pans mostly onto FL: FL's mix overflows, and so does the bus.
+    configure(1, "mode = passthrough\ncrossover = FL:80\n");
+    let mut m = Master::new(1);
+    let mut at = 0;
+    while at < n {
+        m.call(&[(FL, &x), (6, &x)], at, 1024.min(n - at));
+        at += 1024;
+    }
+    for (o, v) in m.out.iter().enumerate() {
+        assert!(v.iter().all(|s| s.is_finite()), "output {o} is not finite at sample {:?}", v.iter().position(|s| !s.is_finite()));
+    }
+    let status = dir().join("spatial-audio").join("master.status");
+    let t = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(&status).unwrap_or_default();
+        if text.lines().any(|l| l.starts_with("nonfinite_replaced=")) {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "no count in the status:\n{text}");
+        m.call(&[(FL, &x), (6, &x)], n - 64, 64);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// No crossover: the outputs are what they were before bass management (the
 /// side-by-side comparison with v3.0.1's build is the gate's, Task 9).
 fn nothing_set_is_bit_identical() {
@@ -302,5 +332,6 @@ fn bass_management() {
     the_stage_is_exact_in_any_call_size();
     a_crossover_change_crossfades();
     a_bass_overload_turns_only_the_bass_down();
+    an_overflow_in_the_stage_is_reset_and_counted();
     let _ = std::fs::remove_dir_all(&d);
 }

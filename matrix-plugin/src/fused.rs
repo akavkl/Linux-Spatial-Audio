@@ -310,9 +310,11 @@ pub struct OutPass<'a> {
     pub lim: &'a mut Limiter,
     pub n_lim: usize,
     pub lim_bass: &'a mut Limiter,
-    /// Bass management's stage of the current set and of the fading one.
+    /// Bass management's stage of the current set and of the fading one,
+    /// and how many of their filters were reset (state not finite).
     pub bass: Option<Stage<'a>>,
     pub bass_old: Option<Stage<'a>>,
+    pub replaced: u64,
 }
 
 /// A set's bass stage and its bus rows (chunk-relative, as the outputs).
@@ -413,9 +415,10 @@ fn fma(a: f64, b: f64, c: f64) -> f64 {
 
 /// One block of lanes over `tl` samples at `t`: gathered into a tile of
 /// vectors, filtered sample by sample, scattered back (added with ADD).
+/// Returns how many of its filters were reset (state not finite).
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
-unsafe fn lanes<const S: usize, const ADD: bool>(b: &mut Lanes<S>, src: &[*mut f32], dst: &[*mut f32], t: usize, tl: usize) {
+unsafe fn lanes<const S: usize, const ADD: bool>(b: &mut Lanes<S>, src: &[*mut f32], dst: &[*mut f32], t: usize, tl: usize) -> u64 {
     let mut v = [[0.0f64; LANES]; TILE];
     for l in 0..b.n {
         let x = unsafe { std::slice::from_raw_parts(src[b.src[l] as usize].add(t), tl) };
@@ -438,6 +441,24 @@ unsafe fn lanes<const S: usize, const ADD: bool>(b: &mut Lanes<S>, src: &[*mut f
         }
         *vk = x;
     }
+    // A state that is not finite (an input that overflowed in the mix) would
+    // stay so: that filter starts over from silence, its tile is silenced,
+    // and it is counted. One check of the state per tile, not per sample.
+    let mut reset = 0;
+    if z.iter().flatten().flatten().any(|v| !v.is_finite()) {
+        for l in 0..b.n {
+            if z.iter().any(|zs| !(zs[0][l].is_finite() && zs[1][l].is_finite())) {
+                for zs in z.iter_mut() {
+                    zs[0][l] = 0.0;
+                    zs[1][l] = 0.0;
+                }
+                for vk in v[..tl].iter_mut() {
+                    vk[l] = 0.0;
+                }
+                reset += 1;
+            }
+        }
+    }
     b.z = z;
     for l in 0..b.n {
         let y = unsafe { std::slice::from_raw_parts_mut(dst[b.dst[l] as usize].add(t), tl) };
@@ -449,27 +470,31 @@ unsafe fn lanes<const S: usize, const ADD: bool>(b: &mut Lanes<S>, src: &[*mut f
             }
         }
     }
+    reset
 }
 
 /// Bass management's stage for one tile (`tl` samples at `t`) of one set:
 /// the full-range speakers through their allpass, the small ones
 /// high-passed, then the bus rows low-passed and added into the bass
 /// speakers (after the allpass: without a sub they are full-range ones).
+/// Returns how many filters it reset because their state was not finite.
 ///
 /// # Safety
 /// `outs[o]` valid at `t` for `tl` samples for every output the stage names,
 /// `rows[r]` likewise for its bus rows.
 #[inline(never)]
-pub unsafe fn bass_tile(st: &mut BassState, rows: &[*mut f32], outs: &[*mut f32], t: usize, tl: usize) {
+pub unsafe fn bass_tile(st: &mut BassState, rows: &[*mut f32], outs: &[*mut f32], t: usize, tl: usize) -> u64 {
+    let mut reset = 0;
     for b in st.ap.iter_mut() {
-        unsafe { lanes::<1, false>(b, outs, outs, t, tl) };
+        reset += unsafe { lanes::<1, false>(b, outs, outs, t, tl) };
     }
     for b in st.hp.iter_mut() {
-        unsafe { lanes::<2, false>(b, outs, outs, t, tl) };
+        reset += unsafe { lanes::<2, false>(b, outs, outs, t, tl) };
     }
     for b in st.lp.iter_mut() {
-        unsafe { lanes::<2, true>(b, rows, outs, t, tl) };
+        reset += unsafe { lanes::<2, true>(b, rows, outs, t, tl) };
     }
+    reset
 }
 
 /// FL, FR hold A, B: replace them with A + B, A - B.
@@ -500,10 +525,10 @@ unsafe fn out_tile<const N_OUT: usize, const SD: bool, const FADE: bool, const S
         unsafe { sum_diff(p.old[0].add(t), p.old[1].add(t), tl) };
     }
     if let Some(b) = p.bass.as_mut() {
-        unsafe { bass_tile(b.st, b.rows, p.outs, t, tl) };
+        p.replaced += unsafe { bass_tile(b.st, b.rows, p.outs, t, tl) };
     }
     if FADE && let Some(b) = p.bass_old.as_mut() {
-        unsafe { bass_tile(b.st, b.rows, p.old, t, tl) };
+        p.replaced += unsafe { bass_tile(b.st, b.rows, p.old, t, tl) };
     }
     if FADE {
         let mut w = [0.0f32; TILE];
@@ -1112,7 +1137,7 @@ mod tests {
             let pb: Vec<*mut f32> = ob.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let pob: Vec<*mut f32> = olb.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let f = out_fn(n_live, sd, fade, sdo, mode);
-            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, fade_lead: 0, hr: &mut hr_b, lim: &mut lim_b, n_lim: live.len(), lim_bass: &mut Limiter::new(48000.0), bass: None, bass_old: None };
+            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, fade_lead: 0, hr: &mut hr_b, lim: &mut lim_b, n_lim: live.len(), lim_bass: &mut Limiter::new(48000.0), bass: None, bass_old: None, replaced: 0 };
             unsafe { f(&mut p) };
             for o in 0..N_POS {
                 for k in 0..len {
@@ -1128,6 +1153,43 @@ mod tests {
             assert_eq!(hr_a.gain.to_bits(), hr_b.gain.to_bits(), "headroom gain after call {call}");
             fade_pos += len;
         }
+    }
+
+    /// A filter state that is not finite (an input that overflowed in the
+    /// mix) would stay so: the stage resets it, silences that filter's tile
+    /// and counts it (user's NaN/inf rule: zero only the bad values, count them).
+    #[test]
+    fn a_non_finite_filter_state_is_reset_and_counted() {
+        use crate::crossover::{lr4_allpass, lr4_highpass, lr4_lowpass};
+        use crate::design::{Bass, BusRow};
+        let r = 48000.0;
+        let b = Bass {
+            groups: vec![80.0],
+            rows: vec![BusRow { group: 0, target: 3, delay: 0 }],
+            bus_gains: Vec::new(),
+            small: vec![(0, 0)],
+            full: vec![(1, 0)],
+            targets: vec![3],
+            lp: vec![lr4_lowpass(80.0, r)],
+            hp: vec![lr4_highpass(80.0, r)],
+            ap: vec![lr4_allpass(80.0, r)],
+            dropped: false,
+            capped: false,
+        };
+        let mut st = BassState::new(&b);
+        st.lp[0].z[1][0][0] = f64::INFINITY;
+        let mut outs = vec![[0.25f32; TILE]; N_POS];
+        let mut row = [0.5f32; TILE];
+        let o: Vec<*mut f32> = outs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        let rows = [row.as_mut_ptr()];
+        let n = unsafe { bass_tile(&mut st, &rows, &o, 0, TILE) };
+        assert_eq!(n, 1, "one filter reset");
+        assert!(outs.iter().all(|v| v.iter().all(|x| x.is_finite())), "the outputs are finite");
+        assert!(outs[3].iter().all(|&x| x == 0.25), "the reset filter's tile is silent: LFE keeps its own signal");
+        assert!(st.lp[0].z.iter().flatten().flatten().all(|&z| z == 0.0), "its state is reset");
+        assert!(outs[0][TILE - 1] != 0.25 && outs[1][TILE - 1] != 0.25, "the other filters ran");
+        assert_eq!(unsafe { bass_tile(&mut st, &rows, &o, 0, TILE) }, 0, "nothing more to reset");
+        assert!(outs[3][TILE - 1] != 0.25, "the bus plays again");
     }
 
     #[test]

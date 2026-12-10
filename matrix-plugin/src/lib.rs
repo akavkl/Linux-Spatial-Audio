@@ -1052,8 +1052,12 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                 lim_bass: &mut s.limiter_bass,
                 bass: cur.stage.as_mut().map(|st| fused::Stage { st, rows: &outs_at[N_POS..n_cur] }),
                 bass_old: bass_old.map(|st| fused::Stage { st, rows: &old_at[N_POS..n_old] }),
+                replaced: 0,
             };
             unsafe { out(&mut p) };
+            if p.replaced > 0 {
+                s.shared.replaced.fetch_add(p.replaced, Ordering::Relaxed);
+            }
             if fading {
                 s.fade_pos += len;
             }
