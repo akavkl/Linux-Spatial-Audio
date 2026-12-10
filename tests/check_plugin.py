@@ -7,7 +7,8 @@ is fed on its own and the plugin's effective gain matrix is measured and
 compared with generate.py's bed_matrix (master) or scene_matrix
 (master_decoder). Also checked: matched channels bit-exact, the limiter
 (never above its threshold, one gain for all outputs), the crossfade shape
-when the configuration changes, and the Applied/latency ports. Speaker
+when the configuration changes, the Applied/latency ports, and a hand edit of
+settings.ini alone (rebuilt by the worker's 1 s file poll). Speaker
 distances and levels (speakers mode): every output later and lower as the
 formula says, through the input history's end, from a new instance's first
 sample, with virtual speakers, when changed mid-signal, after a design without
@@ -545,6 +546,45 @@ def configure_race_check():
 configure_race_check()
 
 
+# A hand edit: settings.ini changed on its own (no new serial, the active file
+# untouched) is rebuilt by the worker's 1 s poll of the files' mtimes, and
+# plays, under the same serial.
+def settings_poll_check():
+    stereo = g.STANDARD_LAYOUTS["stereo"]
+    lfe, fl = g.IDX["LFE"], g.IDX["FL"]
+    inst = Inst("master")
+    serial = configure(stereo)
+    inst.apply(serial)
+
+    def lfe_gain():
+        inst.silence(N)
+        for k, x in enumerate(SIG):
+            inst.ins[lfe][k] = x
+        inst.run(N)
+        return sum(inst.outs[fl][k] * SIG[k] for k in range(N)) / SIG_E
+
+    R = g.bed_matrix(set(stereo), {}, -6.0)
+    before, want = lfe_gain(), R[fl][lfe]
+    assert abs(before - want) > 0.1, "LFE -> FL is %g before the edit, already %g" % (before, want)
+    with open(SETTINGS, "w") as f:                   # a plain write: a new mtime
+        f.write("[global]\nmode = passthrough\nlfe_gain_db = -6.0\ntest_no_headroom = 1\n")
+    start = time.time()
+    while abs(lfe_gain() - want) > 2e-5:
+        assert time.time() - start < 15, "settings.ini edited by hand: not rebuilt within 15 s (LFE -> FL %g, expected %g)" % (lfe_gain(), want)
+        time.sleep(0.02)
+    took = time.time() - start
+    G, _ = measure(inst)
+    worst = max(abs(G[o][i] - R[o][i]) for o in range(g.NPOS) for i in range(inst.n_in))
+    assert worst < 2e-5, "after the hand edit: max gain error %g" % worst
+    assert int(inst.ctrl[1].value) == serial, "Applied moved to %r without a new serial" % inst.ctrl[1].value
+    inst.free()
+    print("hand edit: settings.ini alone (lfe_gain_db 0 -> -6) rebuilt by the file poll in %.1f s under serial %d, max gain error %.1e"
+          % (took, serial, worst))
+
+
+settings_poll_check()
+
+
 # A design with compensation delays swapped in right after a design without
 # history (the history has just restarted): it must not take over before the
 # history reaches back as far as its delays, or its delayed speakers would
@@ -651,8 +691,10 @@ def rejected_check():
     inst.ctrl[0].value = float(serial)
     wait_for(lambda: field("serial") == str(serial) and field("error"), "no error reported", inst)
     assert int(inst.ctrl[1].value) == ok, "Applied %r, expected the previous serial %d" % (inst.ctrl[1].value, ok)
+    held = open(path)                               # the status with the error, kept open: no new file gets its inode
     play(inst, range(g.NPOS))                       # every bed: the headroom changes, the status is rewritten
-    time.sleep(1.5)
+    wait_for(lambda: os.stat(path).st_ino != os.fstat(held.fileno()).st_ino, "the status was not rewritten", inst)
+    held.close()
     assert field("serial") == str(serial) and field("error"), "a status rewrite lost the error:\n" + status()
     running_error = field("error")
     inst.free()
@@ -1355,23 +1397,35 @@ nonfinite_check()
 
 
 # A Serial control that is not finite counts as unchanged (NaN never equals
-# the last value, so every call woke the worker) and is counted.
+# the last value, so every call woke the worker) and is counted. A newer
+# active file waits meanwhile, with its predecessor's mtime so the worker's
+# 1 s poll does not see it: a NaN that woke the worker would build it, and
+# Applied would move to it (the same file built again would not move it).
 def nan_serial_check():
+    stereo = g.STANDARD_LAYOUTS["stereo"]
     inst = Inst("master")
-    serial = configure(g.STANDARD_LAYOUTS["stereo"])
+    serial = configure(stereo)
     inst.apply(serial)
+    st = os.stat(ACTIVE)
+    newer = configure(stereo)
+    os.utime(ACTIVE, ns=(st.st_atime_ns, st.st_mtime_ns))
     inst.ctrl[0].value = float("nan")
-    for _ in range(10):
+    calls, start = 0, time.time()
+    while time.time() - start < 0.5:
         inst.silence(256)
         inst.run(256)
-    assert int(inst.ctrl[1].value) == serial, "Applied moved to %r" % inst.ctrl[1].value
+        calls += 1
+        time.sleep(0.01)
+    assert int(inst.ctrl[1].value) == serial, "a NaN Serial woke the worker: Applied moved to %r" % inst.ctrl[1].value
     path = os.path.join(TMP, "spatial-audio", "master.status")
     start = time.time()
-    while "nonfinite_replaced=10\n" not in open(path).read():
-        assert time.time() - start < 3, "no nonfinite_replaced=10 in\n%s" % open(path).read()
+    while "nonfinite_replaced=%d\n" % calls not in open(path).read():
+        assert time.time() - start < 3, "no nonfinite_replaced=%d in\n%s" % (calls, open(path).read())
         time.sleep(0.05)
+    inst.apply(newer)                                   # asked for, the newer file is built
     inst.free()
-    print("Serial: NaN on 10 calls changes nothing and is counted (nonfinite_replaced=10)")
+    print("Serial: NaN on %d calls over 0.5 s wakes nothing (a newer active file stays unbuilt until asked for) and is "
+          "counted (nonfinite_replaced=%d)" % (calls, calls))
 
 
 nan_serial_check()
