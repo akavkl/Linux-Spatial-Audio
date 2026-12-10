@@ -203,7 +203,8 @@ struct Inner {
     devices: BTreeMap<u32, Device>,
     /// Global id -> index into `SINKS` for the Master's own sinks.
     master: BTreeMap<u32, (usize, bool)>,
-    metadata: Option<Metadata>,
+    /// The `spatial-audio` metadata's global id and proxy.
+    metadata: Option<(u32, Metadata)>,
     objects: Option<(u32, ObjValues)>,
     nodes: BTreeMap<u32, (Node, NodeListener)>,
     pw_devices: BTreeMap<u32, (PwDevice, DeviceListener)>,
@@ -337,7 +338,7 @@ impl Session {
                         ObjectType::Metadata if props.get("metadata.name") == Some("spatial-audio") => {
                             if let Ok(m) = reg.bind::<Metadata, _>(g) {
                                 let mut i = inner.borrow_mut();
-                                i.metadata = Some(m);
+                                i.metadata = Some((g.id, m));
                                 i.changed();
                             }
                         }
@@ -350,11 +351,16 @@ impl Session {
                     let was = i.sinks.remove(&id).is_some() | i.devices.remove(&id).is_some() | i.master.remove(&id).is_some();
                     i.nodes.remove(&id);
                     i.pw_devices.remove(&id);
+                    // WirePlumber stopped (it holds the metadata): pokes go nowhere now.
+                    let metadata = i.metadata.as_ref().is_some_and(|(m, _)| *m == id);
+                    if metadata {
+                        i.metadata = None;
+                    }
                     if i.objects.is_some_and(|(n, _)| n == id) {
                         i.objects = None;
                         i.objects_node = None;
                     }
-                    if was {
+                    if was || metadata {
                         i.changed();
                     }
                 })
@@ -383,7 +389,7 @@ impl Session {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         let i = self.inner.borrow();
         match (&i.metadata, i.connected) {
-            (Some(m), true) => {
+            (Some((_, m)), true) => {
                 m.set_property(0, key, None, Some(&now.to_string()));
                 true
             }

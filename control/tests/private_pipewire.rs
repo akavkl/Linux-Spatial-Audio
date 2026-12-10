@@ -182,6 +182,46 @@ fn against_a_private_daemon() {
     std::fs::write(&tmp, "serial=1\n").unwrap();
     std::fs::rename(&tmp, paths.status(0)).unwrap();
     wait_until("the status file seen", 3, || shared.lock().unwrap().files & STATUS != 0);
+
+    // WirePlumber stops: the spatial-audio metadata it holds goes away. The
+    // service notices, so Apply says so and a poke fails at once (no 15 s
+    // wait for a script that is not there).
+    destroy_metadata();
+    wait_until("the metadata's removal noticed", 3, || !graph().metadata);
+    svc.send(Cmd::Poke { id: 8 });
+    wait_until("the poke refused", 3, || shared.lock().unwrap().poked == Some((8, false)));
+}
+
+/// From a second connection: destroy the `spatial-audio` metadata, as when
+/// WirePlumber, which creates it, stops.
+fn destroy_metadata() {
+    let ml = pw::main_loop::MainLoopRc::new(None).unwrap();
+    let ctx = pw::context::ContextRc::new(&ml, None).unwrap();
+    let core = ctx.connect_rc(None).unwrap();
+    let reg = core.get_registry_rc().unwrap();
+    let id: std::rc::Rc<std::cell::Cell<Option<u32>>> = Default::default();
+    let id2 = id.clone();
+    let _l = reg
+        .add_listener_local()
+        .global(move |g| {
+            if g.type_ == pw::types::ObjectType::Metadata && g.props.and_then(|p| p.get("metadata.name")) == Some("spatial-audio") {
+                id2.set(Some(g.id));
+            }
+        })
+        .register();
+    let run = |ms| {
+        let w = ml.downgrade();
+        let t = ml.loop_().add_timer(move |_| {
+            if let Some(m) = w.upgrade() {
+                m.quit();
+            }
+        });
+        t.update_timer(Some(Duration::from_millis(ms)), None);
+        ml.run();
+    };
+    run(300);
+    reg.destroy_global(id.get().expect("the spatial-audio metadata listed"));
+    run(300);
 }
 
 // ---------------------------------------------------------------- the session
