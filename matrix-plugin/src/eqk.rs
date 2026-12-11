@@ -500,7 +500,11 @@ pub fn build(cfg: &Config, rate: u32, live: u64, allow_slow: bool) -> Option<Box
                 Ok(fir) => {
                     ready_after = longest;
                     let st = engine::State::new_pair(&fir);
-                    geq = Some(Box::new(Geq { fir, st, hist: History::new(n), ch: chs, x: vec![0.0; n * CHUNK], bits: vec![[0; GWORDS]; n], now: engine::CLOCK_START, age: 0 }));
+                    // A chunk per channel (32 KB on 7.1): touched here, not
+                    // first on the audio thread (`engine::prefault`).
+                    let mut x = vec![0.0; n * CHUNK];
+                    engine::prefault(&mut x);
+                    geq = Some(Box::new(Geq { fir, st, hist: History::new(n), ch: chs, x, bits: vec![[0; GWORDS]; n], now: engine::CLOCK_START, age: 0 }));
                 }
                 Err(e) => {
                     if !e.is_empty() {

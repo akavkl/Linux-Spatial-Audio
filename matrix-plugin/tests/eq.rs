@@ -138,6 +138,33 @@ impl Master {
         unsafe { (self.desc.activate.unwrap())(self.h) };
     }
 
+    /// Plays `input` in the given call sizes; at call index `edit.0` the
+    /// change is written and the serial set, that call made, then the test
+    /// waits for the worker. Returns the outputs and, per edit, where its
+    /// first chunk starts.
+    fn play_calls(mut self, input: &[(usize, &[f32])], calls: &[usize], edits: &[(usize, u32, &dyn Fn())]) -> (Vec<Vec<f32>>, Vec<usize>) {
+        let (mut at, mut firsts) = (0, Vec::new());
+        for (i, &len) in calls.iter().enumerate() {
+            if let Some(&(_, serial, change)) = edits.iter().find(|e| e.0 == i) {
+                change();
+                self.ports[SERIAL][0] = serial as f32;
+                self.call(input, at, len);
+                at += len;
+                firsts.push(at);
+                let t = Instant::now();
+                while !status().contains(&format!("serial={serial}\n")) {
+                    assert!(t.elapsed() < Duration::from_secs(60), "serial {serial} never built");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            self.call(input, at, len);
+            at += len;
+        }
+        (std::mem::take(&mut self.out), firsts)
+    }
+
     /// As `play`, with several edits: at each (sample, serial, change) the
     /// change is written and the serial set, one call made, then the test
     /// waits, making no calls, until the worker has published that serial;
@@ -546,15 +573,28 @@ fn a_graphic_eq_edit_takes_over_at_once() {
     }
 }
 
-/// A same-channel edit soon after a channel change (whose new state started
-/// from silence): the crossfade waits only the rest of the new filter's
-/// length, and is exact.
+/// The takeover soon after a channel change, its wait pinned: exactly the new
+/// filter's length (W's, measured as v3.0.4's path waits it, in the same
+/// plugin) less the state's age.
 fn a_takeover_soon_after_a_channel_change_waits_the_rest() {
     let x = noise(48000, 12);
     let input = [(FL, &x[..]), (SL, &x[..])];
     let (a, w) = (graphic_offset(0.0), wiggle_line());
     curves("graphic", &[("FL", &a), ("SL", &a)]);
     let old = render(LAYOUT, GRAPHIC, &input, 512);
+    // W's FIR length: a channel change to W starts from silence and fades in
+    // after exactly that many samples.
+    curves("graphic", &[("FL", &w), ("SL", &w)]);
+    let all_w = render(LAYOUT, GRAPHIC, &input, 512);
+    curves("graphic", &[("FL", &a)]);
+    configure(1, LAYOUT, GRAPHIC);
+    let to_w = || {
+        curves("graphic", &[("FL", &w), ("SL", &w)]);
+        configure(2, LAYOUT, GRAPHIC);
+    };
+    let out = Master::new(1).play_edits(&input, 512, &[(12288, 2, &to_w)]);
+    let l_w = fade_start(&out[FL], &old[FL], &all_w[FL], 12288) - (12288 + 512);
+    assert!(l_w > 10000 && l_w <= 18432, "W's FIR: {l_w} taps");
     curves("graphic", &[("FL", &w), ("SL", &a)]);
     let new = render(LAYOUT, GRAPHIC, &input, 512);
     curves("graphic", &[("FL", &a)]);
@@ -572,10 +612,177 @@ fn a_takeover_soon_after_a_channel_change_waits_the_rest() {
     let (start1, start2) = (s1 + 512, s2 + 512);
     let age = start2 - start1;
     let fade = fade_start(&out[FL], &old[FL], &new[FL], s2);
-    assert!(fade > start2, "it waits: the new filter is longer than the state is old (fade at {fade}, the edit at {start2})");
-    assert!(fade - start2 <= 18432 - age, "it waits only the rest of the new filter's length ({} samples)", fade - start2);
+    assert_eq!(fade - start2, l_w - age, "it waits exactly the rest of W's {l_w} taps (the state {age} samples old)");
     check_blend(&out[FL], &old[FL], &new[FL], fade, s2, x.len(), "FL");
     check_blend(&out[SL], &old[SL], &new[SL], fade, s2, x.len(), "SL");
+}
+
+/// An instance's first EQ started with its signal (its past is silence): a
+/// takeover right after the start needs no wait, even by a long filter.
+fn a_takeover_soon_after_the_instance_starts_needs_no_wait() {
+    let x = noise(24000, 16);
+    let input = [(FL, &x[..]), (SL, &x[..])];
+    let (a, w) = (graphic_offset(0.0), wiggle_line());
+    curves("graphic", &[("FL", &a), ("SL", &a)]);
+    let old = render(LAYOUT, GRAPHIC, &input, 512);
+    curves("graphic", &[("FL", &w), ("SL", &w)]);
+    let new = render(LAYOUT, GRAPHIC, &input, 512);
+    curves("graphic", &[("FL", &a), ("SL", &a)]);
+    configure(1, LAYOUT, GRAPHIC);
+    let m = Master::start(1);
+    assert!(status().contains("eq=graphic") && !status().contains("being built"), "the FIRs cached by the tests before:\n{}", status());
+    let edit = || {
+        curves("graphic", &[("FL", &w), ("SL", &w)]);
+        configure(2, LAYOUT, GRAPHIC);
+    };
+    let out = m.play_edits(&input, 512, &[(2048, 2, &edit)]);
+    for o in [FL, SL] {
+        let fade = fade_start(&out[o], &old[o], &new[o], 2048);
+        assert_eq!(fade, 2048 + 512, "output {o}: no wait right after the instance's start");
+        check_blend(&out[o], &old[o], &new[o], fade, 0, x.len(), &format!("output {o}"));
+    }
+}
+
+/// Call sizes from 1 to 8192 in runs (so the engine's blocks change), the
+/// same in every run of a seed.
+fn schedule(total: usize, seed: u32) -> Vec<usize> {
+    let sizes = [1usize, 37, 64, 1000, 4097, 8192, 256, 513, 1024, 2048, 63, 700, 128, 3000];
+    let (mut v, mut s, mut at) = (Vec::new(), seed, 0);
+    while at < total {
+        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let n = sizes[(s >> 16) as usize % sizes.len()];
+        for _ in 0..1 + (s >> 8) as usize % 6 {
+            if at >= total {
+                break;
+            }
+            let len = n.min(total - at);
+            v.push(len);
+            at += len;
+        }
+    }
+    v
+}
+
+/// A takeover in calls of 1 to 8192, the size changing within its crossfade:
+/// it starts with the edit's first chunk and is exact (the final review's
+/// test A).
+fn a_takeover_in_any_call_size() {
+    let x = noise(96000, 21);
+    let input = [(FL, &x[..]), (SL, &x[..])];
+    let (a, w) = (graphic_offset(0.0), wiggle_line());
+    for seed in [1u32, 2, 3] {
+        let calls = schedule(x.len(), seed);
+        let mut acc = 0;
+        let edit = calls.iter().position(|&n| {
+            acc += n;
+            acc > 30000
+        }).unwrap();
+        curves("graphic", &[("FL", &a), ("SL", &a)]);
+        configure(1, LAYOUT, GRAPHIC);
+        let (old, _) = Master::new(1).play_calls(&input, &calls, &[]);
+        curves("graphic", &[("FL", &w), ("SL", &w)]);
+        configure(1, LAYOUT, GRAPHIC);
+        let (new, _) = Master::new(1).play_calls(&input, &calls, &[]);
+        curves("graphic", &[("FL", &a), ("SL", &a)]);
+        configure(1, LAYOUT, GRAPHIC);
+        let e = || {
+            curves("graphic", &[("FL", &w), ("SL", &w)]);
+            configure(2, LAYOUT, GRAPHIC);
+        };
+        let (out, at) = Master::new(1).play_calls(&input, &calls, &[(edit, 2, &e)]);
+        for o in [FL, SL] {
+            let fade = fade_start(&out[o], &old[o], &new[o], at[0]);
+            assert_eq!(fade, at[0], "seed {seed}, output {o}: the crossfade starts with the edit's first chunk");
+            check_blend(&out[o], &old[o], &new[o], fade, 0, x.len(), &format!("seed {seed}, output {o}"));
+        }
+    }
+}
+
+/// A pause while a takeover's crossfade runs: the newest EQ plays from
+/// silence (the transition dropped), and a takeover right after needs no wait
+/// (the final review's test B).
+fn a_pause_during_a_takeover_starts_the_newest_over() {
+    let x = noise(48000, 24);
+    let y = noise(24000, 25);
+    let (a, b, w) = (graphic_offset(0.0), graphic_offset(2.0), wiggle_line());
+    curves("graphic", &[("FL", &b), ("SL", &b)]);
+    let newest = render(LAYOUT, GRAPHIC, &[(FL, &y[..]), (SL, &y[..])], 512);
+    curves("graphic", &[("FL", &w), ("SL", &w)]);
+    let after = render(LAYOUT, GRAPHIC, &[(FL, &y[..]), (SL, &y[..])], 512);
+    curves("graphic", &[("FL", &a), ("SL", &a)]);
+    configure(1, LAYOUT, GRAPHIC);
+    let mut m = Master::new(1);
+    for at in (0..24576).step_by(512) {
+        m.call(&[(FL, &x[..]), (SL, &x[..])], at, 512);
+    }
+    // The edit to B (a takeover); the call after the worker's publish takes it.
+    curves("graphic", &[("FL", &b), ("SL", &b)]);
+    configure(2, LAYOUT, GRAPHIC);
+    m.ports[SERIAL][0] = 2.0;
+    m.call(&[(FL, &x[..]), (SL, &x[..])], 24576, 512);
+    let t = Instant::now();
+    while !status().contains("serial=2\n") {
+        assert!(t.elapsed() < Duration::from_secs(60), "serial 2 never built");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // 256 samples into the takeover's 960-sample crossfade: the pause.
+    m.call(&[(FL, &x[..]), (SL, &x[..])], 25088, 256);
+    let before = m.out[FL].len();
+    m.pause();
+    let e = || {
+        curves("graphic", &[("FL", &w), ("SL", &w)]);
+        configure(3, LAYOUT, GRAPHIC);
+    };
+    let out = m.play_edits(&[(FL, &y[..]), (SL, &y[..])], 512, &[(2048, 3, &e)]);
+    for o in [FL, SL] {
+        let post = &out[o][before..];
+        for k in 0..2048 + 512 {
+            assert!((post[k] - newest[o][k]).abs() < 1e-6, "output {o}, sample {k} after the pause: {} against B from silence {}", post[k], newest[o][k]);
+        }
+        let fade = fade_start(post, &newest[o], &after[o], 2048);
+        assert_eq!(fade, 2048 + 512, "output {o}: no wait after a pause during a takeover");
+        check_blend(post, &newest[o], &after[o], fade, 0, y.len(), &format!("output {o} after the pause"));
+    }
+}
+
+/// A restart within a takeover that waits (its young state, after a channel
+/// change, is shorter than the new filter): the transition restarts from the
+/// filter that plays to the newest one, in calls of 700 (within a block),
+/// exact (the final review's test C).
+fn a_restart_within_a_waiting_takeover_starts_from_the_playing_filter() {
+    let x = noise(64000, 26);
+    let input = [(FL, &x[..]), (SL, &x[..])];
+    let (a, w, c) = (graphic_offset(0.0), wiggle_line(), graphic_offset(-3.0));
+    curves("graphic", &[("FL", &a), ("SL", &a)]);
+    let old = render(LAYOUT, GRAPHIC, &input, 700);
+    curves("graphic", &[("FL", &c), ("SL", &c)]);
+    let new = render(LAYOUT, GRAPHIC, &input, 700);
+    curves("graphic", &[("FL", &a)]);
+    configure(1, LAYOUT, GRAPHIC);
+    let e1 = || {
+        curves("graphic", &[("FL", &a), ("SL", &a)]);
+        configure(2, LAYOUT, GRAPHIC);
+    };
+    let e2 = || {
+        curves("graphic", &[("FL", &w), ("SL", &a)]);
+        configure(3, LAYOUT, GRAPHIC);
+    };
+    let e3 = || {
+        curves("graphic", &[("FL", &c), ("SL", &c)]);
+        configure(4, LAYOUT, GRAPHIC);
+    };
+    let (s1, s2, s3) = (700 * 17, 700 * 29, 700 * 33);
+    let out = Master::new(1).play_edits(&input, 700, &[(s1, 2, &e1), (s2, 3, &e2), (s3, 4, &e3)]);
+    let start3 = s3 + 700;
+    for o in [FL, SL] {
+        for k in s2..start3 {
+            assert!((out[o][k] - old[o][k]).abs() < 1e-5, "output {o}, sample {k}: edit 2 still waits");
+        }
+        let fade = fade_start(&out[o], &old[o], &new[o], start3);
+        assert_eq!(fade, start3, "output {o}: the restart's crossfade starts with its first chunk");
+        check_blend(&out[o], &old[o], &new[o], fade, start3, x.len(), &format!("output {o}"));
+    }
 }
 
 /// After a pause the signal starts over: the state's past is silence, and a
@@ -644,5 +851,9 @@ fn per_speaker_eq() {
     a_graphic_eq_edit_takes_over_at_once();
     a_takeover_soon_after_a_channel_change_waits_the_rest();
     a_takeover_after_a_pause_needs_no_wait();
+    a_takeover_soon_after_the_instance_starts_needs_no_wait();
+    a_takeover_in_any_call_size();
+    a_pause_during_a_takeover_starts_the_newest_over();
+    a_restart_within_a_waiting_takeover_starts_from_the_playing_filter();
     let _ = std::fs::remove_dir_all(&d);
 }

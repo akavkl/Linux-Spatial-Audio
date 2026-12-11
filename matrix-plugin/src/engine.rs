@@ -1860,59 +1860,77 @@ mod tests {
 
     /// One state renders two filters of one layout (the GraphicEQ's edit):
     /// each output is what a state of its own would give, bit for bit, the
-    /// pair started within a block and running through changes of block
-    /// size; after `switch_to_second` the second filter plays on alone.
+    /// pair started within a block and running through changes of block size
+    /// (drops to the small lane and rises back, odd call sizes), at smallest
+    /// blocks of 64 and 128; after `switch_to_second` (within a block) the
+    /// second filter plays on alone. (The final review's version: the first
+    /// one never left the 64 block.)
     #[test]
     fn one_state_renders_two_filters_as_two_states_would() {
-        let mut r = Rng(21);
-        let shape = [(0usize, 0usize), (1, 1), (2, 0)];
+        let mut r = Rng(77);
+        let shape = [(0usize, 0usize), (1, 1), (2, 0), (1, 0)];
         let mut taps = |max: usize| -> Pairs { shape.iter().map(|&(i, o)| (i, o, (0..1 + r.below(max)).map(|_| r.next() * 0.1).collect())).collect() };
-        let (pa, pb) = (taps(700), taps(3000));
-        let (fa, fb) = (fir_lanes(&pa, Timing::ZeroLatency, 1024, 64, MAX_TAPS), fir_lanes(&pb, Timing::ZeroLatency, 1024, 64, MAX_TAPS));
-        assert!(fa.same_layout(&fb));
-        let before = [37usize, 64, 1024, 1024, 100];
-        let during = [1024usize, 256, 256, 1024, 1024, 976];
-        let after = [64usize, 1024, 1024, 513, 1024];
-        let calls: Vec<usize> = before.iter().chain(&during).chain(&after).copied().collect();
-        let total: usize = calls.iter().sum();
-        let x: Vec<Vec<f32>> = (0..3).map(|_| (0..total + 8192).map(|_| r.next()).collect()).collect();
-        let (mut pair, mut lone_a, mut lone_b) = (State::new_pair(&fa), State::new(&fa), State::new(&fb));
-        let mut hist = History::new(3);
-        let mut y = vec![vec![0.0f32; total]; 2];
-        let mut y2 = vec![vec![0.0f32; total]; 2];
-        let mut ya = vec![vec![0.0f32; total]; 2];
-        let mut yb = vec![vec![0.0f32; total]; 2];
-        let (mut pos, pair_from, pair_to) = (0, before.iter().sum::<usize>(), before.iter().chain(&during).sum::<usize>());
-        assert!(!pair_from.is_multiple_of(64), "the pair starts within a block");
-        for &n in &calls {
-            let ins: Vec<*const f32> = x.iter().map(|c| c[pos..].as_ptr()).collect();
-            let bits = push(&mut hist, &x, pos, n, false);
-            let silence = Silence { bits: &bits, g0: 0 };
-            let at = |v: &mut Vec<Vec<f32>>| -> Vec<*mut f32> { v.iter_mut().map(|c| c[pos..].as_mut_ptr()).collect() };
-            let now = CLOCK_START + pos as u64;
-            unsafe {
-                lone_a.render(&fa, &ins, &at(&mut ya), n, &silence, &hist, 0, now, n, None);
-                lone_b.render(&fb, &ins, &at(&mut yb), n, &silence, &hist, 0, now, n, None);
-                if pos < pair_from {
-                    pair.render(&fa, &ins, &at(&mut y), n, &silence, &hist, 0, now, n, None);
-                } else if pos < pair_to {
-                    pair.render_pair(&fa, &at(&mut y), &fb, &at(&mut y2), &ins, n, &silence, &hist, 0, now, n);
-                } else {
-                    if pos == pair_to {
-                        pair.switch_to_second();
+        let (pa, pb) = (taps(1500), taps(9000));
+        for small in [64usize, 128] {
+            let (fa, fb) = (fir_lanes(&pa, Timing::ZeroLatency, 1024, small, MAX_TAPS), fir_lanes(&pb, Timing::ZeroLatency, 1024, small, MAX_TAPS));
+            assert!(fa.same_layout(&fb));
+            // Enough calls of 1024 to reach the 1024 block, then the pair from within a block.
+            let mut before: Vec<usize> = vec![1024; 40];
+            before.push(333);
+            let mut during: Vec<usize> = vec![256; 30];
+            during.extend([1024; 40]);
+            during.extend([100, 7, 1000, 1024, 1024]);
+            during.extend([700; 30]);
+            during.extend([1024; 30]);
+            during.push(613);
+            let after: Vec<usize> = [1024usize; 20].iter().copied().chain([64, 1024, 1024, 513, 1024]).collect();
+            let calls: Vec<usize> = before.iter().chain(&during).chain(&after).copied().collect();
+            let total: usize = calls.iter().sum();
+            let x: Vec<Vec<f32>> = (0..3).map(|_| (0..total + 8192).map(|_| r.next()).collect()).collect();
+            let (mut pair, mut lone_a, mut lone_b) = (State::new_pair(&fa), State::new(&fa), State::new(&fb));
+            let mut hist = History::new(3);
+            let mut y = vec![vec![0.0f32; total]; 2];
+            let mut y2 = vec![vec![0.0f32; total]; 2];
+            let mut ya = vec![vec![0.0f32; total]; 2];
+            let mut yb = vec![vec![0.0f32; total]; 2];
+            let (mut pos, pair_from, pair_to) = (0, before.iter().sum::<usize>(), before.iter().chain(&during).sum::<usize>());
+            assert!(!pair_from.is_multiple_of(64) && !pair_to.is_multiple_of(64), "the pair starts and the switch falls within a block");
+            let mut changes = 0;
+            for &n in &calls {
+                let ins: Vec<*const f32> = x.iter().map(|c| c[pos..].as_ptr()).collect();
+                let bits = push(&mut hist, &x, pos, n, false);
+                let silence = Silence { bits: &bits, g0: 0 };
+                let at = |v: &mut Vec<Vec<f32>>| -> Vec<*mut f32> { v.iter_mut().map(|c| c[pos..].as_mut_ptr()).collect() };
+                let now = CLOCK_START + pos as u64;
+                let b0 = pair.playing_b();
+                unsafe {
+                    lone_a.render(&fa, &ins, &at(&mut ya), n, &silence, &hist, 0, now, n, None);
+                    lone_b.render(&fb, &ins, &at(&mut yb), n, &silence, &hist, 0, now, n, None);
+                    if pos < pair_from {
+                        pair.render(&fa, &ins, &at(&mut y), n, &silence, &hist, 0, now, n, None);
+                    } else if pos < pair_to {
+                        pair.render_pair(&fa, &at(&mut y), &fb, &at(&mut y2), &ins, n, &silence, &hist, 0, now, n);
+                    } else {
+                        if pos == pair_to {
+                            pair.switch_to_second();
+                        }
+                        pair.render(&fb, &ins, &at(&mut y2), n, &silence, &hist, 0, now, n, None);
                     }
-                    pair.render(&fb, &ins, &at(&mut y2), n, &silence, &hist, 0, now, n, None);
                 }
+                if pos >= pair_from && pos < pair_to && pair.playing_b() != b0 {
+                    changes += 1;
+                }
+                pos += n;
             }
-            pos += n;
+            assert!(changes >= 2, "smallest block {small}: the block size changed {changes} times during the pair");
+            for o in 0..2 {
+                let k = (0..pair_to).find(|&k| y[o][k].to_bits() != ya[o][k].to_bits());
+                assert!(k.is_none(), "smallest block {small}, output {o}: the first filter differs from its own state's at sample {k:?}");
+                let k = (pair_from..total).find(|&k| y2[o][k].to_bits() != yb[o][k].to_bits());
+                assert!(k.is_none(), "smallest block {small}, output {o}: the second filter differs from its own state's at sample {k:?}");
+            }
+            assert_eq!(pair.playing_b(), lone_b.playing_b(), "the shared state plays the blocks a state of its own would");
         }
-        for o in 0..2 {
-            let k = (0..pair_to).find(|&k| y[o][k].to_bits() != ya[o][k].to_bits());
-            assert!(k.is_none(), "output {o}: the first filter differs from its own state's at sample {k:?}");
-            let k = (pair_from..total).find(|&k| y2[o][k].to_bits() != yb[o][k].to_bits());
-            assert!(k.is_none(), "output {o}: the second filter differs from its own state's at sample {k:?}");
-        }
-        assert_eq!(pair.playing_b(), lone_b.playing_b(), "the shared state plays the blocks a state of its own would");
     }
 
     /// Filters with leading zeros (a speaker's delay): exact from the start,
