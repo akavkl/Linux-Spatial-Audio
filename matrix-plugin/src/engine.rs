@@ -147,7 +147,17 @@ impl Fir {
     /// `b_max`: the largest block size (zero-latency) worth using; `small_b`:
     /// PipeWire's smallest quantum at this rate (the small lane's block is the
     /// largest power of two <= it).
-    pub fn new(mut pairs: Vec<Pair>, timing: Timing, b_max: usize, small_b: usize) -> Result<Fir, String> {
+    pub fn new(pairs: Vec<Pair>, timing: Timing, b_max: usize, small_b: usize) -> Result<Fir, String> {
+        Fir::new_lanes(pairs, timing, b_max, small_b, 0)
+    }
+
+    /// As `new`, its lanes holding the windows of a filter of `lane_taps`
+    /// taps (at least): every filter of the same channels and block sizes
+    /// built so has one layout (`same_layout`), and a state built for one
+    /// renders any of them (`State::render_pair`). Only the filters' own
+    /// partitions are stored and multiplied: longer lanes cost memory, not
+    /// work per block.
+    pub fn new_lanes(mut pairs: Vec<Pair>, timing: Timing, b_max: usize, small_b: usize, lane_taps: usize) -> Result<Fir, String> {
         pairs.sort_by_key(|p| (p.output, p.input));
         let mut inputs: Vec<usize> = pairs.iter().map(|p| p.input).collect();
         inputs.sort_unstable();
@@ -169,8 +179,8 @@ impl Fir {
             })
             .collect();
         let taps = pairs.iter().map(|p| p.taps.len()).max().unwrap_or(1).max(1);
-        if taps > MAX_TAPS {
-            return Err(format!("filter of {taps} taps is longer than the {MAX_TAPS} supported"));
+        if taps.max(lane_taps) > MAX_TAPS {
+            return Err(format!("filter of {} taps is longer than the {MAX_TAPS} supported", taps.max(lane_taps)));
         }
         let sizes: Vec<usize> = match timing {
             Timing::ZeroLatency => {
@@ -210,7 +220,7 @@ impl Fir {
                 off.push(stored * bins);
                 stored += c;
             }
-            let parts = first.iter().zip(&count).map(|(f, c)| (f + c) as usize).max().unwrap_or(0).max(1);
+            let parts = first.iter().zip(&count).map(|(f, c)| (f + c) as usize).max().unwrap_or(0).max(1).max(lane_taps.div_ceil(b));
             let mut hre = vec![0.0f32; stored * bins];
             let mut him = vec![0.0f32; stored * bins];
             let mut time = vec![0.0f32; 2 * b];
@@ -251,6 +261,23 @@ impl Fir {
             max_parts,
             fdl_stride,
         })
+    }
+
+    /// The same timing, channels, block sizes and lane lengths: a state built
+    /// for one can render the other (`State::render_pair`).
+    pub fn same_layout(&self, other: &Fir) -> bool {
+        self.timing == other.timing
+            && self.inputs == other.inputs
+            && self.outputs == other.outputs
+            && self.small == other.small
+            && self.levels.len() == other.levels.len()
+            && self.levels.iter().zip(&other.levels).all(|(a, b)| a.b == b.b && a.parts == b.parts)
+    }
+
+    /// Each level's lane length in partitions.
+    #[cfg(test)]
+    pub(crate) fn lane_parts(&self) -> Vec<usize> {
+        self.levels.iter().map(|l| l.parts).collect()
     }
 
     /// Floats of filter spectra held, over all block sizes (one of two planes).
@@ -1523,6 +1550,11 @@ mod tests {
         Fir::new(pairs.iter().map(|(i, o, t)| Pair { input: *i, output: *o, taps: t.clone() }).collect(), timing, b_max, small_b).unwrap()
     }
 
+    /// `fir_of` with lanes for `lane_taps` taps (`Fir::new_lanes`; 0: `Fir::new`).
+    fn fir_lanes(pairs: &Pairs, timing: Timing, b_max: usize, small_b: usize, lane_taps: usize) -> Fir {
+        Fir::new_lanes(pairs.iter().map(|(i, o, t)| Pair { input: *i, output: *o, taps: t.clone() }).collect(), timing, b_max, small_b, lane_taps).unwrap()
+    }
+
     /// One design run beside the input: prepared from call `start` (beside
     /// `donor` if given) until ready, then rendered. Records its outputs and
     /// the work of every call.
@@ -1537,8 +1569,9 @@ mod tests {
     }
 
     impl Run {
-        fn new(pairs: &Pairs, timing: Timing, b_max: usize, small_b: usize, n_out: usize, total: usize, start: usize) -> Run {
-            let fir = fir_of(pairs, timing, b_max, small_b);
+        #[allow(clippy::too_many_arguments)]
+        fn new(pairs: &Pairs, timing: Timing, b_max: usize, small_b: usize, lane_taps: usize, n_out: usize, total: usize, start: usize) -> Run {
+            let fir = fir_lanes(pairs, timing, b_max, small_b, lane_taps);
             let st = State::new(&fir);
             Run { fir, st, start, rendering: false, from: None, y: vec![vec![0.0f32; total]; n_out], work: Vec::new() }
         }
@@ -1566,7 +1599,7 @@ mod tests {
     /// Feeds the calls to one design (from `start`, prepared if `prepare`).
     #[allow(clippy::too_many_arguments)]
     fn run(pairs: &Pairs, timing: Timing, b_max: usize, small_b: usize, calls: &[usize], x: &[Vec<f32>], n_out: usize, start: usize, prepare: bool) -> Run {
-        run_bits(pairs, timing, b_max, small_b, calls, x, n_out, start, prepare, false)
+        run_bits(pairs, timing, b_max, small_b, 0, calls, x, n_out, start, prepare, false)
     }
 
     /// The input pass's history write (`push_scan`) for one call: each input's
@@ -1591,6 +1624,7 @@ mod tests {
         timing: Timing,
         b_max: usize,
         small_b: usize,
+        lane_taps: usize,
         calls: &[usize],
         x: &[Vec<f32>],
         n_out: usize,
@@ -1599,7 +1633,7 @@ mod tests {
         conservative: bool,
     ) -> Run {
         let total: usize = calls.iter().sum();
-        let mut r = Run::new(pairs, timing, b_max, small_b, n_out, total, start);
+        let mut r = Run::new(pairs, timing, b_max, small_b, lane_taps, n_out, total, start);
         let mut hist = History::new(x.len());
         let mut pos = 0;
         for &n in calls {
@@ -1676,6 +1710,47 @@ mod tests {
                 (*i, *o, t)
             })
             .collect()
+    }
+
+    /// Lanes for the engine's longest filter (the GraphicEQ's layout): the
+    /// filters' own spectra stay as they were, the output exact; once both
+    /// play the call's block it is bit for bit the same (longer lanes take
+    /// longer to fill when the block grows: in calls of 1024 from the start
+    /// the plain state plays 1024 a call earlier).
+    #[test]
+    fn lanes_for_a_longer_filter_leave_the_output_as_it_was() {
+        let (pairs, x) = setup(11, 3, 2, 700, 9000);
+        let (a, b) = (fir_of(&pairs, Timing::ZeroLatency, 1024, 64), fir_lanes(&pairs, Timing::ZeroLatency, 1024, 64, MAX_TAPS));
+        assert_eq!(a.spectra_floats(), b.spectra_floats(), "only the filters' own partitions are stored");
+        assert_eq!(b.blocks(), vec![64, 128, 256, 512, 1024]);
+        assert_eq!(b.lane_parts(), vec![288, 144, 72, 36, 18], "18432 taps in blocks of 64 .. 1024");
+        assert!(a.lane_parts()[0] <= 11, "the plain lanes follow the filters (at most 700 taps: 11 blocks of 64)");
+        let sets: [&[usize]; 3] = [&[1, 7, 64, 100, 1024, 1024, 37, 2048], &[513, 1024, 3000, 64, 1024, 1024], &[1024; 8]];
+        for calls in sets {
+            let plain = run_bits(&pairs, Timing::ZeroLatency, 1024, 64, 0, calls, &x, 2, 0, false, false);
+            let long = run_bits(&pairs, Timing::ZeroLatency, 1024, 64, MAX_TAPS, calls, &x, 2, 0, false, false);
+            let total: usize = calls.iter().sum();
+            check(&long.y, &direct(&pairs, &x, 2, total, 0), 0, &format!("lanes for {MAX_TAPS} taps, calls {calls:?}"));
+            for (o, (p, q)) in plain.y.iter().zip(&long.y).enumerate() {
+                let k = (total - 2048..total).find(|&k| p[k].to_bits() != q[k].to_bits());
+                assert!(k.is_none(), "calls {calls:?}, output {o}: both on the call's block, yet sample {k:?} differs");
+            }
+        }
+    }
+
+    /// A state can take another filter only with the same timing, channels,
+    /// block sizes and lane lengths.
+    #[test]
+    fn same_layout_needs_the_channels_blocks_and_lanes() {
+        let filt = |len: usize| (0..len).map(|k| ((k * 7 % 13) as f32 - 6.0) * 0.01).collect::<Vec<f32>>();
+        let two = |len: usize| -> Pairs { vec![(0, 0, filt(len)), (1, 1, filt(len))] };
+        let lanes = |p: &Pairs, small: usize| fir_lanes(p, Timing::ZeroLatency, 1024, small, MAX_TAPS);
+        assert!(lanes(&two(300), 64).same_layout(&lanes(&two(5000), 64)), "other taps: the same layout");
+        let other: Pairs = vec![(0, 0, filt(300)), (2, 2, filt(300))];
+        assert!(!lanes(&two(300), 64).same_layout(&lanes(&other, 64)), "other channels");
+        assert!(!lanes(&two(300), 64).same_layout(&lanes(&two(300), 32)), "another smallest block");
+        assert!(!fir_of(&two(300), Timing::ZeroLatency, 1024, 64).same_layout(&fir_of(&two(5000), Timing::ZeroLatency, 1024, 64)), "plain lanes follow the length");
+        assert!(!lanes(&two(300), 64).same_layout(&fir_lanes(&two(300), Timing::Fixed(256), 256, 256, MAX_TAPS)), "another timing");
     }
 
     /// Filters with leading zeros (a speaker's delay): exact from the start,
@@ -1783,9 +1858,9 @@ mod tests {
                 }
             }
             let want = direct(&pairs, &x, 3, total, 0);
-            let exact = run_bits(&pairs, Timing::ZeroLatency, 1024, small_b, &calls, &x, 3, 0, false, false);
+            let exact = run_bits(&pairs, Timing::ZeroLatency, 1024, small_b, 0, &calls, &x, 3, 0, false, false);
             check(&exact.y, &want, 0, &format!("granule bits, small lane {small_b}"));
-            let all = run_bits(&pairs, Timing::ZeroLatency, 1024, small_b, &calls, &x, 3, 0, false, true);
+            let all = run_bits(&pairs, Timing::ZeroLatency, 1024, small_b, 0, &calls, &x, 3, 0, false, true);
             check(&all.y, &want, 0, &format!("all-ones bits, small lane {small_b}"));
             for (a, b) in exact.y.iter().zip(&all.y) {
                 assert!(a.iter().zip(b).all(|(p, q)| p == q), "all-ones bits changed the output");
@@ -1871,9 +1946,9 @@ mod tests {
         let (pa, x) = setup(21, 6, 2, 2003, total);
         let (pb, _) = setup(22, 6, 2, 2003, total);
         let start = 40 * 128;
-        let mut a = Run::new(&pa, Timing::ZeroLatency, 1024, 128, 2, total, 0);
-        let mut b = Run::new(&pb, Timing::ZeroLatency, 1024, 128, 2, total, start);
-        let mut alone = Run::new(&pb, Timing::ZeroLatency, 1024, 128, 2, total, start);
+        let mut a = Run::new(&pa, Timing::ZeroLatency, 1024, 128, 0, 2, total, 0);
+        let mut b = Run::new(&pb, Timing::ZeroLatency, 1024, 128, 0, 2, total, start);
+        let mut alone = Run::new(&pb, Timing::ZeroLatency, 1024, 128, 0, 2, total, start);
         let mut hist = History::new(x.len());
         let mut pos = 0;
         for &n in &calls {
