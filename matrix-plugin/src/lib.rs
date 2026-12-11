@@ -1078,7 +1078,8 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                     prepare_one(new, n_in, len, after, &s.hist, now, lender(cur));
                 }
             }
-            // One pass over the outputs: sum_diff, crossfade, headroom, limiter.
+            // The pass over the outputs: sum_diff, crossfade, headroom, limiter;
+            // with a per-speaker EQ in two phases, the EQ over the chunk between.
             let fading = render_old.is_some();
             let out = fused::out_fn(n_live, cur.design.sum_diff, fading, sd_old, fused::hr_mode(&s.hr));
             let bass_old = if fading { unsafe { (*s.fading).stage.as_mut() } } else { None };
@@ -1097,17 +1098,24 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                 lim_bass: &mut s.limiter_bass,
                 bass: cur.stage.as_mut().map(|st| fused::Stage { st, rows: &outs_at[N_POS..n_cur] }),
                 bass_old: bass_old.map(|st| fused::Stage { st, rows: &old_at[N_POS..n_old] }),
-                eq: eq_on.then(|| eqk::EqCall {
+                pre: true,
+                post: !eq_on,
+                replaced: 0,
+            };
+            unsafe { out(&mut p) };
+            if eq_on {
+                let mut e = eqk::EqCall {
                     run: unsafe { s.eq.as_mut() },
                     next: unsafe { s.eq_next.as_mut() },
                     off: s.eq_off,
                     pos: &mut s.eq_pos,
                     fade_len: s.fade_len,
                     scratch: &mut s.eq_scratch,
-                }),
-                replaced: 0,
-            };
-            unsafe { out(&mut p) };
+                };
+                p.replaced += unsafe { eqk::eq_chunk(&mut e, &outs_at[..N_POS], len, want_n) };
+                (p.pre, p.post) = (false, true);
+                unsafe { out(&mut p) };
+            }
             if p.replaced > 0 {
                 s.shared.replaced.fetch_add(p.replaced, Ordering::Relaxed);
             }

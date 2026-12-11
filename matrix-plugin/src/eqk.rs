@@ -457,6 +457,25 @@ pub struct EqCall<'a> {
     pub scratch: &'a mut [f32],
 }
 
+/// The EQ over a chunk of `len` samples, between the output pass's two
+/// phases (`fused::OutPass::pre` / `post`): per tile; `want_n`: the
+/// caller's block size (the engine's, capped at the chunk). Returns how many
+/// values were reset or replaced.
+///
+/// # Safety
+/// `outs[c]` valid for `len` samples for every channel either EQ names.
+pub unsafe fn eq_chunk(e: &mut EqCall, outs: &[*mut f32], len: usize, want_n: usize) -> u64 {
+    let _ = want_n;
+    let mut replaced = 0;
+    let mut t = 0;
+    while t < len {
+        let tl = TILE.min(len - t);
+        replaced += unsafe { eq_step(e, outs, t, tl) };
+        t += tl;
+    }
+    replaced
+}
+
 /// See `EqCall`; returns how many values were reset or replaced.
 ///
 /// # Safety

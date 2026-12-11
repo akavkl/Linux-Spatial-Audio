@@ -315,8 +315,12 @@ pub struct OutPass<'a> {
     /// and how many of their filters were reset (state not finite).
     pub bass: Option<Stage<'a>>,
     pub bass_old: Option<Stage<'a>>,
-    /// Per-speaker EQ, after the crossfade (None without one).
-    pub eq: Option<crate::eqk::EqCall<'a>>,
+    /// The phases this call runs: `pre` the steps before the per-speaker EQ
+    /// (sum/difference, bass stages, crossfade), `post` those after it (the
+    /// beds' headroom, the limiters). Both without an EQ; with one, a call
+    /// with `pre`, the EQ over the chunk (`eqk::eq_chunk`), a call with `post`.
+    pub pre: bool,
+    pub post: bool,
     pub replaced: u64,
 }
 
@@ -542,6 +546,24 @@ unsafe fn out_tile<const N_OUT: usize, const SD: bool, const FADE: bool, const S
     t: usize,
     tl: usize,
 ) {
+    if p.pre {
+        unsafe { out_tile_pre::<N_OUT, SD, FADE, SDO>(p, y, x, t, tl) };
+    }
+    if p.post {
+        unsafe { out_tile_post::<N_OUT, HR>(p, y, t, tl) };
+    }
+}
+
+/// A tile's steps before the per-speaker EQ.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn out_tile_pre<const N_OUT: usize, const SD: bool, const FADE: bool, const SDO: bool>(
+    p: &mut OutPass,
+    y: &[*mut f32; N_OUT],
+    x: &[*const f32; N_OUT],
+    t: usize,
+    tl: usize,
+) {
     if SD {
         unsafe { sum_diff(p.outs[0].add(t), p.outs[1].add(t), tl) };
     }
@@ -566,9 +588,12 @@ unsafe fn out_tile<const N_OUT: usize, const SD: bool, const FADE: bool, const S
             }
         }
     }
-    if let Some(e) = p.eq.as_mut() {
-        p.replaced += unsafe { crate::eqk::eq_step(e, p.outs, t, tl) };
-    }
+}
+
+/// A tile's steps after the per-speaker EQ.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn out_tile_post<const N_OUT: usize, const HR: u8>(p: &mut OutPass, y: &[*mut f32; N_OUT], t: usize, tl: usize) {
     if HR == HR_STEADY {
         let g = p.hr.gain;
         for j in 0..N_OUT {
@@ -1149,7 +1174,9 @@ mod tests {
         unsafe { lim.process(&ptrs, live, len) };
     }
 
-    fn out_case(r: &mut Rng, n_live: usize, sd: bool, fade: bool, sdo: bool, hr0: Headroom) {
+    /// `split`: the pass runs as its two phases (before the EQ, then after
+    /// it), as with an EQ playing.
+    fn out_case(r: &mut Rng, n_live: usize, sd: bool, fade: bool, sdo: bool, hr0: Headroom, split: bool) {
         let mut idx: Vec<u8> = (0..N_POS as u8).collect();
         for k in (1..idx.len()).rev() {
             idx.swap(k, r.below(k + 1));
@@ -1173,8 +1200,12 @@ mod tests {
             let pb: Vec<*mut f32> = ob.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let pob: Vec<*mut f32> = olb.iter_mut().map(|v| v.as_mut_ptr()).collect();
             let f = out_fn(n_live, sd, fade, sdo, mode);
-            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, fade_lead: 0, hr: &mut hr_b, lim: &mut lim_b, n_lim: live.len(), lim_bass: &mut Limiter::new(48000.0), bass: None, bass_old: None, eq: None, replaced: 0 };
+            let mut p = OutPass { outs: &pb, old: &pob, live: &live, len, fade_pos, fade_step: step, fade_lead: 0, hr: &mut hr_b, lim: &mut lim_b, n_lim: live.len(), lim_bass: &mut Limiter::new(48000.0), bass: None, bass_old: None, pre: true, post: !split, replaced: 0 };
             unsafe { f(&mut p) };
+            if split {
+                (p.pre, p.post) = (false, true);
+                unsafe { f(&mut p) };
+            }
             for o in 0..N_POS {
                 for k in 0..len {
                     assert_eq!(
@@ -1240,7 +1271,28 @@ mod tests {
             for sd in [false, true] {
                 for (fade, sdo) in [(false, false), (true, false), (true, true)] {
                     for hr in [unity, steady, glide_down, glide_up] {
-                        out_case(&mut r, n_live, sd, fade, sdo, hr);
+                        out_case(&mut r, n_live, sd, fade, sdo, hr, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// With an EQ the pass runs in two phases (sum/difference, bass stages
+    /// and crossfade over the chunk; then headroom and limiters): every
+    /// variant gives what one pass gives, bit for bit, the limiters and the
+    /// headroom's glide carried the same.
+    #[test]
+    fn two_phases_equal_one_pass_for_every_variant() {
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let glide_down = Headroom { gain: 1.0, target: 0.4, step: -0.6 / 300.0 };
+        let steady = Headroom { gain: 0.6, target: 0.6, step: 0.0 };
+        let unity = Headroom { gain: 1.0, target: 1.0, step: 0.0 };
+        for n_live in 0..=N_POS {
+            for sd in [false, true] {
+                for (fade, sdo) in [(false, false), (true, false), (true, true)] {
+                    for hr in [unity, steady, glide_down] {
+                        out_case(&mut r, n_live, sd, fade, sdo, hr, true);
                     }
                 }
             }
