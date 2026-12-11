@@ -802,6 +802,12 @@ pub struct State {
     pre_re: Vec<f32>,
     pre_im: Vec<f32>,
     pre_nz: Vec<bool>,
+    /// A second filter's sums (`render_pair`; empty without `new_pair`), and
+    /// the block (its start, the level) they were computed for.
+    pre2_re: Vec<f32>,
+    pre2_im: Vec<f32>,
+    pre2_nz: Vec<bool>,
+    pre2_key: (u64, usize),
     acc_re: Vec<f32>,
     acc_im: Vec<f32>,
     fft: Fft,
@@ -855,6 +861,10 @@ impl State {
             pre_re: vec![0.0; no * (bm + 1)],
             pre_im: vec![0.0; no * (bm + 1)],
             pre_nz: vec![false; no],
+            pre2_re: Vec::new(),
+            pre2_im: Vec::new(),
+            pre2_nz: Vec::new(),
+            pre2_key: (NO_TAG, NONE),
             acc_re: vec![0.0; bm + 1],
             acc_im: vec![0.0; bm + 1],
             fft: Fft {
@@ -875,6 +885,20 @@ impl State {
         .prefaulted()
     }
 
+    /// As `new`, able to render a second filter of the same layout from the
+    /// same input transforms (`render_pair`): an edit's new filter on the
+    /// running filter's state.
+    pub fn new_pair(fir: &Fir) -> State {
+        let mut st = State::new(fir);
+        let (no, bm) = (fir.outputs.len(), st.bm);
+        st.pre2_re = vec![0.0; no * (bm + 1)];
+        st.pre2_im = vec![0.0; no * (bm + 1)];
+        st.pre2_nz = vec![false; no];
+        prefault(&mut st.pre2_re);
+        prefault(&mut st.pre2_im);
+        st
+    }
+
     fn prefaulted(mut self) -> State {
         for v in [&mut self.win, &mut self.swin, &mut self.cur_re, &mut self.cur_im, &mut self.pre_re, &mut self.pre_im, &mut self.fifo] {
             prefault(v);
@@ -890,6 +914,54 @@ impl State {
 
     fn playing(&self) -> &Lane {
         if self.on_big { &self.big } else { &self.small }
+    }
+
+    /// The block size playing.
+    #[cfg(test)]
+    pub(crate) fn playing_b(&self) -> usize {
+        self.playing().b
+    }
+
+    /// The first and the second filter's sums trade places.
+    fn swap_pre(&mut self) {
+        std::mem::swap(&mut self.pre_re, &mut self.pre2_re);
+        std::mem::swap(&mut self.pre_im, &mut self.pre2_im);
+        std::mem::swap(&mut self.pre_nz, &mut self.pre2_nz);
+    }
+
+    /// Adds both filters' outputs for the `n` samples starting at `now`:
+    /// `fir` into `outs`, `fir2` (`fir.same_layout(fir2)`) into `outs2`, from
+    /// one set of window transforms (a state from `new_pair`; zero latency).
+    /// The second filter may start (or change) within a block: its sums are
+    /// computed for the block in progress first.
+    ///
+    /// # Safety
+    /// As `render`, for both filters' outputs.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn render_pair<W: Windows + ?Sized>(
+        &mut self,
+        fir: &Fir,
+        outs: &[*mut f32],
+        fir2: &Fir,
+        outs2: &[*mut f32],
+        ins: &[*const f32],
+        n: usize,
+        silence: &Silence,
+        hist: &W,
+        after: usize,
+        now: u64,
+        want_n: usize,
+    ) {
+        debug_assert!(fir.same_layout(fir2) && fir.timing == Timing::ZeroLatency && !self.pre2_re.is_empty());
+        self.work = 0.0;
+        unsafe { self.render_zl(fir, ins, outs, n, silence, hist, after, now, want_n, None, Some((fir2, outs2))) };
+    }
+
+    /// The second filter of `render_pair` plays on alone: its sums become
+    /// the playing ones (`render` with it continues exactly).
+    pub fn switch_to_second(&mut self) {
+        self.swap_pre();
+        self.pre2_key = (NO_TAG, NONE);
     }
 
     /// Adds the filter outputs for the `n` samples starting at time `now` to
@@ -921,7 +993,7 @@ impl State {
     ) {
         self.work = 0.0;
         match fir.timing {
-            Timing::ZeroLatency => unsafe { self.render_zl(fir, ins, outs, n, silence, hist, after, now, want_n, donor) },
+            Timing::ZeroLatency => unsafe { self.render_zl(fir, ins, outs, n, silence, hist, after, now, want_n, donor, None) },
             Timing::Fixed(_) => unsafe { self.run_fixed(fir, Some(outs), n, hist, after, now) },
         }
     }
@@ -981,6 +1053,7 @@ impl State {
         now: u64,
         want_n: usize,
         donor: Option<&State>,
+        second: Option<(&Fir, &[*mut f32])>,
     ) {
         let hist_end = now + (n + after) as u64;
         let ni = fir.inputs.len();
@@ -1050,6 +1123,21 @@ impl State {
                     self.pre_nz.iter_mut().for_each(|x| *x = false);
                 }
             }
+            if let Some((f2, _)) = second {
+                // The second filter's sums for the block in progress (also
+                // when it starts, or the lane changes, within a block).
+                let key = (now + t as u64 - self.fill as u64, lane.level);
+                if self.pre2_key != key {
+                    self.swap_pre();
+                    if parts > 1 {
+                        self.compute_pre(f2, &lane, key.0);
+                    } else {
+                        self.pre_nz.iter_mut().for_each(|x| *x = false);
+                    }
+                    self.swap_pre();
+                    self.pre2_key = key;
+                }
+            }
             let len = (n - t).min(b - self.fill);
             // The new samples go into the second half of each window. Where
             // the granule bits say silence the window already holds zeros
@@ -1085,6 +1173,11 @@ impl State {
             }
             let fill = self.fill;
             unsafe { self.block_output(fir, lv, outs, t, fill, len) };
+            if let Some((f2, o2)) = second {
+                self.swap_pre();
+                unsafe { self.block_output(f2, &f2.levels[lane.level], o2, t, fill, len) };
+                self.swap_pre();
+            }
             self.fill += len;
             t += len;
             if self.fill == b {
@@ -1751,6 +1844,63 @@ mod tests {
         assert!(!lanes(&two(300), 64).same_layout(&lanes(&two(300), 32)), "another smallest block");
         assert!(!fir_of(&two(300), Timing::ZeroLatency, 1024, 64).same_layout(&fir_of(&two(5000), Timing::ZeroLatency, 1024, 64)), "plain lanes follow the length");
         assert!(!lanes(&two(300), 64).same_layout(&fir_lanes(&two(300), Timing::Fixed(256), 256, 256, MAX_TAPS)), "another timing");
+    }
+
+    /// One state renders two filters of one layout (the GraphicEQ's edit):
+    /// each output is what a state of its own would give, bit for bit, the
+    /// pair started within a block and running through changes of block
+    /// size; after `switch_to_second` the second filter plays on alone.
+    #[test]
+    fn one_state_renders_two_filters_as_two_states_would() {
+        let mut r = Rng(21);
+        let shape = [(0usize, 0usize), (1, 1), (2, 0)];
+        let mut taps = |max: usize| -> Pairs { shape.iter().map(|&(i, o)| (i, o, (0..1 + r.below(max)).map(|_| r.next() * 0.1).collect())).collect() };
+        let (pa, pb) = (taps(700), taps(3000));
+        let (fa, fb) = (fir_lanes(&pa, Timing::ZeroLatency, 1024, 64, MAX_TAPS), fir_lanes(&pb, Timing::ZeroLatency, 1024, 64, MAX_TAPS));
+        assert!(fa.same_layout(&fb));
+        let before = [37usize, 64, 1024, 1024, 100];
+        let during = [1024usize, 256, 256, 1024, 1024, 976];
+        let after = [64usize, 1024, 1024, 513, 1024];
+        let calls: Vec<usize> = before.iter().chain(&during).chain(&after).copied().collect();
+        let total: usize = calls.iter().sum();
+        let x: Vec<Vec<f32>> = (0..3).map(|_| (0..total + 8192).map(|_| r.next()).collect()).collect();
+        let (mut pair, mut lone_a, mut lone_b) = (State::new_pair(&fa), State::new(&fa), State::new(&fb));
+        let mut hist = History::new(3);
+        let mut y = vec![vec![0.0f32; total]; 2];
+        let mut y2 = vec![vec![0.0f32; total]; 2];
+        let mut ya = vec![vec![0.0f32; total]; 2];
+        let mut yb = vec![vec![0.0f32; total]; 2];
+        let (mut pos, pair_from, pair_to) = (0, before.iter().sum::<usize>(), before.iter().chain(&during).sum::<usize>());
+        assert!(!pair_from.is_multiple_of(64), "the pair starts within a block");
+        for &n in &calls {
+            let ins: Vec<*const f32> = x.iter().map(|c| c[pos..].as_ptr()).collect();
+            let bits = push(&mut hist, &x, pos, n, false);
+            let silence = Silence { bits: &bits, g0: 0 };
+            let at = |v: &mut Vec<Vec<f32>>| -> Vec<*mut f32> { v.iter_mut().map(|c| c[pos..].as_mut_ptr()).collect() };
+            let now = CLOCK_START + pos as u64;
+            unsafe {
+                lone_a.render(&fa, &ins, &at(&mut ya), n, &silence, &hist, 0, now, n, None);
+                lone_b.render(&fb, &ins, &at(&mut yb), n, &silence, &hist, 0, now, n, None);
+                if pos < pair_from {
+                    pair.render(&fa, &ins, &at(&mut y), n, &silence, &hist, 0, now, n, None);
+                } else if pos < pair_to {
+                    pair.render_pair(&fa, &at(&mut y), &fb, &at(&mut y2), &ins, n, &silence, &hist, 0, now, n);
+                } else {
+                    if pos == pair_to {
+                        pair.switch_to_second();
+                    }
+                    pair.render(&fb, &ins, &at(&mut y2), n, &silence, &hist, 0, now, n, None);
+                }
+            }
+            pos += n;
+        }
+        for o in 0..2 {
+            let k = (0..pair_to).find(|&k| y[o][k].to_bits() != ya[o][k].to_bits());
+            assert!(k.is_none(), "output {o}: the first filter differs from its own state's at sample {k:?}");
+            let k = (pair_from..total).find(|&k| y2[o][k].to_bits() != yb[o][k].to_bits());
+            assert!(k.is_none(), "output {o}: the second filter differs from its own state's at sample {k:?}");
+        }
+        assert_eq!(pair.playing_b(), lone_b.playing_b(), "the shared state plays the blocks a state of its own would");
     }
 
     /// Filters with leading zeros (a speaker's delay): exact from the start,
