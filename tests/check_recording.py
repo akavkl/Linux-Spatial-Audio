@@ -21,8 +21,10 @@ The prediction:
     headroom engaged, bass management or per-speaker EQ on, Master
     Ambisonics, Master Objects): the recorded input run offline through the installed
     plugin's matching label, with the live settings and device facts (its own
-    status files go to a temporary folder), for Master Objects with the live
-    object controls (each object's X, Y, Z, Gain, Ramp and Distance).
+    status files go to a temporary folder; its Serial control at the active
+    file's serial; started again once a GraphicEQ it had to build is built, so
+    it plays every filter from its first sample), for Master Objects with the
+    live object controls (each object's X, Y, Z, Gain, Ramp and Distance).
 
 It prints the level of each input channel, then per speaker the measured and
 predicted level and the residual (float rounding gives about -120 dB or lower;
@@ -415,26 +417,50 @@ def render_offline(mirror=False):
                      ("cleanup", C.CFUNCTYPE(None, C.c_void_p))]
     lib.ladspa_descriptor.restype = C.POINTER(Desc)
     d = next(lib.ladspa_descriptor(i) for i in range(8) if lib.ladspa_descriptor(i).contents.Label == LABEL)
-    h = d.contents.instantiate(d, RATE)
     blk = 1024
     ins = [(C.c_float * blk)() for _ in INPUTS]
     outs = [(C.c_float * blk)() for _ in NAMES]
     ctrl = (C.c_float * (3 + len(OBJ_CONTROLS) * len(objects)))()
-    for k, b in enumerate(ins + outs):
-        d.contents.connect_port(h, k, b)
-    for k in range(len(ctrl)):
-        d.contents.connect_port(h, len(ins) + len(outs) + k, C.cast(C.addressof(ctrl) + 4 * k, C.POINTER(C.c_float)))
-    for k, o in enumerate(objects):
-        for c, v in enumerate(o):
-            ctrl[3 + 7 * k + c] = -v if (mirror and c == 0) else v
-    d.contents.activate(h)
     status = os.path.join(work, "spatial-audio", STATUS_NAME)
-    start = time.time()
-    while not os.path.exists(status) or "while the HRTF tables are built" in open(status).read() \
-            or "rendering=" not in open(status).read():
-        assert time.time() - start < 60, "offline plugin never left its stand-in"
-        d.contents.run(h, blk)
-        time.sleep(0.01)
+
+    def start():
+        """A new instance, run on silence until it renders its own design (out
+        of the HRTF stand-in, no GraphicEQ being built); returns it and
+        whether its GraphicEQ was being built when it started. Its Serial
+        control holds the active file's serial, as the live plugin's does: at
+        0 its worker builds the same design once more, and the switch to that
+        copy differs from it by rounding for about 75 ms (about 1900 samples
+        at 48 kHz), wherever the render has got to by then."""
+        h = d.contents.instantiate(d, RATE)
+        for k, b in enumerate(ins + outs):
+            d.contents.connect_port(h, k, b)
+        for k in range(len(ctrl)):
+            d.contents.connect_port(h, len(ins) + len(outs) + k, C.cast(C.addressof(ctrl) + 4 * k, C.POINTER(C.c_float)))
+        ctrl[0] = float(read_kv(ACTIVE).get("serial", "0") or 0)
+        for k, o in enumerate(objects):
+            for c, v in enumerate(o):
+                ctrl[3 + 7 * k + c] = -v if (mirror and c == 0) else v
+        d.contents.activate(h)
+        pending_eq, t0 = False, time.time()
+        while True:
+            text = open(status).read() if os.path.exists(status) else ""
+            pending_eq |= "being built" in text
+            if "rendering=" in text and "while the HRTF tables are built" not in text and "being built" not in text:
+                return h, pending_eq
+            assert time.time() - t0 < 120, "offline plugin never left its stand-in or built its GraphicEQ"
+            d.contents.run(h, blk)
+            time.sleep(0.01)
+
+    h, pending_eq = start()
+    if pending_eq:
+        # Its GraphicEQ was in neither cache: the instance played that channel
+        # flat until its worker built the FIR, then fades it in, at a point of
+        # the render that depends on timing (a false FAIL when that falls in
+        # the comparison). A new instance finds the FIR in this process's
+        # memory and plays it from its first sample, as the live one does.
+        d.contents.cleanup(h)
+        h, pending_eq = start()
+        assert not pending_eq, "offline plugin's GraphicEQ was not kept in memory"
     for _ in range(4):
         d.contents.run(h, blk)
     for k in range(len(objects)):                        # Commit: the values apply from the next block
