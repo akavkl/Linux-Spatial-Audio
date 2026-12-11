@@ -356,12 +356,126 @@ fn exercise(label: &str) {
     assert!(status.contains("nonfinite_replaced="), "{label}: no samples were replaced:\n{status}");
 }
 
+/// Hands a new configuration to `inst` the same way in every run: the active
+/// file (device and serial) written whole, the Serial control set, one call
+/// (the request), then no calls until the worker has published the design,
+/// so the samples the instance runs before taking it do not depend on the
+/// worker's speed. Returns the allocator calls of that call.
+fn switch(inst: &mut Instance, label: &str, serial: u32, device: &str) -> usize {
+    let dir = config_dir();
+    let tmp = dir.join("active.tmp");
+    std::fs::write(&tmp, format!("[spatial-audio-active]\nserial={serial}\ndevice={device}\npositions=FL,FR,FC,LFE,RL,RR,SL,SR\ntype=speakers\n")).unwrap();
+    std::fs::rename(tmp, dir.join("active")).unwrap();
+    *inst.controls[0] = serial as f32;
+    let all = if inst.n_in >= 64 { u64::MAX } else { (1u64 << inst.n_in) - 1 };
+    inst.fill(all, 64);
+    let events = track(|| inst.run(64));
+    let status = dir.join("spatial-audio").join(format!("{label}.status"));
+    let start = Instant::now();
+    loop {
+        let s = std::fs::read_to_string(&status).unwrap_or_default();
+        if s.contains(&format!("serial={serial}\n")) && !s.contains("being built") {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{label}: serial {serial} never built");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The worker writes the status just before it publishes the set.
+    std::thread::sleep(Duration::from_millis(200));
+    events
+}
+
+/// `calls` calls of `n` samples, every input carrying signal.
+fn play(inst: &mut Instance, step: &mut usize, calls: usize, n: usize) -> usize {
+    let all = if inst.n_in >= 64 { u64::MAX } else { (1u64 << inst.n_in) - 1 };
+    let mut events = 0;
+    for _ in 0..calls {
+        inst.fill(all, n);
+        inst.move_objects(*step);
+        *step += 1;
+        events += track(|| inst.run(n));
+    }
+    events
+}
+
+/// The per-speaker EQ's hand-offs the configurations of `exercise` never
+/// make, each in its own branch of the instance's EQ switch (mutants that
+/// allocate in one of them pass `exercise` and fail here): design changes
+/// that keep the EQ (the new design's copy is freed, not kept); a
+/// GraphicEQ edit on the same channels while the engine's state is younger
+/// than the new filter (a takeover that waits); another edit while that one
+/// still waits (it is abandoned for the new one). The curves are four
+/// devices' files, written once: a switch only rewrites the active file.
+fn eq_handoffs(label: &str, first_serial: u32) {
+    let dir = config_dir();
+    let base = dir.join("eq");
+    let autoeq: Vec<String> = (0..127).map(|k| format!("{} {:.1}", (20.0 * 1.0563f64.powi(k)).round(), 4.0 / (1.0 + (20.0 * 1.0563f64.powi(k) / 90.0).powi(2)))).collect();
+    // About 15600 taps at 48 kHz: longer than the state is old at the edit.
+    let long = |a: f64| format!("GraphicEQ: {}\n", (0..21).map(|k| format!("{:.2} {:.2}", 20.0 * 2f64.powf(k as f64 / 2.0), a * (k as f64).sin())).collect::<Vec<_>>().join("; "));
+    // One tap: its edit from silence is over after the 20 ms fade.
+    let flat = |db: f64| format!("GraphicEQ: 20 {db}; 20000 {db}\n");
+    let files = [
+        ("eq-all", "all", format!("GraphicEQ: {}\n", autoeq.join("; "))),
+        ("eq-flat", "FL", flat(0.5)),
+        ("eq-flat", "FR", flat(-0.5)),
+        ("eq-flat", "SL", flat(1.0)),
+        ("eq-flat", "SR", flat(-1.0)),
+        ("eq-long", "FL", long(3.0)),
+        ("eq-long", "FR", flat(0.5)),
+        ("eq-long", "SL", long(2.0)),
+        ("eq-long", "SR", flat(-1.0)),
+        ("eq-long2", "FL", long(2.5)),
+        ("eq-long2", "FR", long(1.5)),
+        ("eq-long2", "SL", flat(1.0)),
+        ("eq-long2", "SR", long(2.0)),
+    ];
+    for (device, name, text) in &files {
+        let p = base.join(device).join("graphic").join(format!("{name}.txt"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    std::fs::write(
+        dir.join("settings.ini"),
+        "[global]\nmode = passthrough\n[device \"eq-all\"]\neq = graphic\neq_all = on\n[device \"eq-flat\"]\neq = graphic\n[device \"eq-long\"]\neq = graphic\n[device \"eq-long2\"]\neq = graphic\n",
+    )
+    .unwrap();
+    let mut inst = Instance::new(label);
+    let (mut events, mut step, mut serial) = (0, 0, first_serial);
+    let rounds = |inst: &mut Instance, step: &mut usize| LENGTHS.iter().map(|&n| play(inst, step, 1, n)).sum::<usize>();
+    // A GraphicEQ on every channel; then two design changes that keep it.
+    for device in ["eq-all", "eq-all", "eq-all"] {
+        serial += 1;
+        events += switch(&mut inst, label, serial, device);
+        events += rounds(&mut inst, &mut step);
+        assert_eq!(inst.applied(), serial, "{label}: serial {serial} not applied");
+    }
+    // Four channels, from silence: over after its fade (24 x 256 samples).
+    serial += 1;
+    events += switch(&mut inst, label, serial, "eq-flat");
+    events += play(&mut inst, &mut step, 24, 256);
+    // The same channels, longer filters: a takeover that waits; within the
+    // wait another edit (the first abandoned); then to the end.
+    serial += 1;
+    events += switch(&mut inst, label, serial, "eq-long");
+    events += play(&mut inst, &mut step, 4, 256);
+    serial += 1;
+    events += switch(&mut inst, label, serial, "eq-long2");
+    for _ in 0..3 {
+        events += rounds(&mut inst, &mut step);
+    }
+    assert_eq!(inst.applied(), serial, "{label}: serial {serial} not applied");
+    assert_eq!(events, 0, "{label}: run() made {events} allocator calls in the EQ's hand-offs");
+}
+
 /// One test for both plugins: they share the (process-wide) config files.
 #[test]
 fn run_never_allocates() {
     exercise("master");
+    eq_handoffs("master", 5000);
     exercise("master_decoder");
+    eq_handoffs("master_decoder", 6000);
     exercise("master_objects");
+    eq_handoffs("master_objects", 7000);
 }
 
 #[test]
