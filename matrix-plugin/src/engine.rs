@@ -101,9 +101,13 @@ pub enum Timing {
 
 struct Level {
     b: usize,
-    /// Partitions of the longest filter, zeros included (at least 1): the
-    /// lanes hold the last `parts - 1` windows.
+    /// Partitions of the longest filter, zeros included (at least 1), or of
+    /// `new_lanes`'s length if longer: the lanes hold the last `parts - 1`
+    /// windows.
     parts: usize,
+    /// Partitions up to the last non-zero one of any filter (at least 1):
+    /// the ones the per-block sums read (`compute_pre`).
+    used: usize,
     /// Per pair: its first partition with a non-zero tap, how many partitions
     /// there are from that one to its last non-zero one (0: the filter is all
     /// zeros), and where their spectra start in `hre` / `him`. Only these are
@@ -220,7 +224,8 @@ impl Fir {
                 off.push(stored * bins);
                 stored += c;
             }
-            let parts = first.iter().zip(&count).map(|(f, c)| (f + c) as usize).max().unwrap_or(0).max(1).max(lane_taps.div_ceil(b));
+            let used = first.iter().zip(&count).map(|(f, c)| (f + c) as usize).max().unwrap_or(0).max(1);
+            let parts = used.max(lane_taps.div_ceil(b));
             let mut hre = vec![0.0f32; stored * bins];
             let mut him = vec![0.0f32; stored * bins];
             let mut time = vec![0.0f32; 2 * b];
@@ -244,7 +249,7 @@ impl Fir {
             scratch_len = scratch_len.max(fwd.get_scratch_len()).max(inv.get_scratch_len());
             max_parts = max_parts.max(parts);
             fdl_stride = fdl_stride.max(parts * bins);
-            levels.push(Level { b, parts, first, count, off, hre, him, fwd, inv });
+            levels.push(Level { b, parts, used, first, count, off, hre, him, fwd, inv });
         }
         // Zero latency: the small lane's level is the first one built.
         let small = 0;
@@ -1393,7 +1398,8 @@ impl State {
     fn compute_pre(&mut self, fir: &Fir, lane: &Lane, tl: u64) {
         let lv = &fir.levels[lane.level];
         let (b, bins, parts) = (lv.b, lv.b + 1, lv.parts);
-        for j in 1..parts {
+        // Only the slots the filters read: lanes can be longer (`new_lanes`).
+        for j in 1..lv.used {
             let tag = tl - ((j - 1) * b) as u64;
             self.pre_slot[j] = slot(b, parts - 1, tag);
             debug_assert!((0..fir.inputs.len()).all(|i| lane.tag[i * lane.mp + self.pre_slot[j]] == tag), "lane slot missing at block start");
