@@ -196,7 +196,8 @@ const LAYOUTS: [&str; 5] = ["FL,FR", "FL,FR,FC,LFE,SL,SR", "FL,FR,FC,LFE,RL,RR,S
 /// bass management (crossovers) with distances, without and with virtual
 /// speakers; per-speaker EQ, a ParametricEQ per channel with distances and a
 /// GraphicEQ on all channels (consecutive configurations switch it on, change
-/// its type and turn it off: an edit's transition each time).
+/// its type and turn it off: an edit's transition each time; the GraphicEQ is
+/// also edited in place, the layout kept: its new filter takes over).
 const VARIANTS: usize = 14;
 
 fn write_settings(dir: &std::path::Path, variant: usize) {
@@ -320,6 +321,31 @@ fn exercise(label: &str) {
                 }
                 inst.move_objects(k * 100 + p * 10 + q);
                 events += track(|| inst.run(n));
+            }
+        }
+        if k % VARIANTS == 13 {
+            // The GraphicEQ edited in place, the layout kept: its new filter
+            // takes over the running state, then the state is handed over.
+            let geq: Vec<String> = (0..127)
+                .map(|j| format!("{} {:.1}", (20.0 * 1.0563f64.powi(j)).round(), (3.0 + k as f64 * 0.5) / (1.0 + (20.0 * 1.0563f64.powi(j) / 150.0).powi(2))))
+                .collect();
+            std::fs::write(dir.join("eq").join("test").join("graphic").join("all.txt"), format!("GraphicEQ: {}\n", geq.join("; "))).unwrap();
+            serial += 1;
+            write_active(&dir, serial, layout);
+            *inst.controls[0] = serial as f32;
+            let start = Instant::now();
+            while inst.applied() != serial {
+                assert!(start.elapsed() < Duration::from_secs(60), "{label}: serial {serial} (the GraphicEQ edited) never applied");
+                inst.fill(all, 256);
+                events += track(|| inst.run(256));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            for (p, &active) in patterns.iter().enumerate() {
+                for (q, &n) in LENGTHS.iter().enumerate() {
+                    inst.fill(active, n);
+                    inst.move_objects(k * 100 + p * 10 + q);
+                    events += track(|| inst.run(n));
+                }
             }
         }
     }

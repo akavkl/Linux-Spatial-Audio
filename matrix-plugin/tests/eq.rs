@@ -131,6 +131,42 @@ impl Master {
     }
 }
 
+impl Master {
+    /// A pause: filter-graph activates an instance that has run again
+    /// (`impl_reset`): its signal starts over.
+    fn pause(&mut self) {
+        unsafe { (self.desc.activate.unwrap())(self.h) };
+    }
+
+    /// As `play`, with several edits: at each (sample, serial, change) the
+    /// change is written and the serial set, one call made, then the test
+    /// waits, making no calls, until the worker has published that serial;
+    /// the instance takes it at the next call (the edit's first chunk).
+    fn play_edits(mut self, input: &[(usize, &[f32])], call: usize, edits: &[(usize, u32, &dyn Fn())]) -> Vec<Vec<f32>> {
+        let n = input[0].1.len();
+        let mut at = 0;
+        while at < n {
+            let len = call.min(n - at);
+            if let Some(&(_, serial, change)) = edits.iter().find(|e| e.0 == at) {
+                change();
+                self.ports[SERIAL][0] = serial as f32;
+                self.call(input, at, len);
+                at += len;
+                let t = Instant::now();
+                while !status().contains(&format!("serial={serial}\n")) {
+                    assert!(t.elapsed() < Duration::from_secs(60), "serial {serial} never built");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            self.call(input, at, len);
+            at += len;
+        }
+        std::mem::take(&mut self.out)
+    }
+}
+
 impl Drop for Master {
     fn drop(&mut self) {
         unsafe { (self.desc.cleanup.unwrap())(self.h) };
@@ -443,6 +479,136 @@ fn a_new_graphic_eq_plays_flat_then_fades_in() {
     }
 }
 
+/// The AutoEQ-like curve with every gain moved by `db`.
+fn graphic_offset(db: f64) -> String {
+    let (_, pts) = graphic_line();
+    format!("GraphicEQ: {}\n", pts.iter().map(|(f, g)| format!("{f} {:.1}", g + db)).collect::<Vec<_>>().join("; "))
+}
+
+/// 21 points, +-3 dB in half-octave steps from 20 Hz: the longest FIR here
+/// (about 15600 taps at 48 kHz).
+fn wiggle_line() -> String {
+    format!("GraphicEQ: {}\n", (0..21).map(|k| format!("{:.2} {:.2}", 20.0 * 2f64.powf(k as f64 / 2.0), 3.0 * (k as f64).sin())).collect::<Vec<_>>().join("; "))
+}
+
+/// The crossfade from `old` to `new` starting at sample `fade`, weighed as
+/// the plugin weighs it (960 samples at 48 kHz).
+fn blend(old: &[f32], new: &[f32], fade: usize, k: usize) -> f64 {
+    let w = if k + 1 < fade { 0.0 } else { (((k + 1 - fade) as f32) / 960.0).min(1.0) as f64 };
+    (1.0 - w) * old[k] as f64 + w * new[k] as f64
+}
+
+/// Where a fade from `old` to `new` starts in `out` (searched from `from`):
+/// the first sample visibly off `old`, then, of the 64 samples up to it, the
+/// start that explains the output best.
+fn fade_start(out: &[f32], old: &[f32], new: &[f32], from: usize) -> usize {
+    let seen = (from..out.len()).find(|&k| (out[k] as f64 - old[k] as f64).abs() > 1e-5).expect("the new EQ fades in");
+    let err = |fade: usize| (from..out.len()).map(|k| (out[k] as f64 - blend(old, new, fade, k)).abs()).fold(0.0, f64::max);
+    (seen.saturating_sub(64).max(from)..=seen).min_by(|&a, &b| err(a).total_cmp(&err(b))).unwrap()
+}
+
+/// `out` is the crossfade from `old` to `new` starting at `fade`, over
+/// samples [from, to): within 1e-5, and `new` alone within 1e-6 once faded.
+fn check_blend(out: &[f32], old: &[f32], new: &[f32], fade: usize, from: usize, to: usize, what: &str) {
+    for k in from..to {
+        let want = blend(old, new, fade, k);
+        assert!((out[k] as f64 - want).abs() < 1e-5, "{what}, sample {k} (fading from {fade}): {} against {want}", out[k]);
+        if k >= fade + 960 {
+            assert!((out[k] - new[k]).abs() < 1e-6, "{what}, sample {k}: {} against the new EQ's {}", out[k], new[k]);
+        }
+    }
+}
+
+const LAYOUT: &str = "FL,FR,FC,LFE,SL,SR,RL,RR";
+const GRAPHIC: &str = "mode = passthrough\neq = graphic\n";
+
+/// An edit that keeps the GraphicEQ's channels takes over its state: the
+/// crossfade starts with the edit's first chunk, no settle-in.
+fn a_graphic_eq_edit_takes_over_at_once() {
+    let x = noise(48000, 11);
+    let input = [(FL, &x[..]), (SL, &x[..])];
+    let (a, b) = (graphic_offset(0.0), graphic_offset(2.0));
+    curves("graphic", &[("FL", &a), ("SL", &a)]);
+    let old = render(LAYOUT, GRAPHIC, &input, 512);
+    curves("graphic", &[("FL", &b), ("SL", &b)]);
+    let new = render(LAYOUT, GRAPHIC, &input, 512);
+    curves("graphic", &[("FL", &a), ("SL", &a)]);
+    configure(1, LAYOUT, GRAPHIC);
+    let edit = || {
+        curves("graphic", &[("FL", &b), ("SL", &b)]);
+        configure(2, LAYOUT, GRAPHIC);
+    };
+    let out = Master::new(1).play_edits(&input, 512, &[(12288, 2, &edit)]);
+    for o in [FL, SL] {
+        let fade = fade_start(&out[o], &old[o], &new[o], 12288);
+        assert_eq!(fade, 12288 + 512, "output {o}: the crossfade starts with the edit's first chunk");
+        check_blend(&out[o], &old[o], &new[o], fade, 0, x.len(), &format!("output {o}"));
+    }
+}
+
+/// A same-channel edit soon after a channel change (whose new state started
+/// from silence): the crossfade waits only the rest of the new filter's
+/// length, and is exact.
+fn a_takeover_soon_after_a_channel_change_waits_the_rest() {
+    let x = noise(48000, 12);
+    let input = [(FL, &x[..]), (SL, &x[..])];
+    let (a, w) = (graphic_offset(0.0), wiggle_line());
+    curves("graphic", &[("FL", &a), ("SL", &a)]);
+    let old = render(LAYOUT, GRAPHIC, &input, 512);
+    curves("graphic", &[("FL", &w), ("SL", &a)]);
+    let new = render(LAYOUT, GRAPHIC, &input, 512);
+    curves("graphic", &[("FL", &a)]);
+    configure(1, LAYOUT, GRAPHIC);
+    let edit1 = || {
+        curves("graphic", &[("FL", &a), ("SL", &a)]);
+        configure(2, LAYOUT, GRAPHIC);
+    };
+    let edit2 = || {
+        curves("graphic", &[("FL", &w), ("SL", &a)]);
+        configure(3, LAYOUT, GRAPHIC);
+    };
+    let (s1, s2) = (12288, 12288 + 8192);
+    let out = Master::new(1).play_edits(&input, 512, &[(s1, 2, &edit1), (s2, 3, &edit2)]);
+    let (start1, start2) = (s1 + 512, s2 + 512);
+    let age = start2 - start1;
+    let fade = fade_start(&out[FL], &old[FL], &new[FL], s2);
+    assert!(fade > start2, "it waits: the new filter is longer than the state is old (fade at {fade}, the edit at {start2})");
+    assert!(fade - start2 <= 18432 - age, "it waits only the rest of the new filter's length ({} samples)", fade - start2);
+    check_blend(&out[FL], &old[FL], &new[FL], fade, s2, x.len(), "FL");
+    check_blend(&out[SL], &old[SL], &new[SL], fade, s2, x.len(), "SL");
+}
+
+/// After a pause the signal starts over: the state's past is silence, and a
+/// takeover right after needs no wait, even by a long filter.
+fn a_takeover_after_a_pause_needs_no_wait() {
+    let x = noise(48000, 14);
+    let y = noise(24000, 15);
+    let (a, w) = (graphic_offset(0.0), wiggle_line());
+    curves("graphic", &[("FL", &a), ("SL", &a)]);
+    let old = render(LAYOUT, GRAPHIC, &[(FL, &y[..]), (SL, &y[..])], 512);
+    curves("graphic", &[("FL", &w), ("SL", &w)]);
+    let new = render(LAYOUT, GRAPHIC, &[(FL, &y[..]), (SL, &y[..])], 512);
+    curves("graphic", &[("FL", &a), ("SL", &a)]);
+    configure(1, LAYOUT, GRAPHIC);
+    let mut m = Master::new(1);
+    for at in (0..47616).step_by(512) {
+        m.call(&[(FL, &x[..]), (SL, &x[..])], at, 512);
+    }
+    let before = m.out[FL].len();
+    m.pause();
+    let edit = || {
+        curves("graphic", &[("FL", &w), ("SL", &w)]);
+        configure(2, LAYOUT, GRAPHIC);
+    };
+    let out = m.play_edits(&[(FL, &y[..]), (SL, &y[..])], 512, &[(2048, 2, &edit)]);
+    for o in [FL, SL] {
+        let post = &out[o][before..];
+        let fade = fade_start(post, &old[o], &new[o], 2048);
+        assert_eq!(fade, 2048 + 512, "output {o}: no wait after a pause");
+        check_blend(post, &old[o], &new[o], fade, 0, y.len(), &format!("output {o} after the pause"));
+    }
+}
+
 fn nothing_set_is_as_before() {
     let x = noise(12000, 7);
     curves("parametric", &[("FL", PK_FL)]);
@@ -475,5 +641,8 @@ fn per_speaker_eq() {
     a_new_instance_has_a_cached_graphic_eq_from_its_first_sample();
     a_new_graphic_eq_plays_flat_then_fades_in();
     headphones_ears_get_their_own_curve();
+    a_graphic_eq_edit_takes_over_at_once();
+    a_takeover_soon_after_a_channel_change_waits_the_rest();
+    a_takeover_after_a_pause_needs_no_wait();
     let _ = std::fs::remove_dir_all(&d);
 }

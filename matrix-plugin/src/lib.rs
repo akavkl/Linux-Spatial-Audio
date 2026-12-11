@@ -314,12 +314,15 @@ struct Instance {
     /// Per-speaker EQ (v3 item 9), once per instance after the crossfade:
     /// the EQ playing (null: none); an edit's new one, or turning it off,
     /// while it becomes ready and fades in, and the samples since the edit;
-    /// the tile before the EQ for the new one (N_POS x TILE); EQs done with,
-    /// for the worker to free (`Shared::retired_eq`).
+    /// whether it takes over the running GraphicEQ's state and the samples
+    /// its crossfade waits; the chunk before the EQ for the new one (N_POS x
+    /// CHUNK); EQs done with, for the worker to free (`Shared::retired_eq`).
     eq: *mut eqk::EqRun,
     eq_next: *mut eqk::EqRun,
     eq_off: bool,
     eq_pos: usize,
+    eq_takeover: bool,
+    eq_wait: usize,
     eq_scratch: Vec<f32>,
     eq_trash: [*mut eqk::EqRun; 8],
 }
@@ -378,10 +381,17 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         worker,
         worker_thread,
         // The first design's EQ plays from the first sample (the past is silence).
-        eq: unsafe { (*current).eq.take() }.map_or(ptr::null_mut(), Box::into_raw),
+        eq: unsafe { (*current).eq.take() }.map_or(ptr::null_mut(), |mut e| {
+            if let Some(g) = e.geq.as_mut() {
+                g.age = u64::MAX;
+            }
+            Box::into_raw(e)
+        }),
         eq_next: ptr::null_mut(),
         eq_off: false,
         eq_pos: 0,
+        eq_takeover: false,
+        eq_wait: 0,
         eq_scratch: vec![0.0; N_POS * CHUNK],
         eq_trash: [ptr::null_mut(); 8],
         current,
@@ -469,6 +479,7 @@ fn start_over(s: &mut Instance) {
         worker::free_eq(std::mem::replace(&mut s.eq, std::mem::replace(&mut s.eq_next, ptr::null_mut())));
         (s.eq_off, s.eq_pos) = (false, 0);
     }
+    (s.eq_takeover, s.eq_wait) = (false, 0);
     if let Some(e) = unsafe { s.eq.as_mut() } {
         e.reset();
     }
@@ -1111,6 +1122,8 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                     pos: &mut s.eq_pos,
                     fade_len: s.fade_len,
                     scratch: &mut s.eq_scratch,
+                    takeover: s.eq_takeover,
+                    wait: s.eq_wait,
                 };
                 p.replaced += unsafe { eqk::eq_chunk(&mut e, &outs_at[..N_POS], len, want_n) };
                 (p.pre, p.post) = (false, true);
@@ -1120,10 +1133,14 @@ unsafe extern "C" fn run(h: ffi::Handle, n: c_ulong) {
                 s.shared.replaced.fetch_add(p.replaced, Ordering::Relaxed);
             }
             // An EQ edit's transition is over: the new EQ alone plays.
-            if (!s.eq_next.is_null() || s.eq_off) && eqk::eq_done(unsafe { s.eq_next.as_ref() }, s.eq_pos, s.fade_len) {
+            if (!s.eq_next.is_null() || s.eq_off) && eqk::eq_done(s.eq_wait, s.eq_pos, s.fade_len) {
+                if s.eq_takeover {
+                    // The new GraphicEQ continues on the state the old one ran.
+                    unsafe { eqk::finish_takeover(&mut *s.eq_next, &mut *s.eq) };
+                }
                 let done = std::mem::replace(&mut s.eq, std::mem::replace(&mut s.eq_next, ptr::null_mut()));
                 trash_eq(s, done);
-                (s.eq_off, s.eq_pos) = (false, 0);
+                (s.eq_off, s.eq_pos, s.eq_takeover, s.eq_wait) = (false, 0, false, 0);
             }
             if fading {
                 s.fade_pos += len;
@@ -1293,6 +1310,16 @@ fn eq_switch(s: &mut Instance) {
         Some(new) if Some(new.key) == running => trash_eq(s, Box::into_raw(new)),
         Some(new) => s.eq_next = Box::into_raw(new),
         None => s.eq_off = !s.eq.is_null(),
+    }
+    // A same-channel GraphicEQ edit takes over the running state (no
+    // settle-in but what the state has not run of the new filter); any
+    // other starts from silence and waits its settle-in.
+    (s.eq_takeover, s.eq_wait) = (false, 0);
+    if let Some(n) = unsafe { s.eq_next.as_ref() } {
+        match unsafe { s.eq.as_mut() }.and_then(|r| eqk::start_takeover(r, n)) {
+            Some(wait) => (s.eq_takeover, s.eq_wait) = (true, wait),
+            None => s.eq_wait = n.ready_after,
+        }
     }
 }
 

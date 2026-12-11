@@ -263,6 +263,11 @@ pub struct Geq {
     x: Vec<f32>,
     bits: Vec<Bits>,
     now: u64,
+    /// Samples its state has run since it started mid-signal (its stored
+    /// past before that is silence, not the signal); u64::MAX when it
+    /// started with the instance's signal (at instantiate, or after a pause
+    /// starts the signal over), whose past was silence.
+    pub age: u64,
 }
 
 impl Geq {
@@ -296,7 +301,88 @@ impl Geq {
         let silence = Silence { bits: &self.bits[..n], g0: 0 };
         unsafe { self.st.render(&self.fir, &ins[..n], &dst[..n], len, &silence, &self.hist, 0, self.now, want_n, None) };
         self.now += len as u64;
+        self.age = self.age.saturating_add(len as u64);
         replaced
+    }
+
+    /// As `chunk`, a second filter of the same layout (an edit's) rendered
+    /// from the same input transforms into `outs2`: the old filter into
+    /// `outs`, the new one into `outs2` (`can_take_over`).
+    unsafe fn chunk_pair(&mut self, fir2: &Fir, outs: &[*mut f32], outs2: &[*mut f32], len: usize, want_n: usize) -> u64 {
+        let n = self.ch.len();
+        let mut replaced = 0;
+        let mut ins = [ptr::null::<f32>(); N_POS];
+        let (mut dst, mut dst2) = ([ptr::null_mut::<f32>(); N_POS], [ptr::null_mut::<f32>(); N_POS]);
+        for k in 0..n {
+            let (o, o2) = (outs[self.ch[k] as usize], outs2[self.ch[k] as usize]);
+            let x = &mut self.x[k * CHUNK..k * CHUNK + len];
+            x.copy_from_slice(unsafe { std::slice::from_raw_parts(o, len) });
+            if self.hist.push_scan(k, x, &mut self.bits[k]).non_finite {
+                for v in x.iter_mut().filter(|v| !v.is_finite()) {
+                    *v = 0.0;
+                    replaced += 1;
+                }
+                self.hist.push_scan(k, x, &mut self.bits[k]);
+            }
+            unsafe { ptr::write_bytes(o, 0, len) };
+            unsafe { ptr::write_bytes(o2, 0, len) };
+            ins[k] = x.as_ptr();
+            (dst[k], dst2[k]) = (o, o2);
+        }
+        self.hist.advance(len);
+        let silence = Silence { bits: &self.bits[..n], g0: 0 };
+        unsafe { self.st.render_pair(&self.fir, &dst[..n], fir2, &dst2[..n], &ins[..n], len, &silence, &self.hist, 0, self.now, want_n) };
+        self.now += len as u64;
+        self.age = self.age.saturating_add(len as u64);
+        replaced
+    }
+
+    /// At the end of a takeover: this (the new) GraphicEQ continues on the
+    /// state `from` (the old one) ran, the second filter's sums becoming the
+    /// playing ones; `from` keeps this one's unused state, to be freed with
+    /// it. Swaps only (no allocation).
+    pub fn take_state(&mut self, from: &mut Geq) {
+        std::mem::swap(&mut self.st, &mut from.st);
+        std::mem::swap(&mut self.hist, &mut from.hist);
+        std::mem::swap(&mut self.now, &mut from.now);
+        std::mem::swap(&mut self.age, &mut from.age);
+        self.st.switch_to_second();
+    }
+}
+
+/// Starts a takeover if `new` can take over `running`'s state: the running
+/// state forgets any earlier second filter, and the samples its crossfade
+/// waits come back; None for an edit that starts from silence.
+pub fn start_takeover(running: &mut EqRun, new: &EqRun) -> Option<usize> {
+    if !can_take_over(running, new) {
+        return None;
+    }
+    let g = running.geq.as_deref_mut()?;
+    g.st.forget_second();
+    Some(takeover_wait(new.ready_after, g.age))
+}
+
+/// A takeover is over: `new`'s GraphicEQ continues on the state `old` ran
+/// (`Geq::take_state`).
+pub fn finish_takeover(new: &mut EqRun, old: &mut EqRun) {
+    if let (Some(n), Some(o)) = (new.geq.as_deref_mut(), old.geq.as_deref_mut()) {
+        n.take_state(o);
+    }
+}
+
+/// Samples a takeover's crossfade waits: the part of the new filter's
+/// length (`longest` taps) its state has not run yet.
+pub fn takeover_wait(longest: usize, age: u64) -> usize {
+    (longest as u64).saturating_sub(age) as usize
+}
+
+/// An edit `new` can take over `running`'s state: both a GraphicEQ alone,
+/// on the same channels, of the same layout (block sizes and lanes), the
+/// running one complete.
+pub fn can_take_over(running: &EqRun, new: &EqRun) -> bool {
+    match (running.geq.as_ref(), new.geq.as_ref()) {
+        (Some(a), Some(b)) => running.peq.is_empty() && new.peq.is_empty() && !running.pending && !new.pending && a.ch == b.ch && a.fir.same_layout(&b.fir),
+        _ => false,
     }
 }
 
@@ -327,9 +413,10 @@ impl EqRun {
     pub fn reset(&mut self) {
         self.peq.iter_mut().for_each(PeqBlock::clear);
         if let Some(g) = self.geq.as_mut() {
-            g.st = engine::State::new(&g.fir);
+            g.st = engine::State::new_pair(&g.fir);
             g.hist.restart();
             g.now = engine::CLOCK_START;
+            g.age = u64::MAX;
         }
     }
 }
@@ -412,8 +499,8 @@ pub fn build(cfg: &Config, rate: u32, live: u64, allow_slow: bool) -> Option<Box
             match (n > 0).then(|| layout(pairs)).unwrap_or(Err(String::new())) {
                 Ok(fir) => {
                     ready_after = longest;
-                    let st = engine::State::new(&fir);
-                    geq = Some(Box::new(Geq { fir, st, hist: History::new(n), ch: chs, x: vec![0.0; n * CHUNK], bits: vec![[0; GWORDS]; n], now: engine::CLOCK_START }));
+                    let st = engine::State::new_pair(&fir);
+                    geq = Some(Box::new(Geq { fir, st, hist: History::new(n), ch: chs, x: vec![0.0; n * CHUNK], bits: vec![[0; GWORDS]; n], now: engine::CLOCK_START, age: 0 }));
                 }
                 Err(e) => {
                     if !e.is_empty() {
@@ -468,6 +555,11 @@ pub struct EqCall<'a> {
     pub fade_len: usize,
     /// N_POS x CHUNK: the chunk before the EQ, for the new one.
     pub scratch: &'a mut [f32],
+    /// The new EQ runs on the running one's state (`can_take_over`).
+    pub takeover: bool,
+    /// Samples from the edit before the crossfade: the new EQ's settle-in
+    /// (`EqRun::ready_after`), or a takeover's `takeover_wait`.
+    pub wait: usize,
 }
 
 /// The EQ over a chunk of `len` samples, between the output pass's two
@@ -492,14 +584,22 @@ pub unsafe fn eq_chunk(e: &mut EqCall, outs: &[*mut f32], len: usize, want_n: us
         unsafe { ptr::copy_nonoverlapping(outs[c], sp[c], len) };
     }
     let mut replaced = 0;
-    if let Some(r) = e.run.as_deref_mut() {
-        replaced += unsafe { eq_run(r, outs, len, want_n) };
+    let pair = match (e.takeover, e.run.as_deref_mut(), e.next.as_deref()) {
+        (true, Some(r), Some(n)) => r.geq.as_deref_mut().zip(n.geq.as_deref()),
+        _ => None,
+    };
+    if let Some((old, new)) = pair {
+        // Both filters from the running state's input transforms.
+        replaced += unsafe { old.chunk_pair(&new.fir, outs, &sp, len, want_n) };
+    } else {
+        if let Some(r) = e.run.as_deref_mut() {
+            replaced += unsafe { eq_run(r, outs, len, want_n) };
+        }
+        if let Some(n) = e.next.as_deref_mut() {
+            replaced += unsafe { eq_run(n, &sp, len, want_n) };
+        }
     }
-    let ready = e.next.as_ref().map_or(0, |n| n.ready_after);
-    if let Some(n) = e.next.as_deref_mut() {
-        replaced += unsafe { eq_run(n, &sp, len, want_n) };
-    }
-    let (pos, fade) = (*e.pos as isize - ready as isize, e.fade_len as f32);
+    let (pos, fade) = (*e.pos as isize - e.wait as isize, e.fade_len as f32);
     if pos + len as isize > 0 {
         for c in (0..N_POS).filter(|&c| union >> c & 1 != 0) {
             let (y, z) = unsafe { (std::slice::from_raw_parts_mut(outs[c], len), std::slice::from_raw_parts(sp[c], len)) };
@@ -562,8 +662,8 @@ pub fn fir_on_disk(points: &[(f64, f64)], rate: u32) -> bool {
 }
 
 /// The transition is over: the new EQ alone plays.
-pub fn eq_done(next: Option<&EqRun>, pos: usize, fade_len: usize) -> bool {
-    pos >= next.map_or(0, |n| n.ready_after) + fade_len
+pub fn eq_done(wait: usize, pos: usize, fade_len: usize) -> bool {
+    pos >= wait + fade_len
 }
 
 #[cfg(test)]
@@ -740,6 +840,106 @@ mod tests {
         let b = cached_fir(&p, 44100, false).expect("now from memory");
         assert!(std::sync::Arc::ptr_eq(&a, &b));
         assert!(cached_fir(&p, 88200, false).is_none(), "per rate");
+    }
+
+    /// A takeover's crossfade waits the part of the new filter's length its
+    /// state has not run yet: none once old enough, none after the
+    /// instance's start (its past was silence).
+    #[test]
+    fn takeover_wait_is_the_rest_of_the_new_filters_length() {
+        assert_eq!(takeover_wait(15643, 8192), 7451);
+        assert_eq!(takeover_wait(2859, 9000), 0);
+        assert_eq!(takeover_wait(1000, u64::MAX), 0);
+    }
+
+    /// A second takeover within the first's crossfade (reachable when the
+    /// first waits: the design's own crossfade holds an instance's next
+    /// design back until it ends): the transition restarts from the filter
+    /// that plays to the newest one, exact, also within a block (calls of
+    /// 700, blocks of 512: the new second filter's sums are computed afresh);
+    /// then the hand-over, and the newest filter alone carries on exactly.
+    #[test]
+    fn a_second_takeover_restarts_from_the_playing_filter() {
+        let p = autoeq_like();
+        let geq = |db: f64| -> Box<EqRun> {
+            let line = format!("GraphicEQ: {}\n", p.iter().map(|(f, g)| format!("{f} {:.1}", g + db)).collect::<Vec<_>>().join("; "));
+            let mut cfg = Config::from_text("[spatial-audio-active]\ndevice=d\npositions=FL,FR\ntype=speakers\n", "[device \"d\"]\neq = graphic\n");
+            cfg.eq_text = vec![(0, line.clone()), (1, line)];
+            build(&cfg, 48000, 0b11, true).unwrap()
+        };
+        let (mut run, mut b, mut c) = (geq(0.0), geq(2.0), geq(-3.0));
+        let mut refs = [geq(0.0), geq(2.0), geq(-3.0)];
+        run.geq.as_mut().unwrap().age = u64::MAX;
+        let (call, chunks) = (700usize, 12usize);
+        let total = call * chunks;
+        let mut seed = 7u32;
+        let x: Vec<Vec<f32>> = (0..2)
+            .map(|_| {
+                (0..total)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                    })
+                    .collect()
+            })
+            .collect();
+        let chunk_of = |at: usize| -> Vec<Vec<f32>> { (0..N_POS).map(|ch| if ch < 2 { x[ch][at..at + call].to_vec() } else { vec![0.0; call] }).collect() };
+        let mut want = vec![vec![vec![0.0f32; total]; 2]; 3];
+        let mut out = vec![vec![0.0f32; total]; 2];
+        let mut scratch = vec![0.0f32; N_POS * CHUNK];
+        let mut pos = 0usize;
+        for k in 0..chunks {
+            let at = k * call;
+            for (r, w) in refs.iter_mut().zip(want.iter_mut()) {
+                let mut bufs = chunk_of(at);
+                let ptrs: Vec<*mut f32> = bufs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+                unsafe { eq_run(r, &ptrs, call, call) };
+                for ch in 0..2 {
+                    w[ch][at..at + call].copy_from_slice(&bufs[ch]);
+                }
+            }
+            let mut bufs = chunk_of(at);
+            let ptrs: Vec<*mut f32> = bufs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            if k == 4 {
+                assert_eq!(start_takeover(&mut run, &b), Some(0), "the same channels and layout, a state as old as the signal");
+                pos = 0;
+            }
+            if k == 5 {
+                assert_eq!(start_takeover(&mut run, &c), Some(0));
+                pos = 0;
+            }
+            if k == 8 {
+                finish_takeover(&mut c, &mut run);
+            }
+            if k >= 8 {
+                unsafe { eq_run(&mut c, &ptrs, call, call) };
+            } else {
+                let next = match k {
+                    4 => Some(&mut *b),
+                    5..=7 => Some(&mut *c),
+                    _ => None,
+                };
+                let mut e = EqCall { run: Some(&mut *run), takeover: next.is_some(), next, off: false, pos: &mut pos, fade_len: 960, scratch: &mut scratch, wait: 0 };
+                unsafe { eq_chunk(&mut e, &ptrs, call, call) };
+            }
+            for ch in 0..2 {
+                out[ch][at..at + call].copy_from_slice(&bufs[ch]);
+            }
+        }
+        let blend = |old: &[f32], new: &[f32], fade: usize, j: usize| -> f64 {
+            let w = if j + 1 < fade { 0.0 } else { (((j + 1 - fade) as f32) / 960.0).min(1.0) as f64 };
+            (1.0 - w) * old[j] as f64 + w * new[j] as f64
+        };
+        for ch in 0..2 {
+            for j in 0..total {
+                let expect = match j {
+                    _ if j < 2800 => want[0][ch][j] as f64,
+                    _ if j < 3500 => blend(&want[0][ch], &want[1][ch], 2800, j),
+                    _ => blend(&want[0][ch], &want[2][ch], 3500, j),
+                };
+                assert!((out[ch][j] as f64 - expect).abs() < 1e-6, "channel {ch}, sample {j}: {} against {expect}", out[ch][j]);
+            }
+        }
     }
 
     /// The GraphicEQ's engine follows PipeWire's call: blocks from the larger

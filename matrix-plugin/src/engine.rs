@@ -957,6 +957,12 @@ impl State {
         unsafe { self.render_zl(fir, ins, outs, n, silence, hist, after, now, want_n, None, Some((fir2, outs2))) };
     }
 
+    /// Another second filter comes (or none): its sums are computed afresh
+    /// at the next `render_pair`, also within the block in progress.
+    pub fn forget_second(&mut self) {
+        self.pre2_key = (NO_TAG, NONE);
+    }
+
     /// The second filter of `render_pair` plays on alone: its sums become
     /// the playing ones (`render` with it continues exactly).
     pub fn switch_to_second(&mut self) {
