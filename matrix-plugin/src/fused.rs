@@ -1019,7 +1019,7 @@ mod tests {
             let ins: Vec<*const f32> = x.iter().map(|c| c.as_ptr()).collect();
             let mut ins_new = ins.clone();
             let mut clean = vec![0f32; N * CLEAN_STRIDE];
-            let (mut h_old, mut h_new) = (History::new(N), History::new(N));
+            let (mut h_old, mut h_new): (History, History) = (History::new(N), History::new(N));
             let mut bits = [[0u64; GWORDS]; 64];
             let mut quiet = [0u32; 64];
             let reps = 4_000_000 / (n * N) + 200;

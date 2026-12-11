@@ -8,6 +8,7 @@
 //! code generated at run time).
 
 use std::ptr;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::config::{ALL, Config};
 use crate::engine::{self, Fir, History, Pair, Timing};
@@ -255,9 +256,11 @@ pub fn graphic_fir(points: &[(f64, f64)], rate: f64) -> (Vec<f32>, f64) {
 /// on the EQ's own inputs, the device's channels after the crossfade; dense
 /// slots, one per channel with a curve.
 pub struct Geq {
-    fir: Fir,
+    /// Shared by every EqRun of the process with the same pairs and layout
+    /// (`shared_fir`).
+    fir: Arc<Fir>,
     st: engine::State,
-    hist: History,
+    hist: History<EQ_RING>,
     ch: Vec<u8>,
     /// The chunk each slot reads (dense x CHUNK) and its granule bits.
     x: Vec<f32>,
@@ -495,8 +498,7 @@ pub fn build(cfg: &Config, rate: u32, live: u64, allow_slow: bool) -> Option<Box
             // kept current beside the playing one costs more than it saves)
             // up to the chunk; the lanes hold the engine's longest filter, so
             // every GraphicEQ of the instance has one layout.
-            let layout = |pairs| Fir::new_lanes(pairs, Timing::ZeroLatency, CHUNK, cfg.smallest_quantum(rate).max(TILE), engine::MAX_TAPS);
-            match (n > 0).then(|| layout(pairs)).unwrap_or(Err(String::new())) {
+            match (n > 0).then(|| shared_fir(pairs, cfg.smallest_quantum(rate).max(TILE))).unwrap_or(Err(String::new())) {
                 Ok(fir) => {
                     ready_after = longest;
                     let st = engine::State::new_pair(&fir);
@@ -525,6 +527,48 @@ pub fn build(cfg: &Config, rate: u32, live: u64, allow_slow: bool) -> Option<Box
     let names: Vec<&str> = (0..N_POS).filter(|&c| chans >> c & 1 != 0).map(|c| NAMES[c]).collect();
     let describe = format!("{}{} {}", kind.name(), if cfg.eq_all { " (all)" } else { "" }, if names.is_empty() { "none".to_string() } else { names.join(",") });
     Some(Box::new(EqRun { key: crate::hash::xxh64(&key_bytes), chans, peq, geq, ready_after, warnings, describe, pending }))
+}
+
+/// A GraphicEQ's input history (per channel): the engine's rule (the longest
+/// filter, three of the largest blocks and the longest push) with the EQ's
+/// chunk for both, its largest block and its push; its lanes never read
+/// further back.
+pub const EQ_RING: usize = engine::MAX_TAPS + 4 * CHUNK;
+
+/// GraphicEQ filter sets in use in this process (every plugin, every EqRun):
+/// one per pairs (channels and taps) and layout. The EqRuns hold them; the
+/// last one dropped (on a worker or PipeWire's main thread, never the audio
+/// thread) frees its set.
+static GEQ_SETS: Mutex<Vec<(u64, Weak<Fir>)>> = Mutex::new(Vec::new());
+
+/// The GraphicEQ filter set of these pairs (`small_b`: the small lane's
+/// block): the one in use if any, else built (outside the lock: no plugin
+/// waits for another's transforms) and shared from then on.
+fn shared_fir(pairs: Vec<Pair>, small_b: usize) -> Result<Arc<Fir>, String> {
+    let mut key = Vec::with_capacity(32 + pairs.iter().map(|p| 24 + 4 * p.taps.len()).sum::<usize>());
+    for v in [small_b, CHUNK, engine::MAX_TAPS] {
+        key.extend_from_slice(&(v as u64).to_le_bytes());
+    }
+    for p in &pairs {
+        for v in [p.input, p.output, p.taps.len()] {
+            key.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+        key.extend(p.taps.iter().flat_map(|t| t.to_bits().to_le_bytes()));
+    }
+    let h = crate::hash::xxh64(&key);
+    let lock = || GEQ_SETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = lock().iter().find(|e| e.0 == h).and_then(|e| e.1.upgrade()) {
+        return Ok(f);
+    }
+    let fir = Arc::new(Fir::new_lanes(pairs, Timing::ZeroLatency, CHUNK, small_b, engine::MAX_TAPS)?);
+    let mut sets = lock();
+    sets.retain(|e| e.1.strong_count() > 0);
+    if let Some(f) = sets.iter().find(|e| e.0 == h).and_then(|e| e.1.upgrade()) {
+        // Built meanwhile by another thread: that one is shared.
+        return Ok(f);
+    }
+    sets.push((h, Arc::downgrade(&fir)));
+    Ok(fir)
 }
 
 /// One chunk of `run`, in place on the device's channels: a ParametricEQ's
@@ -981,6 +1025,36 @@ mod tests {
             unsafe { g.chunk(&ptrs, 1024, 1024) };
         }
         assert_eq!(g.st.playing_b(), 1024, "in calls of 1024 its engine plays blocks of 1024");
+    }
+
+    /// The same GraphicEQ built again (by another design of the instance, or
+    /// another plugin: same curves, rate and channels) uses the filter set
+    /// already built: one copy per process.
+    #[test]
+    fn equal_graphic_eqs_share_one_filter_set() {
+        // A curve no other test uses (they run in parallel, in one process).
+        let line = format!("GraphicEQ: {}\n", (0..40).map(|k| format!("{:.1} {:.2}", 25.0 * 1.19f64.powi(k), 2.0 * (k as f64 * 0.7).cos())).collect::<Vec<_>>().join("; "));
+        let mut cfg = Config::from_text("[spatial-audio-active]\ndevice=d\npositions=FL,FR,FC,LFE,SL,SR,RL,RR\ntype=speakers\n", "[device \"d\"]\neq = graphic\neq_all = on\n");
+        cfg.eq_text = vec![(crate::config::ALL, line)];
+        let (a, b) = (build(&cfg, 48000, 0xFF, true).unwrap(), build(&cfg, 48000, 0xFF, true).unwrap());
+        let fir = |e: &EqRun| -> *const Fir {
+            let f: &Fir = &e.geq.as_ref().expect("a GraphicEQ").fir;
+            f
+        };
+        assert_eq!(fir(&a), fir(&b), "one filter set for both");
+        let c = build(&cfg, 44100, 0xFF, true).unwrap();
+        assert_ne!(fir(&a), fir(&c), "another rate: another filter set");
+    }
+
+    /// A GraphicEQ's input history holds what its lanes read (the engine's
+    /// longest filter, three of its largest blocks and a chunk: the engine's
+    /// rule with the EQ's chunk for its largest call), not the instance's
+    /// 32768 samples per channel.
+    #[test]
+    fn a_graphic_eq_history_holds_what_its_lanes_read() {
+        let run = built(Kind::Graphic, "GraphicEQ: 20 0; 1000 3; 20000 0\n");
+        let g = run.geq.as_ref().expect("a GraphicEQ");
+        assert_eq!(g.hist.bytes(), g.ch.len() * (engine::MAX_TAPS + 4 * CHUNK + 16) * 4);
     }
 
     /// The EQ `build` makes of one curve on FL of a stereo device.

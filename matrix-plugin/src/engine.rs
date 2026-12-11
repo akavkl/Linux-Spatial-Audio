@@ -112,7 +112,8 @@ struct Level {
     /// there are from that one to its last non-zero one (0: the filter is all
     /// zeros), and where their spectra start in `hre` / `him`. Only these are
     /// stored and multiplied: leading zeros (a delay) and a shorter filter's
-    /// tail cost neither memory nor arithmetic.
+    /// tail cost neither memory nor arithmetic. Pairs with the same taps (one
+    /// curve on several channels) share one copy of the spectra.
     first: Vec<u32>,
     count: Vec<u32>,
     off: Vec<usize>,
@@ -201,6 +202,15 @@ impl Fir {
                 vec![b]
             }
         };
+        // A pair with the same taps as an earlier one reads that one's spectra
+        // (the same values a copy of its own would hold): stored and
+        // transformed once.
+        let twin: Vec<Option<usize>> = (0..pairs.len())
+            .map(|p| {
+                let t = &pairs[p].taps;
+                (0..p).find(|&q| pairs[q].taps.len() == t.len() && pairs[q].taps.iter().zip(t).all(|(a, b)| a.to_bits() == b.to_bits()))
+            })
+            .collect();
         let mut planner = RealFftPlanner::<f32>::new();
         let mut levels = Vec::with_capacity(sizes.len());
         let (mut scratch_len, mut max_parts, mut fdl_stride) = (0, 0, 0);
@@ -211,7 +221,13 @@ impl Fir {
             // Each pair's partitions from its first to its last non-zero tap.
             let (mut first, mut count, mut off) = (Vec::with_capacity(pairs.len()), Vec::with_capacity(pairs.len()), Vec::with_capacity(pairs.len()));
             let mut stored = 0;
-            for p in &pairs {
+            for (pi, p) in pairs.iter().enumerate() {
+                if let Some(q) = twin[pi] {
+                    first.push(first[q]);
+                    count.push(count[q]);
+                    off.push(off[q]);
+                    continue;
+                }
                 let (f, c) = match p.taps.iter().position(|&x| x != 0.0) {
                     Some(lo) => {
                         let hi = p.taps.iter().rposition(|&x| x != 0.0).unwrap_or(lo);
@@ -231,7 +247,7 @@ impl Fir {
             let mut time = vec![0.0f32; 2 * b];
             let mut spec = vec![Complex::new(0.0f32, 0.0); bins];
             let scale = 1.0 / (2 * b) as f32;
-            for (pi, p) in pairs.iter().enumerate() {
+            for (pi, p) in pairs.iter().enumerate().filter(|(pi, _)| twin[*pi].is_none()) {
                 for k in 0..count[pi] as usize {
                     let j = first[pi] as usize + k;
                     time.iter_mut().for_each(|x| *x = 0.0);
@@ -317,7 +333,7 @@ pub trait Windows {
     fn is_zero(&self, c: usize, back: usize, len: usize) -> bool;
 }
 
-impl Windows for History {
+impl<const R: usize> Windows for History<R> {
     fn copy_window(&self, c: usize, back: usize, dst: &mut [f32]) {
         History::copy_window(self, c, back, dst)
     }
@@ -360,16 +376,10 @@ impl Windows for Mixed<'_> {
     }
 }
 
-/// Distance between two channels' rings in `History::data`: one cache line
-/// more than RING, so the same position of every channel falls in a different
-/// cache set. (At exactly RING, a power of two, a tile of every input mapped to
-/// the same few sets: the gain kernel reading delayed inputs in place lost them
-/// to conflict misses, measured +30 % on 64 inputs.)
-const STRIDE: usize = RING + 16;
-
-/// Input history of an instance: the last RING samples of every input. Silent
-/// channels stop being written once their history is all zeros.
-pub struct History {
+/// Input history: the last R samples of every input (an instance's: RING; a
+/// GraphicEQ's: what its lanes read, `eqk::EQ_RING`). Silent channels stop
+/// being written once their history is all zeros.
+pub struct History<const R: usize = RING> {
     data: Vec<f32>,
     zero_run: Vec<usize>,
     pos: usize,
@@ -378,11 +388,18 @@ pub struct History {
     filled: usize,
 }
 
-impl History {
-    pub fn new(n_ch: usize) -> History {
-        let mut data = vec![0.0; n_ch * STRIDE];
+impl<const R: usize> History<R> {
+    /// Distance between two channels' rings in `data`: one cache line more
+    /// than R, so the same position of every channel falls in a different
+    /// cache set. (At exactly RING, a power of two, a tile of every input
+    /// mapped to the same few sets: the gain kernel reading delayed inputs in
+    /// place lost them to conflict misses, measured +30 % on 64 inputs.)
+    const STRIDE: usize = R + 16;
+
+    pub fn new(n_ch: usize) -> Self {
+        let mut data = vec![0.0; n_ch * Self::STRIDE];
         prefault(&mut data);
-        History { data, zero_run: vec![RING; n_ch], pos: 0, filled: RING }
+        Self { data, zero_run: vec![R; n_ch], pos: 0, filled: R }
     }
 
     /// True when channel `c` is silent over the `len` samples ending `back`
@@ -412,27 +429,27 @@ impl History {
     pub unsafe fn push(&mut self, ins: &[*const f32], active: u64, n: usize) {
         for (c, &src) in ins.iter().enumerate() {
             let silent = active >> c & 1 == 0;
-            if silent && self.zero_run[c] >= RING {
+            if silent && self.zero_run[c] >= R {
                 continue;
             }
-            let base = c * STRIDE;
+            let base = c * Self::STRIDE;
             let mut p = self.pos;
             let mut k = 0;
             while k < n {
-                let run = (RING - p).min(n - k);
+                let run = (R - p).min(n - k);
                 let dst = &mut self.data[base + p..base + p + run];
                 if silent {
                     dst.iter_mut().for_each(|x| *x = 0.0);
                 } else {
                     dst.copy_from_slice(unsafe { std::slice::from_raw_parts(src.add(k), run) });
                 }
-                p = (p + run) & (RING - 1);
+                p = (p + run) % R;
                 k += run;
             }
-            self.zero_run[c] = if silent { (self.zero_run[c] + n).min(RING) } else { 0 };
+            self.zero_run[c] = if silent { (self.zero_run[c] + n).min(R) } else { 0 };
         }
-        self.pos = (self.pos + n) & (RING - 1);
-        self.filled = (self.filled + n).min(RING);
+        self.pos = (self.pos + n) % R;
+        self.filled = (self.filled + n).min(R);
     }
 
     /// The fused input pass's history write (`fused::input_pass`): the
@@ -453,11 +470,11 @@ impl History {
             return scan;
         }
         let any = scan.busy;
-        let ring_silent = self.zero_run[c] >= RING;
+        let ring_silent = self.zero_run[c] >= R;
         if any || !ring_silent {
-            let ring = &mut self.data[c * STRIDE..c * STRIDE + RING];
+            let ring = &mut self.data[c * Self::STRIDE..c * Self::STRIDE + R];
             // At most two contiguous runs: up to the ring's end, then from its start.
-            let first = (RING - self.pos).min(n);
+            let first = (R - self.pos).min(n);
             let (a, b) = (&mut ring[self.pos..self.pos + first], 0..n - first);
             if any {
                 a.copy_from_slice(&x[..first]);
@@ -467,14 +484,14 @@ impl History {
                 ring[b].fill(0.0);
             }
         }
-        self.zero_run[c] = if any { 0 } else { (self.zero_run[c] + n).min(RING) };
+        self.zero_run[c] = if any { 0 } else { (self.zero_run[c] + n).min(R) };
         scan
     }
 
     /// After `push_scan` of every channel: the ring position moves on by `n`.
     pub fn advance(&mut self, n: usize) {
-        self.pos = (self.pos + n) & (RING - 1);
-        self.filled = (self.filled + n).min(RING);
+        self.pos = (self.pos + n) % R;
+        self.filled = (self.filled + n).min(R);
     }
 
     /// The `len` samples of channel `c` that end `back` samples before now, in
@@ -484,11 +501,11 @@ impl History {
         if back + len > self.filled {
             return None;
         }
-        let start = (self.pos + 2 * RING - back - len) & (RING - 1);
-        if start + len > RING {
+        let start = (self.pos + 2 * R - back - len) % R;
+        if start + len > R {
             return None;
         }
-        Some(&self.data[c * STRIDE + start..c * STRIDE + start + len])
+        Some(&self.data[c * Self::STRIDE + start..c * Self::STRIDE + start + len])
     }
 
     /// How many of the newest samples are valid (the rest read as silence).
@@ -499,23 +516,29 @@ impl History {
     /// Where the `len` samples that end `back` samples before now start in
     /// every channel's ring (an index from `base`): None when they reach back
     /// before the valid samples. The window may cross the ring's end (index +
-    /// `len` > RING): the caller splits or copies. One answer for all
+    /// `len` > R): the caller splits or copies. One answer for all
     /// channels, so a caller reading many of them in place asks once.
     pub fn span(&self, back: usize, len: usize) -> Option<usize> {
         if back + len > self.filled {
             return None;
         }
-        Some((self.pos + 2 * RING - back - len) & (RING - 1))
+        Some((self.pos + 2 * R - back - len) % R)
     }
 
-    /// The start of channel `c`'s ring (RING samples).
+    /// The start of channel `c`'s ring (R samples).
     pub fn base(&self, c: usize) -> *const f32 {
-        self.data[c * STRIDE..].as_ptr()
+        self.data[c * Self::STRIDE..].as_ptr()
     }
 
     /// Same samples (by value: -0.0 equals 0.0), runs, position and fill.
+    /// Bytes of samples held (tests).
     #[cfg(test)]
-    pub fn same_as(&self, o: &History) -> Result<(), String> {
+    pub fn bytes(&self) -> usize {
+        self.data.len() * std::mem::size_of::<f32>()
+    }
+
+    #[cfg(test)]
+    pub fn same_as(&self, o: &Self) -> Result<(), String> {
         if (self.pos, self.filled) != (o.pos, o.filled) {
             return Err(format!("pos/filled {:?} vs {:?}", (self.pos, self.filled), (o.pos, o.filled)));
         }
@@ -523,7 +546,7 @@ impl History {
             return Err(format!("zero runs {:?} vs {:?}", self.zero_run, o.zero_run));
         }
         match self.data.iter().zip(&o.data).position(|(a, b)| a != b) {
-            Some(k) => Err(format!("sample {} of channel {}: {} vs {}", k % STRIDE, k / STRIDE, self.data[k], o.data[k])),
+            Some(k) => Err(format!("sample {} of channel {}: {} vs {}", k % Self::STRIDE, k / Self::STRIDE, self.data[k], o.data[k])),
             None => Ok(()),
         }
     }
@@ -532,14 +555,14 @@ impl History {
     /// before now into `dst`.
     pub fn copy_window(&self, c: usize, back: usize, dst: &mut [f32]) {
         let len = dst.len();
-        debug_assert!(back + len <= RING);
+        debug_assert!(back + len <= R);
         // dst[j] is back + len - j samples old: older than `filled` is silence.
         let stale = (back + len).saturating_sub(self.filled).min(len);
         dst[..stale].iter_mut().for_each(|x| *x = 0.0);
         let (len, dst) = (len - stale, &mut dst[stale..]);
-        let start = (self.pos + 2 * RING - back - len) & (RING - 1);
-        let base = c * STRIDE;
-        let first = (RING - start).min(len);
+        let start = (self.pos + 2 * R - back - len) % R;
+        let base = c * Self::STRIDE;
+        let first = (R - start).min(len);
         dst[..first].copy_from_slice(&self.data[base + start..base + start + first]);
         dst[first..].copy_from_slice(&self.data[base..base + len - first]);
     }
@@ -1817,6 +1840,80 @@ mod tests {
             .collect()
     }
 
+    /// One curve on several channels (the GraphicEQ's `eq_all`): pairs with
+    /// the same taps store their spectra once, each pair reading exactly the
+    /// spectra a filter set of it alone holds (so it renders the same), and
+    /// the output is exact through block size changes.
+    #[test]
+    fn identical_pairs_share_their_spectra() {
+        let mut r = Rng(21);
+        let h: Vec<f32> = (0..2900).map(|_| r.next() * 0.1).collect();
+        let g: Vec<f32> = (0..700).map(|_| r.next() * 0.1).collect();
+        let pairs: Pairs = vec![(0, 0, h.clone()), (1, 1, h.clone()), (2, 2, g), (3, 3, h)];
+        let all = fir_lanes(&pairs, Timing::ZeroLatency, 1024, 64, MAX_TAPS);
+        let alone: Vec<Fir> = pairs.iter().map(|(_, _, t)| fir_lanes(&vec![(0, 0, t.clone())], Timing::ZeroLatency, 1024, 64, MAX_TAPS)).collect();
+        assert_eq!(all.spectra_floats(), alone[0].spectra_floats() + alone[2].spectra_floats(), "each distinct filter stored once");
+        for (l, lv) in all.levels.iter().enumerate() {
+            let bins = lv.b + 1;
+            let span = |v: &[f32], o: usize, c: u32| v[o..o + c as usize * bins].iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            for (p, a) in alone.iter().map(|f| &f.levels[l]).enumerate() {
+                assert_eq!((lv.first[p], lv.count[p]), (a.first[0], a.count[0]), "level {l}, pair {p}: partitions");
+                assert_eq!(span(&lv.hre, lv.off[p], lv.count[p]), span(&a.hre, a.off[0], a.count[0]), "level {l}, pair {p}: real parts");
+                assert_eq!(span(&lv.him, lv.off[p], lv.count[p]), span(&a.him, a.off[0], a.count[0]), "level {l}, pair {p}: imaginary parts");
+            }
+        }
+        let total = 30000;
+        let x: Vec<Vec<f32>> = (0..4).map(|_| (0..total + 8192).map(|_| r.next()).collect()).collect();
+        let calls: Vec<usize> = [64usize; 40].into_iter().chain([1024; 12]).chain([256; 20]).chain([1000, 37, 4097]).chain([64; 30]).chain(std::iter::repeat_n(1024, 7)).collect();
+        let total: usize = calls.iter().sum();
+        let run = run_bits(&pairs, Timing::ZeroLatency, 1024, 64, MAX_TAPS, &calls, &x, 4, 0, false, false);
+        check(&run.y, &direct(&pairs, &x, 4, total, 0), 0, "shared spectra");
+    }
+
+    /// A ring of any length the lanes' reach fits (a GraphicEQ's: the longest
+    /// filter, three blocks of 1024 and a push of 1024; not a power of two)
+    /// renders bit for bit as the instance's ring, through block size
+    /// changes, wrapping many times.
+    #[test]
+    fn a_shorter_history_ring_renders_the_same() {
+        const SHORT: usize = MAX_TAPS + 4 * 1024;
+        fn drive<const R: usize>(fir: &Fir, x: &[Vec<f32>], calls: &[usize], n_out: usize) -> (Vec<Vec<u32>>, Vec<usize>) {
+            let total: usize = calls.iter().sum();
+            let mut st = State::new(fir);
+            let mut hist = History::<R>::new(x.len());
+            let mut y = vec![vec![0.0f32; total]; n_out];
+            let (mut pos, mut blocks) = (0, Vec::new());
+            for &n in calls {
+                let mut bits = vec![[0u64; GWORDS]; x.len()];
+                for (c, v) in x.iter().enumerate() {
+                    hist.push_scan(c, &v[pos..pos + n], &mut bits[c]);
+                }
+                hist.advance(n);
+                let ins: Vec<*const f32> = x.iter().map(|c| c[pos..].as_ptr()).collect();
+                let outs: Vec<*mut f32> = y.iter_mut().map(|c| c[pos..].as_mut_ptr()).collect();
+                unsafe { st.render(fir, &ins, &outs, n, &Silence { bits: &bits, g0: 0 }, &hist, 0, CLOCK_START + pos as u64, n, None) };
+                if blocks.last() != Some(&st.playing_b()) {
+                    blocks.push(st.playing_b());
+                }
+                pos += n;
+            }
+            (y.iter().map(|c| c.iter().map(|v| v.to_bits()).collect()).collect(), blocks)
+        }
+        let (pairs, x) = setup(31, 3, 3, MAX_TAPS, 130000);
+        let fir = fir_lanes(&pairs, Timing::ZeroLatency, 1024, 64, MAX_TAPS);
+        let mut r = Rng(5);
+        let sizes = [64usize, 1024, 256, 1000, 37, 513, 128, 700];
+        let mut calls = Vec::new();
+        while calls.iter().sum::<usize>() < 120000 {
+            let n = sizes[r.below(sizes.len())];
+            calls.extend(std::iter::repeat_n(n, 1 + r.below(40)));
+        }
+        let ((long, blocks), (short, _)) = (drive::<RING>(&fir, &x, &calls, 3), drive::<SHORT>(&fir, &x, &calls, 3));
+        assert!(blocks.len() >= 6 && [64, 512, 1024].iter().all(|b| blocks.contains(b)), "block sizes played: {blocks:?}");
+        assert!(long.iter().all(|c| c.iter().filter(|&&v| f32::from_bits(v) != 0.0).count() > 100000), "every output carries signal");
+        assert!(long == short, "the same bits");
+    }
+
     /// Lanes for the engine's longest filter (the GraphicEQ's layout): the
     /// filters' own spectra stay as they were, the output exact; once both
     /// play the call's block it is bit for bit the same (longer lanes take
@@ -2242,7 +2339,7 @@ mod tests {
     fn push_scan_refuses_non_finite() {
         use crate::fused::Scan;
         let mut r = Rng(13);
-        let (mut h, mut want) = (History::new(2), History::new(2));
+        let (mut h, mut want): (History, History) = (History::new(2), History::new(2));
         // Known content: channel 0 busy, channel 1 silent.
         let a: Vec<f32> = (0..3000).map(|_| r.next()).collect();
         let z = vec![0f32; 3000];
@@ -2267,7 +2364,7 @@ mod tests {
 
     #[test]
     fn restart_hides_samples_from_before_the_pause() {
-        let mut h = History::new(1);
+        let mut h: History = History::new(1);
         let mut r = Rng(9);
         let old: Vec<f32> = (0..5000).map(|_| r.next()).collect();
         unsafe { h.push(&[old.as_ptr()], 1, old.len()) };
@@ -2286,7 +2383,7 @@ mod tests {
 
     #[test]
     fn span_is_the_window_start_unless_it_reaches_stale_samples() {
-        let mut h = History::new(1);
+        let mut h: History = History::new(1);
         h.restart();
         let x: Vec<f32> = (0..8192).map(|k| k as f32).collect();
         unsafe { h.push(&[x.as_ptr()], 1, 5000) };
@@ -2302,7 +2399,7 @@ mod tests {
 
     #[test]
     fn window_reads_in_place_unless_it_wraps_or_reaches_stale_samples() {
-        let mut h = History::new(2);
+        let mut h: History = History::new(2);
         let mut r = Rng(11);
         // A new history's zeros are valid silence; after restart only what was pushed since.
         let mut filled = RING;

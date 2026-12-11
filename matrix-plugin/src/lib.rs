@@ -1298,6 +1298,10 @@ fn eq_switch(s: &mut Instance) {
         unsafe { s.eq.as_ref() }.map(|e| e.key)
     };
     if incoming == target {
+        // The new set's copy of the EQ that plays (or comes) is not needed:
+        // freed by the worker, not held beside it.
+        let spare = cur.eq.take().map_or(ptr::null_mut(), Box::into_raw);
+        trash_eq(s, spare);
         return;
     }
     // An edit's transition still running is abandoned for this one.
