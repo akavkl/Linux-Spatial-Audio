@@ -382,7 +382,7 @@ unsafe extern "C" fn instantiate(desc: *const ffi::Descriptor, rate: c_ulong) ->
         eq_next: ptr::null_mut(),
         eq_off: false,
         eq_pos: 0,
-        eq_scratch: vec![0.0; N_POS * kernel::TILE],
+        eq_scratch: vec![0.0; N_POS * CHUNK],
         eq_trash: [ptr::null_mut(); 8],
         current,
         fading: ptr::null_mut(),

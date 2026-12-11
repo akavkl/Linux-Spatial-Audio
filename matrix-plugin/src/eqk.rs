@@ -14,6 +14,7 @@ use crate::engine::{self, Fir, History, Pair, Timing};
 use crate::eq::{self, Kind};
 use crate::fused::{Bits, GWORDS, Silence, section};
 use crate::kernel::TILE;
+use crate::CHUNK;
 use crate::positions::{NAMES, N_POS};
 
 /// Lanes per block: two AVX2 vectors of f64 per coefficient and state (the
@@ -258,24 +259,26 @@ pub struct Geq {
     st: engine::State,
     hist: History,
     ch: Vec<u8>,
-    /// The tile each slot reads (dense x TILE) and its granule bits.
+    /// The chunk each slot reads (dense x CHUNK) and its granule bits.
     x: Vec<f32>,
     bits: Vec<Bits>,
     now: u64,
 }
 
 impl Geq {
-    /// One tile, in place: each channel's samples copied out, pushed into the
-    /// history, its output cleared, then the filters added back.
-    unsafe fn tile(&mut self, outs: &[*mut f32], t: usize, tl: usize) -> u64 {
+    /// One chunk of `len` samples, in place: each channel's samples copied
+    /// out, pushed into the history, its output cleared, then the filters
+    /// added back, the engine's block following `want_n` (the call's length,
+    /// capped at the chunk).
+    unsafe fn chunk(&mut self, outs: &[*mut f32], len: usize, want_n: usize) -> u64 {
         let n = self.ch.len();
         let mut replaced = 0;
         let mut ins = [ptr::null::<f32>(); N_POS];
         let mut dst = [ptr::null_mut::<f32>(); N_POS];
         for k in 0..n {
-            let o = unsafe { outs[self.ch[k] as usize].add(t) };
-            let x = &mut self.x[k * TILE..k * TILE + tl];
-            x.copy_from_slice(unsafe { std::slice::from_raw_parts(o, tl) });
+            let o = outs[self.ch[k] as usize];
+            let x = &mut self.x[k * CHUNK..k * CHUNK + len];
+            x.copy_from_slice(unsafe { std::slice::from_raw_parts(o, len) });
             if self.hist.push_scan(k, x, &mut self.bits[k]).non_finite {
                 // A sample that is not finite (an overflow in the mix) is zeroed
                 // and counted, as the NaN guard does (push_scan wrote nothing).
@@ -285,14 +288,14 @@ impl Geq {
                 }
                 self.hist.push_scan(k, x, &mut self.bits[k]);
             }
-            unsafe { ptr::write_bytes(o, 0, tl) };
+            unsafe { ptr::write_bytes(o, 0, len) };
             ins[k] = x.as_ptr();
             dst[k] = o;
         }
-        self.hist.advance(tl);
+        self.hist.advance(len);
         let silence = Silence { bits: &self.bits[..n], g0: 0 };
-        unsafe { self.st.render(&self.fir, &ins[..n], &dst[..n], tl, &silence, &self.hist, 0, self.now, TILE, None) };
-        self.now += tl as u64;
+        unsafe { self.st.render(&self.fir, &ins[..n], &dst[..n], len, &silence, &self.hist, 0, self.now, want_n, None) };
+        self.now += len as u64;
         replaced
     }
 }
@@ -400,13 +403,17 @@ pub fn build(cfg: &Config, rate: u32, live: u64, allow_slow: bool) -> Option<Box
                 chans |= 1 << ch;
             }
             let n = chs.len();
-            // One block size: the EQ renders per tile (`Geq::tile`), so the
-            // engine's larger blocks would never be used.
-            match (n > 0).then(|| Fir::new(pairs, Timing::ZeroLatency, TILE, TILE)).unwrap_or(Err(String::new())) {
+            // Per chunk (`Geq::chunk`): the block follows the call, from the
+            // larger of PipeWire's smallest quantum and 64 (a smaller lane
+            // kept current beside the playing one costs more than it saves)
+            // up to the chunk; the lanes hold the engine's longest filter, so
+            // every GraphicEQ of the instance has one layout.
+            let layout = |pairs| Fir::new_lanes(pairs, Timing::ZeroLatency, CHUNK, cfg.smallest_quantum(rate).max(TILE), engine::MAX_TAPS);
+            match (n > 0).then(|| layout(pairs)).unwrap_or(Err(String::new())) {
                 Ok(fir) => {
                     ready_after = longest;
                     let st = engine::State::new(&fir);
-                    geq = Some(Box::new(Geq { fir, st, hist: History::new(n), ch: chs, x: vec![0.0; n * TILE], bits: vec![[0; GWORDS]; n], now: engine::CLOCK_START }));
+                    geq = Some(Box::new(Geq { fir, st, hist: History::new(n), ch: chs, x: vec![0.0; n * CHUNK], bits: vec![[0; GWORDS]; n], now: engine::CLOCK_START }));
                 }
                 Err(e) => {
                     if !e.is_empty() {
@@ -429,15 +436,21 @@ pub fn build(cfg: &Config, rate: u32, live: u64, allow_slow: bool) -> Option<Box
     Some(Box::new(EqRun { key: crate::hash::xxh64(&key_bytes), chans, peq, geq, ready_after, warnings, describe, pending }))
 }
 
-/// One tile of `run`, in place on the device's channels; returns how many
-/// values it reset or replaced (not finite).
-pub unsafe fn eq_tile(run: &mut EqRun, outs: &[*mut f32], t: usize, tl: usize) -> u64 {
+/// One chunk of `run`, in place on the device's channels: a ParametricEQ's
+/// kernels per tile, a GraphicEQ once; returns how many values it reset or
+/// replaced (not finite).
+pub unsafe fn eq_run(run: &mut EqRun, outs: &[*mut f32], len: usize, want_n: usize) -> u64 {
     let mut replaced = 0;
-    for b in run.peq.iter_mut() {
-        replaced += unsafe { (b.f)(b, outs, t, tl) };
+    let mut t = 0;
+    while t < len {
+        let tl = TILE.min(len - t);
+        for b in run.peq.iter_mut() {
+            replaced += unsafe { (b.f)(b, outs, t, tl) };
+        }
+        t += tl;
     }
     if let Some(g) = run.geq.as_mut() {
-        replaced += unsafe { g.tile(outs, t, tl) };
+        replaced += unsafe { g.chunk(outs, len, want_n) };
     }
     replaced
 }
@@ -453,7 +466,7 @@ pub struct EqCall<'a> {
     pub off: bool,
     pub pos: &'a mut usize,
     pub fade_len: usize,
-    /// N_POS x TILE: the tile before the EQ, for the new one.
+    /// N_POS x CHUNK: the chunk before the EQ, for the new one.
     pub scratch: &'a mut [f32],
 }
 
@@ -464,55 +477,39 @@ pub struct EqCall<'a> {
 ///
 /// # Safety
 /// `outs[c]` valid for `len` samples for every channel either EQ names.
-pub unsafe fn eq_chunk(e: &mut EqCall, outs: &[*mut f32], len: usize, want_n: usize) -> u64 {
-    let _ = want_n;
-    let mut replaced = 0;
-    let mut t = 0;
-    while t < len {
-        let tl = TILE.min(len - t);
-        replaced += unsafe { eq_step(e, outs, t, tl) };
-        t += tl;
-    }
-    replaced
-}
-
-/// See `EqCall`; returns how many values were reset or replaced.
-///
-/// # Safety
-/// `outs[c]` valid at `t` for `tl` samples for every channel either EQ names.
 #[inline(never)]
-pub unsafe fn eq_step(e: &mut EqCall, outs: &[*mut f32], t: usize, tl: usize) -> u64 {
+pub unsafe fn eq_chunk(e: &mut EqCall, outs: &[*mut f32], len: usize, want_n: usize) -> u64 {
     if e.next.is_none() && !e.off {
         return match e.run.as_deref_mut() {
-            Some(r) => unsafe { eq_tile(r, outs, t, tl) },
+            Some(r) => unsafe { eq_run(r, outs, len, want_n) },
             None => 0,
         };
     }
     let union = e.run.as_ref().map_or(0, |r| r.chans) | e.next.as_ref().map_or(0, |n| n.chans);
     let mut sp = [ptr::null_mut::<f32>(); N_POS];
     for c in (0..N_POS).filter(|&c| union >> c & 1 != 0) {
-        sp[c] = e.scratch[c * TILE..].as_mut_ptr();
-        unsafe { ptr::copy_nonoverlapping(outs[c].add(t), sp[c], tl) };
+        sp[c] = e.scratch[c * CHUNK..].as_mut_ptr();
+        unsafe { ptr::copy_nonoverlapping(outs[c], sp[c], len) };
     }
     let mut replaced = 0;
     if let Some(r) = e.run.as_deref_mut() {
-        replaced += unsafe { eq_tile(r, outs, t, tl) };
+        replaced += unsafe { eq_run(r, outs, len, want_n) };
     }
     let ready = e.next.as_ref().map_or(0, |n| n.ready_after);
     if let Some(n) = e.next.as_deref_mut() {
-        replaced += unsafe { eq_tile(n, &sp, 0, tl) };
+        replaced += unsafe { eq_run(n, &sp, len, want_n) };
     }
-    let (pos, len) = (*e.pos as isize - ready as isize, e.fade_len as f32);
-    if pos + tl as isize > 0 {
+    let (pos, fade) = (*e.pos as isize - ready as isize, e.fade_len as f32);
+    if pos + len as isize > 0 {
         for c in (0..N_POS).filter(|&c| union >> c & 1 != 0) {
-            let (y, z) = unsafe { (std::slice::from_raw_parts_mut(outs[c].add(t), tl), std::slice::from_raw_parts(sp[c], tl)) };
-            for k in 0..tl {
-                let w = ((pos + k as isize + 1) as f32 / len).clamp(0.0, 1.0);
+            let (y, z) = unsafe { (std::slice::from_raw_parts_mut(outs[c], len), std::slice::from_raw_parts(sp[c], len)) };
+            for k in 0..len {
+                let w = ((pos + k as isize + 1) as f32 / fade).clamp(0.0, 1.0);
                 y[k] = y[k] * (1.0 - w) + z[k] * w;
             }
         }
     }
-    *e.pos += tl;
+    *e.pos += len;
     replaced
 }
 
@@ -745,6 +742,43 @@ mod tests {
         assert!(cached_fir(&p, 88200, false).is_none(), "per rate");
     }
 
+    /// The GraphicEQ's engine follows PipeWire's call: blocks from the larger
+    /// of the smallest quantum and 64 up to the chunk's 1024, lanes for the
+    /// engine's longest filter (18432 taps); in calls of 1024 it plays blocks
+    /// of 1024.
+    #[test]
+    fn a_graphic_eq_follows_the_call() {
+        let p = autoeq_like();
+        let line = format!("GraphicEQ: {}\n", p.iter().map(|(f, g)| format!("{f} {g}")).collect::<Vec<_>>().join("; "));
+        let mut cfg = Config::from_text("[spatial-audio-active]\ndevice=d\npositions=FL,FR\ntype=speakers\n", "[device \"d\"]\neq = graphic\n");
+        cfg.eq_text = vec![(0, line.clone()), (1, line)];
+        for (rate, blocks, parts) in [
+            (48000u32, vec![64usize, 128, 256, 512, 1024], vec![288usize, 144, 72, 36, 18]),
+            (44100, vec![64, 128, 256, 512, 1024], vec![288, 144, 72, 36, 18]),
+            (192000, vec![128, 256, 512, 1024], vec![144, 72, 36, 18]),
+        ] {
+            let run = build(&cfg, rate, 0b11, true).unwrap();
+            let g = run.geq.as_ref().expect("a GraphicEQ");
+            assert_eq!(g.fir.blocks(), blocks, "{rate} Hz: blocks");
+            assert_eq!(g.fir.lane_parts(), parts, "{rate} Hz: lanes for 18432 taps");
+        }
+        let mut run = build(&cfg, 48000, 0b11, true).unwrap();
+        let g = run.geq.as_mut().unwrap();
+        let mut outs = vec![vec![0.0f32; 1024]; N_POS];
+        let mut seed = 1u32;
+        for _ in 0..3 * 48000 / 1024 {
+            for c in [0, 1] {
+                for v in outs[c].iter_mut() {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *v = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+                }
+            }
+            let ptrs: Vec<*mut f32> = outs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+            unsafe { g.chunk(&ptrs, 1024, 1024) };
+        }
+        assert_eq!(g.st.playing_b(), 1024, "in calls of 1024 its engine plays blocks of 1024");
+    }
+
     /// The EQ `build` makes of one curve on FL of a stereo device.
     fn built(kind: Kind, text: &str) -> Box<EqRun> {
         let mut cfg = Config::from_text("[spatial-audio-active]\ndevice=d\npositions=FL,FR\ntype=speakers\n", &format!("[device \"d\"]\neq = {}\n", kind.name()));
@@ -759,14 +793,6 @@ mod tests {
         assert!(run.warnings.iter().any(|w| w.contains("does not decay")), "{:?}", run.warnings);
         assert_eq!(run.peq.iter().map(|b| b.s).max(), Some(1), "only the filter that decays plays");
         assert!(run.ready_after > 0 && run.ready_after < 48000, "{}", run.ready_after);
-    }
-
-    #[test]
-    fn a_graphic_eq_builds_only_the_block_it_runs() {
-        // The EQ renders per 64-sample tile: the engine's larger blocks would
-        // never be used.
-        let run = built(Kind::Graphic, "GraphicEQ: 20 6; 100 6; 300 -3; 3000 -3; 8000 2; 20000 2\n");
-        assert_eq!(run.geq.as_ref().unwrap().fir.blocks(), vec![TILE]);
     }
 
     #[test]

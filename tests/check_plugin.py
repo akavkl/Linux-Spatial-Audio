@@ -1792,6 +1792,33 @@ if BENCH:
                     row.append(bench(inst))
                     inst.free()
                 print("  %-15s %6d Hz  without %7.2f   GraphicEQ per ear %7.2f" % (label, rate, row[0], row[1]))
+
+    # The GraphicEQ runs per chunk, its engine's block following the call:
+    # its cost by call size (us per 1024 samples), against the same Master
+    # without it.
+    def bench_calls(inst, n, total=1 << 21):
+        for _ in range(200):
+            inst.run(n)
+        reps = max(500, total // n)
+        t0 = time.perf_counter()
+        for _ in range(reps):
+            inst.run(n)
+        return (time.perf_counter() - t0) / reps * 1e6 * 1024 / n
+
+    print("\nper-speaker GraphicEQ on every channel, 7.1 pass-through, by call size, us per 1024 samples:")
+    for rate in (48000, 192000):
+        for name, text in (("GraphicEQ", geq), ("worst GraphicEQ", geq_worst)):
+            eq_curves("graphic", {n: text for n in g.STANDARD_LAYOUTS["7.1"]})
+            for n in (64, 256, 1024):
+                row = []
+                for dev in ((), ["eq = graphic"]):
+                    inst = Inst("master", rate)
+                    inst.apply(configure(g.STANDARD_LAYOUTS["7.1"], device=dev))
+                    settled(inst, "master")
+                    feed(inst, seven)
+                    row.append(bench_calls(inst, n))
+                    inst.free()
+                print("  master %6d Hz  %-16s calls of %4d: without %7.2f   with %7.2f" % (rate, name, n, row[0], row[1]))
     shutil.rmtree(os.path.join(TMP, "eq"), ignore_errors=True)
 
     # Convolution engine, headphone-sized: every input to both ears, 530 taps
