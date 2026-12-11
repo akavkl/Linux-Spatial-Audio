@@ -245,7 +245,10 @@ static PLUGINS: OnceLock<[Plugin; 3]> = OnceLock::new();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ladspa_descriptor(index: c_ulong) -> *const ffi::Descriptor {
-    let plugins = PLUGINS.get_or_init(|| [build(PluginKind::Master), build(PluginKind::Decoder), build(PluginKind::Objects)]);
+    let plugins = PLUGINS.get_or_init(|| {
+        engine::map_code();
+        [build(PluginKind::Master), build(PluginKind::Decoder), build(PluginKind::Objects)]
+    });
     plugins.get(index as usize).map_or(ptr::null(), |p| &p.desc)
 }
 

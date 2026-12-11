@@ -17,16 +17,21 @@ runtime from the device's channels; this script provides
     the Master, Master Ambisonics and Master Objects; 60-spatial-audio.conf), the WirePlumber script (from
     wireplumber/spatial-audio.lua), and the Rust programs of control/: the
     spatial-audio command and the spatial-audio-gui GUI (~/.local/bin), with
-    the GUI's menu entry (~/.local/share/applications/spatial-audio.desktop);
-    v1's script and config are removed.
+    the GUI's menu entry (~/.local/share/applications/spatial-audio.desktop),
+    and a drop-in for PipeWire's user service
+    (~/.config/systemd/user/pipewire.service.d/60-spatial-audio.conf,
+    MemorySwapMax=0: the plugins run in the daemon, and memory read back
+    from swap inside the audio callback stalls it); v1's script and config
+    are removed.
 
 Directions are PipeWire's own (spa/param/audio/raw.h), azimuth positive to the
 left, except TSL/TSR: raw.h lists elevation 0 for these "top side" speakers;
 they are placed at elevation 30 (ITU-R BS.2051 U+090/U-090).
 
 Run: python3 generate.py [--check] [--build] [--intrinsics]
-  (no option)   build and install everything; restart PipeWire to apply (the
-                command and the GUI need no restart)
+  (no option)   build and install everything; reload systemd's user units
+                and restart PipeWire to apply (the command and the GUI need
+                no restart)
   --check       self-test the reference maths only; write and build nothing
   --build       write positions.rs, build the plugin, the command and the GUI
                 (no install)
@@ -61,6 +66,7 @@ BUILT_GUI = os.path.join(CONTROL, "target", "release", "spatial-audio-gui")
 CLI_DEST = os.path.join(HOME, ".local/bin/spatial-audio")
 GUI_DEST = os.path.join(HOME, ".local/bin/spatial-audio-gui")
 DESKTOP_DEST = os.path.join(HOME, ".local/share/applications/spatial-audio.desktop")
+PW_SERVICE_DROPIN = os.path.join(HOME, ".config/systemd/user/pipewire.service.d/60-spatial-audio.conf")
 # v1's files, removed on install so only one script and one config are active.
 V1_FILES = [
     os.path.join(HOME, ".config/pipewire/pipewire.conf.d/60-master-ambisonics.conf"),
@@ -979,6 +985,14 @@ wireplumber.profiles = {
 """ % GENERATOR
 
 
+PW_SERVICE_DROPIN_TEXT = """# PipeWire's memory never goes to swap (written by
+# %s): the Master's plugins run in the daemon,
+# and a page read back from swap inside the audio callback stalls it.
+[Service]
+MemorySwapMax=0
+""" % GENERATOR
+
+
 def install_file(src, dst, mode=None):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp = dst + ".tmp"
@@ -1008,11 +1022,12 @@ def main():
     install_file(built_cli, CLI_DEST, 0o755)
     install_file(built_gui, GUI_DEST, 0o755)
     write(DESKTOP_DEST, desktop_entry())
+    write(PW_SERVICE_DROPIN, PW_SERVICE_DROPIN_TEXT)
     for old in V1_FILES:
         if os.path.exists(old):
             os.remove(old)
             print("removed v1 file %s" % old)
-    print("restart to apply: systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service")
+    print("restart to apply: systemctl --user daemon-reload && systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service")
 
 
 if __name__ == "__main__":

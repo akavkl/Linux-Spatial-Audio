@@ -608,6 +608,10 @@ fn the_script_and_generated_config_in_a_private_session() {
     let pw_conf = std::fs::read_to_string(home.join(".config/pipewire/pipewire.conf.d/60-spatial-audio.conf")).expect("the PipeWire config");
     assert!(pw_conf.contains(&format!("plugin = \"{}\"", installed_so.display())), "the config loads the installed plugin");
     assert!(home.join(".config/wireplumber/wireplumber.conf.d/60-spatial-audio.conf").exists(), "the WirePlumber config");
+    // PipeWire's memory never goes to swap: the plugins run in the daemon.
+    let dropin = std::fs::read_to_string(home.join(".config/systemd/user/pipewire.service.d/60-spatial-audio.conf")).expect("the pipewire.service drop-in");
+    let lines: Vec<&str> = dropin.lines().map(str::trim).collect();
+    assert!(lines.contains(&"[Service]") && lines.contains(&"MemorySwapMax=0"), "the drop-in keeps PipeWire out of swap:\n{dropin}");
     let desktop = std::fs::read_to_string(home.join(".local/share/applications/spatial-audio.desktop")).expect("the menu entry");
     assert!(desktop.contains(&format!("Exec={}", home.join(".local/bin/spatial-audio-gui").display())), "the menu entry starts the GUI");
     for f in V1_FILES {

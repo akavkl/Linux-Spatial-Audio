@@ -568,6 +568,80 @@ impl<const R: usize> History<R> {
     }
 }
 
+/// The plugin's code and read-only data, and libm's (which `run()` calls
+/// into), mapped now: the kernel maps a library's pages on first use, so the
+/// first call of `run()` that runs a precompiled variant not used before in
+/// the process (or a libm function whose table nothing has read) would map
+/// its pages on the audio thread (`docs/notes.md`, "Page-fault audit"). Once
+/// per process, when PipeWire loads the plugin (`ladspa_descriptor`, on its
+/// main thread): `MADV_POPULATE_READ` over each read-only loaded segment
+/// (about 26 MB; 6 ms from the page cache). Pages the kernel drops later
+/// under memory pressure are mapped again on their next use. Best effort: a
+/// kernel without `MADV_POPULATE_READ` (before 5.14) maps them on first use.
+pub(crate) fn map_code() {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    unsafe {
+        dl_iterate_phdr(map_object, std::ptr::null_mut());
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[repr(C)]
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+/// The leading fields of glibc's `struct dl_phdr_info`.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[repr(C)]
+struct DlPhdrInfo {
+    addr: usize,
+    name: *const std::ffi::c_char,
+    phdr: *const Elf64Phdr,
+    phnum: u16,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+unsafe extern "C" {
+    fn dl_iterate_phdr(cb: unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut std::ffi::c_void) -> i32, data: *mut std::ffi::c_void) -> i32;
+    fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+}
+
+/// `map_code`'s visit of one loaded object: its read-only segments mapped
+/// when it holds the plugin's code, or it is libm.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+unsafe extern "C" fn map_object(info: *mut DlPhdrInfo, _size: usize, _data: *mut std::ffi::c_void) -> i32 {
+    const PT_LOAD: u32 = 1;
+    const PF_W: u32 = 2;
+    const MADV_POPULATE_READ: i32 = 22;
+    const PAGE: usize = 4096;
+    let info = unsafe { &*info };
+    if info.phdr.is_null() {
+        return 0;
+    }
+    let phdrs = unsafe { std::slice::from_raw_parts(info.phdr, info.phnum as usize) };
+    let span = |p: &Elf64Phdr| (info.addr + p.p_vaddr as usize, info.addr + (p.p_vaddr + p.p_memsz) as usize);
+    let me = map_code as fn() as usize;
+    let ours = phdrs.iter().any(|p| p.p_type == PT_LOAD && (span(p).0..span(p).1).contains(&me));
+    let name = if info.name.is_null() { &[][..] } else { unsafe { std::ffi::CStr::from_ptr(info.name) }.to_bytes() };
+    let libm = name.rsplit(|&c| c == b'/').next().is_some_and(|f| f.starts_with(b"libm.so"));
+    if ours || libm {
+        for p in phdrs.iter().filter(|p| p.p_type == PT_LOAD && p.p_flags & PF_W == 0) {
+            let (a, b) = span(p);
+            let (start, end) = (a & !(PAGE - 1), b.next_multiple_of(PAGE));
+            unsafe { madvise(start as *mut std::ffi::c_void, end - start, MADV_POPULATE_READ) };
+        }
+    }
+    0
+}
+
 /// Touches every page of `v` (writing each back), so its first use in `run()`
 /// takes no page faults: fresh allocations are mapped lazily, and with
 /// transparent huge pages a first touch zeroes 2 MB at once. For buffers the
@@ -1851,6 +1925,46 @@ mod tests {
             .collect()
     }
 
+    /// Once `map_code` has run, every read-only page of the object holding
+    /// the plugin's code (the test binary here, the plugin's .so in PipeWire)
+    /// and of libm is mapped: no first run of a precompiled variant, or of a
+    /// libm function, maps a page on the audio thread.
+    #[test]
+    fn map_code_maps_the_plugins_code_and_libm() {
+        map_code();
+        let me = map_code as fn() as usize;
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        // Each mapping: its header line, then its fields.
+        let mut maps: Vec<(usize, usize, String, String, Vec<(String, usize)>)> = Vec::new();
+        for line in smaps.lines() {
+            let mut f = line.split_whitespace();
+            let first = f.next().unwrap_or("");
+            if let Some((a, b)) = first.split_once('-').filter(|(a, _)| a.chars().all(|c| c.is_ascii_hexdigit()) && !a.is_empty()) {
+                let perms = f.next().unwrap_or("").to_string();
+                let path = f.skip(3).collect::<Vec<_>>().join(" ");
+                maps.push((usize::from_str_radix(a, 16).unwrap(), usize::from_str_radix(b, 16).unwrap(), perms, path, Vec::new()));
+            } else if let (Some(m), Some(k)) = (maps.last_mut(), first.strip_suffix(':')) {
+                if let Some(v) = f.next().and_then(|v| v.parse().ok()) {
+                    m.4.push((k.to_string(), v));
+                }
+            }
+        }
+        let field = |m: &(usize, usize, String, String, Vec<(String, usize)>), k: &str| m.4.iter().find(|e| e.0 == k).map_or(0, |e| e.1);
+        let own = maps.iter().find(|m| m.0 <= me && me < m.1).map(|m| m.3.clone()).expect("the mapping of the plugin's code");
+        let mut checked = (0, 0);
+        for m in &maps {
+            let libm = m.3.rsplit('/').next().is_some_and(|f| f.starts_with("libm.so"));
+            // Read-only pages from the file (not the copies made for relocations).
+            if (m.3 != own && !libm) || m.2.contains('w') || field(m, "Anonymous") != 0 {
+                continue;
+            }
+            let (size, rss) = (field(m, "Size"), field(m, "Rss"));
+            assert_eq!(rss, size, "{} ({}): {rss} of {size} kB mapped", m.3, m.2);
+            if libm { checked.1 += 1 } else { checked.0 += 1 }
+        }
+        assert!(checked.0 >= 2 && checked.1 >= 2, "mappings checked (the plugin's, libm's): {checked:?}");
+    }
+
     /// Every page a buffer spans is resident after `prefault`, also when the
     /// buffer starts within a page and is a whole number of pages long (the
     /// allocator's header puts large buffers 16 bytes into their first page,
@@ -1861,7 +1975,7 @@ mod tests {
         unsafe extern "C" {
             fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
             fn munmap(addr: *mut u8, len: usize) -> i32;
-            fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
             fn mincore(addr: *mut u8, len: usize, vec: *mut u8) -> i32;
         }
         const PAGE: usize = 4096;
@@ -1869,7 +1983,7 @@ mod tests {
         // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS; MADV_NOHUGEPAGE.
         let base = unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) };
         assert!(!base.is_null() && base as isize != -1, "mmap");
-        assert_eq!(unsafe { madvise(base, len, 15) }, 0, "madvise");
+        assert_eq!(unsafe { madvise(base.cast(), len, 15) }, 0, "madvise");
         for (offset, floats) in [(16usize, 35 * 1024usize), (16, 1), (4080, 2), (0, 8 * 1024)] {
             let start = unsafe { base.add(PAGE + offset) };
             let v = unsafe { std::slice::from_raw_parts_mut(start as *mut f32, floats) };
@@ -1880,7 +1994,7 @@ mod tests {
             let missing: Vec<usize> = (0..pages).filter(|&k| resident[k] & 1 == 0).collect();
             assert!(missing.is_empty(), "{floats} floats from {offset} bytes into a page: pages {missing:?} of {pages} not touched");
             // Fresh pages for the next case.
-            assert_eq!(unsafe { madvise(base, len, 4) }, 0, "MADV_DONTNEED");
+            assert_eq!(unsafe { madvise(base.cast(), len, 4) }, 0, "MADV_DONTNEED");
         }
         unsafe { munmap(base, len) };
     }
