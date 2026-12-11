@@ -572,12 +572,23 @@ impl<const R: usize> History<R> {
 /// takes no page faults: fresh allocations are mapped lazily, and with
 /// transparent huge pages a first touch zeroes 2 MB at once. For buffers the
 /// audio thread uses, right after they are allocated (never in `run()`).
+/// Every page the buffer's bytes span, by address: a buffer that starts
+/// within a page (large allocations start 16 bytes in) and is a whole number
+/// of pages long ends on one more page.
 pub(crate) fn prefault<T: Copy>(v: &mut [T]) {
-    let step = (4096 / std::mem::size_of::<T>().max(1)).max(1);
-    let mut k = 0;
-    while k < v.len() {
+    const PAGE: usize = 4096;
+    let size = std::mem::size_of::<T>();
+    if v.is_empty() || size == 0 {
+        return;
+    }
+    let base = v.as_ptr() as usize;
+    let end = base + v.len() * size;
+    let mut page = base & !(PAGE - 1);
+    while page < end {
+        // The element holding this page's first byte within the buffer.
+        let k = (page.max(base) - base) / size;
         unsafe { std::ptr::write_volatile(&mut v[k], std::ptr::read_volatile(&v[k])) };
-        k += step;
+        page += PAGE;
     }
 }
 
@@ -1838,6 +1849,40 @@ mod tests {
                 (*i, *o, t)
             })
             .collect()
+    }
+
+    /// Every page a buffer spans is resident after `prefault`, also when the
+    /// buffer starts within a page and is a whole number of pages long (the
+    /// allocator's header puts large buffers 16 bytes into their first page,
+    /// so the last 16 bytes fall on one more page). Fresh pages (an anonymous
+    /// mapping, 4 KB pages) are only resident once touched.
+    #[test]
+    fn prefault_touches_every_page_the_buffer_spans() {
+        unsafe extern "C" {
+            fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+            fn munmap(addr: *mut u8, len: usize) -> i32;
+            fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+            fn mincore(addr: *mut u8, len: usize, vec: *mut u8) -> i32;
+        }
+        const PAGE: usize = 4096;
+        let len = 40 * PAGE;
+        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS; MADV_NOHUGEPAGE.
+        let base = unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) };
+        assert!(!base.is_null() && base as isize != -1, "mmap");
+        assert_eq!(unsafe { madvise(base, len, 15) }, 0, "madvise");
+        for (offset, floats) in [(16usize, 35 * 1024usize), (16, 1), (4080, 2), (0, 8 * 1024)] {
+            let start = unsafe { base.add(PAGE + offset) };
+            let v = unsafe { std::slice::from_raw_parts_mut(start as *mut f32, floats) };
+            prefault(v);
+            let pages = (offset + floats * 4).div_ceil(PAGE);
+            let mut resident = vec![0u8; pages];
+            assert_eq!(unsafe { mincore(base.add(PAGE), pages * PAGE, resident.as_mut_ptr()) }, 0, "mincore");
+            let missing: Vec<usize> = (0..pages).filter(|&k| resident[k] & 1 == 0).collect();
+            assert!(missing.is_empty(), "{floats} floats from {offset} bytes into a page: pages {missing:?} of {pages} not touched");
+            // Fresh pages for the next case.
+            assert_eq!(unsafe { madvise(base, len, 4) }, 0, "MADV_DONTNEED");
+        }
+        unsafe { munmap(base, len) };
     }
 
     /// One curve on several channels (the GraphicEQ's `eq_all`): pairs with
