@@ -5,7 +5,7 @@
 //! X, Y, Z in metres (listener-relative, Windows convention: x right, y up,
 //! z back), Gain (linear), Ramp (ms), Distance (on/off), Commit. Values take
 //! effect when Commit changes, at the next block, ramped linearly over Ramp
-//! (at least one tile). Tearing guard: the app writes Commit last; `run()`
+//! (at least one tile). Tearing guard (`read_controls`): the app writes Commit last; the host
 //! reads Commit first, then the values (volatile reads after an acquire
 //! fence). Valid because x86-64 makes stores visible in order (an assumption
 //! of this design).
@@ -237,6 +237,9 @@ const BAND_CENTRES: [f64; 3] = [400.0, 2_530.0, 12_650.0];
 /// (no Condon-Shortley phase), with the normalisation precomputed.
 pub struct ShFast {
     norm: [[f64; ORDER + 1]; ORDER + 1],
+    /// `eval_scaled`'s Legendre recurrence: (2n - 1) / (n - m) and
+    /// (n + m - 1) / (n - m), so a row takes no division.
+    rec: [[(f64, f64); ORDER + 1]; ORDER + 1],
 }
 
 impl ShFast {
@@ -248,12 +251,19 @@ impl ShFast {
                 *v = ((if m > 0 { 2.0 } else { 1.0 }) * fact(n - m) / fact(n + m)).sqrt();
             }
         }
-        ShFast { norm }
+        let rec = std::array::from_fn(|n| std::array::from_fn(|m| if n > m { ((2 * n - 1) as f64 / (n - m) as f64, (n + m - 1) as f64 / (n - m) as f64) } else { (0.0, 0.0) }));
+        ShFast { norm, rec }
     }
 
     /// Directions in radians, azimuth positive to the left.
     pub fn eval(&self, az: f64, el: f64, out: &mut [f32; NCH]) {
-        let (x, s) = (el.sin(), el.cos());
+        self.eval_trig(el.sin(), el.cos(), az.cos(), az.sin(), out)
+    }
+
+    /// `eval` from the direction's sines and cosines: `x`, `s` the
+    /// elevation's sine and cosine, `ca`, `sa` the azimuth's cosine and sine.
+    #[inline]
+    pub fn eval_trig(&self, x: f64, s: f64, ca: f64, sa: f64, out: &mut [f32; NCH]) {
         // associated Legendre P[n][m] (no Condon-Shortley phase)
         let mut p = [[0.0f64; ORDER + 1]; ORDER + 1];
         let mut pmm = 1.0;
@@ -270,7 +280,6 @@ impl ShFast {
             }
         }
         // cos(m az), sin(m az) by angle addition
-        let (ca, sa) = (az.cos(), az.sin());
         let (mut c, mut sn) = ([0.0f64; ORDER + 1], [0.0f64; ORDER + 1]);
         c[0] = 1.0;
         for m in 1..=ORDER {
@@ -283,6 +292,46 @@ impl ShFast {
                 let trig = if m >= 0 { c[am] } else { sn[am] };
                 let idx = ((n * n + n) as i64 + m) as usize;
                 out[idx] = (self.norm[n][am] * p[n][am] * trig) as f32;
+            }
+        }
+    }
+}
+
+impl ShFast {
+    /// `eval_trig` times `amp`, for a core that runs in order (the Android
+    /// port's Cortex-A55; used on aarch64): the same harmonics, each order m
+    /// up its degrees with the last two Legendre values in registers and the
+    /// gains written as they come, no table of them on the stack and no
+    /// division. (`eval_trig` took some 3900 cycles a row there: its
+    /// recurrence went through memory, each value waiting for the store
+    /// before it.) Equal to `eval_trig` to rounding.
+    pub fn eval_scaled(&self, x: f64, s: f64, ca: f64, sa: f64, amp: f64, out: &mut [f32; NCH]) {
+        let (mut c, mut sn) = (amp, 0.0f64);
+        let mut pmm = 1.0f64;
+        for m in 0..=ORDER {
+            if m > 0 {
+                // cos(m az) and sin(m az) by angle addition (times amp), P[m][m].
+                (c, sn) = (c * ca - sn * sa, sn * ca + c * sa);
+                pmm *= (2 * m - 1) as f64 * s;
+            }
+            let (mut p2, mut p1) = (0.0f64, pmm);
+            for n in m..=ORDER {
+                let p = if n == m {
+                    pmm
+                } else if n == m + 1 {
+                    x * (2 * m + 1) as f64 * pmm
+                } else {
+                    let (a, b) = self.rec[n][m];
+                    a * x * p1 - b * p2
+                };
+                (p2, p1) = (p1, p);
+                let g = self.norm[n][m] * p;
+                // ACN: n^2 + n + m, below NCH.
+                let at = n * n + n;
+                out[(at + m) & (NCH - 1)] = (g * c) as f32;
+                if m > 0 {
+                    out[(at - m) & (NCH - 1)] = (g * sn) as f32;
+                }
             }
         }
     }
@@ -370,6 +419,8 @@ pub struct Objects {
     ring_len: usize,
     /// `[object][ring_len]`; all rings share the write position.
     ring: Vec<f32>,
+    /// Objects this instance has (`with_count`): MAX_OBJECTS for the plugin.
+    count: usize,
     wpos: usize,
     // per object (SoA)
     commit: [f32; MAX_OBJECTS],
@@ -384,7 +435,14 @@ pub struct Objects {
     /// Current delay (samples, including `half`).
     delay: [f64; MAX_OBJECTS],
     /// Last direction (radians), kept when the object sits at the listener.
+    #[cfg(not(target_arch = "aarch64"))]
     dir: [(f64, f64); MAX_OBJECTS],
+    /// aarch64: the same direction as its elevation's sine and cosine and
+    /// its azimuth's cosine and sine, straight from the position: the
+    /// phone's Cortex-A55 spent as long in atan2, sin and cos per object and
+    /// tile as in the gains themselves.
+    #[cfg(target_arch = "aarch64")]
+    dir_t: [[f64; 4]; MAX_OBJECTS],
     /// SH gains at the end of the last tile (x gain x level).
     gains: Vec<[f32; NCH]>,
     /// Shelf states (transposed direct form II: 2 per shelf) and
@@ -414,6 +472,38 @@ pub struct Objects {
     /// How much of the distance effects (level, air) applied when the current
     /// delay glide began: the effects glide from there with the delay.
     dist_from: [f64; MAX_OBJECTS],
+    /// An object played in the last `encode` (the scene is not only what was added in).
+    busy: bool,
+    /// A turn at rest folded into the gains (`encode_turned`): `gains[k]`
+    /// and `new_gains[k]` with the turn's matrix applied, for the objects
+    /// whose `turned_ok` is set, for the turn whose serial is `turned_for`;
+    /// and whether this call's scene is written with them.
+    turned: Vec<[f32; NCH]>,
+    new_turned: Vec<[f32; NCH]>,
+    turned_ok: [bool; MAX_OBJECTS],
+    turned_for: u32,
+    folded: bool,
+    /// `gains[k]` are what a new evaluation would give: the object's ramp
+    /// and glide had ended when they were computed, and nothing was
+    /// committed since. Such an object costs no direction gains, and its
+    /// gains do not move within a tile.
+    settled: [bool; MAX_OBJECTS],
+    /// aarch64: the tile kernel's gains (`neon`), by channel and by the
+    /// active object's place in `active` (batches of `neon::BATCH`): the
+    /// gains at the tile's start and their change over it; and for which
+    /// active objects `k_g0` holds settled gains (a tile in which nothing
+    /// moved reuses them).
+    #[cfg(target_arch = "aarch64")]
+    k_g0: Vec<f32>,
+    #[cfg(target_arch = "aarch64")]
+    k_dg: Vec<f32>,
+    #[cfg(target_arch = "aarch64")]
+    k_act: [u8; MAX_OBJECTS],
+    #[cfg(target_arch = "aarch64")]
+    k_n: usize,
+    /// aarch64: the turn `k_g0` was laid out under (0: none).
+    #[cfg(target_arch = "aarch64")]
+    k_fold: u32,
     /// Direction gains computed (tests: only live objects pay for them).
     #[cfg(test)]
     sh_evals: u64,
@@ -423,6 +513,15 @@ impl Objects {
     /// `max_distance` (m) sizes the delay rings; `r_min` (m) is where the
     /// distance level starts to fall.
     pub fn new(rate: f64, max_distance: f64, r_min: f64) -> Objects {
+        Objects::with_count(MAX_OBJECTS, rate, max_distance, r_min)
+    }
+
+    /// `new` for the first `count` objects only (at most MAX_OBJECTS): the
+    /// delay rings, the memory that matters, are sized for them, and the
+    /// others are never read (a host with a fixed few objects: the Android
+    /// port's bed positions).
+    pub fn with_count(count: usize, rate: f64, max_distance: f64, r_min: f64) -> Objects {
+        let count = count.clamp(1, MAX_OBJECTS);
         let interp = Interp::shared(rate);
         let half = interp.half as f64;
         let max_delay = half + max_distance.max(0.0) / SPEED_OF_SOUND * rate;
@@ -437,12 +536,30 @@ impl Objects {
             ramp_ms: [0.0; MAX_OBJECTS],
             stale: [false; MAX_OBJECTS],
             dist_from: [0.0; MAX_OBJECTS],
+            busy: false,
+            turned: vec![[0.0; NCH]; count],
+            new_turned: vec![[0.0; NCH]; count],
+            turned_ok: [false; MAX_OBJECTS],
+            turned_for: 0,
+            folded: false,
+            settled: [false; MAX_OBJECTS],
+            #[cfg(target_arch = "aarch64")]
+            k_g0: vec![0.0; neon::gains_len(count)],
+            #[cfg(target_arch = "aarch64")]
+            k_dg: vec![0.0; neon::gains_len(count)],
+            #[cfg(target_arch = "aarch64")]
+            k_act: [0; MAX_OBJECTS],
+            #[cfg(target_arch = "aarch64")]
+            k_n: usize::MAX,
+            #[cfg(target_arch = "aarch64")]
+            k_fold: 0,
             #[cfg(test)]
             sh_evals: 0,
             r_min: r_min.max(1e-3),
             max_delay,
             ring_len,
-            ring: vec![0.0; MAX_OBJECTS * ring_len],
+            ring: vec![0.0; count * ring_len],
+            count,
             wpos: 0,
             commit: [0.0; MAX_OBJECTS],
             from: [still; MAX_OBJECTS],
@@ -454,7 +571,10 @@ impl Objects {
             glide_len: [1; MAX_OBJECTS],
             glide_done: [1; MAX_OBJECTS],
             delay: [half; MAX_OBJECTS],
+            #[cfg(not(target_arch = "aarch64"))]
             dir: [(0.0, 0.0); MAX_OBJECTS],
+            #[cfg(target_arch = "aarch64")]
+            dir_t: [[0.0, 1.0, 1.0, 0.0]; MAX_OBJECTS],
             gains: vec![[0.0; NCH]; MAX_OBJECTS],
             shelf_z: [[[0.0; 2]; 2]; MAX_OBJECTS],
             shelf_c: [[[1.0, 0.0, 0.0, 0.0, 0.0]; 2]; MAX_OBJECTS],
@@ -470,6 +590,11 @@ impl Objects {
         // The delay lines are megabytes: touched here, not in the first run().
         crate::engine::prefault(&mut o.ring);
         crate::engine::prefault(&mut o.rows);
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::engine::prefault(&mut o.k_g0);
+            crate::engine::prefault(&mut o.k_dg);
+        }
         o
     }
 
@@ -492,7 +617,18 @@ impl Objects {
     /// `object_min_distance` (m), as the latest design's settings say (the
     /// delay rings' `object_max_distance` stays the instance's).
     pub fn set_min_distance(&mut self, r_min: f64) {
-        self.r_min = r_min.max(1e-3);
+        let r_min = r_min.max(1e-3);
+        if r_min != self.r_min {
+            // The distance level follows it: every object's gains are due again.
+            self.settled = [false; MAX_OBJECTS];
+        }
+        self.r_min = r_min;
+    }
+
+    /// Whether an object played in the last `encode` (else the scene holds
+    /// only the channels added in, or silence).
+    pub fn busy(&self) -> bool {
+        self.busy
     }
 
     /// The constant latency the objects sink adds (samples).
@@ -522,12 +658,16 @@ impl Objects {
         }
     }
 
-    /// Reads the objects' controls (Commit first). Call at the start of a block.
+    /// Reads the objects' controls (Commit first) from control slots another
+    /// thread writes (the plugin's LADSPA control ports). Call at the start of
+    /// a block. Tearing guard: the writer stores Commit last, and its stores
+    /// become visible in order (x86-64: an assumption of this reader); a host
+    /// without that guarantee hands the values over itself (`commit_values`).
     ///
     /// # Safety
     /// `ctrl` holds MAX_OBJECTS x CONTROLS valid pointers.
     pub unsafe fn read_controls(&mut self, ctrl: &[*mut f32]) {
-        for k in 0..MAX_OBJECTS {
+        for k in 0..self.count {
             let c = &ctrl[k * CONTROLS..(k + 1) * CONTROLS];
             let commit = unsafe { ptr::read_volatile(c[6]) };
             // A Commit that is not finite never equals the last one: it counts as
@@ -547,61 +687,87 @@ impl Objects {
             if unsafe { ptr::read_volatile(c[6]) }.to_bits() != commit.to_bits() {
                 continue;
             }
-            self.commit[k] = commit;
-            let now = self.state(k);
-            // A Ramp or Distance that is not finite keeps the previous one, and
-            // is counted; Ramp stays within its port's bound (60 s).
-            let ramp_ms = if v.0[4].is_finite() {
-                v.0[4].clamp(0.0, RAMP_MAX_MS)
-            } else {
+            self.commit_values(k, commit, v.0);
+        }
+        self.commits_done();
+    }
+
+    /// Object k's new controls, taken: `v` = X, Y, Z (m), Gain, Ramp (ms),
+    /// Distance (on at 0.5 and above), and `commit`, the Commit value they came
+    /// with (`read_controls` takes a changed, finite Commit only). Values that
+    /// are not finite keep the previous ones and are counted.
+    pub fn commit_values(&mut self, k: usize, commit: f32, v: [f64; 6]) {
+        self.commit[k] = commit;
+        self.settled[k] = false;
+        let now = self.state(k);
+        // A Ramp or Distance that is not finite keeps the previous one, and
+        // is counted; Ramp stays within its port's bound (60 s).
+        let ramp_ms = if v[4].is_finite() {
+            v[4].clamp(0.0, RAMP_MAX_MS)
+        } else {
+            self.replaced += 1;
+            self.ramp_ms[k]
+        };
+        self.ramp_ms[k] = ramp_ms;
+        let ramp = ((ramp_ms * 1e-3 * self.rate) as usize).max(TILE);
+        // A position or gain that is not finite keeps the object's previous
+        // one; the finite ones apply (user, 2026-12-10).
+        let prev = self.to[k];
+        let mut next = Target { pos: [v[0], v[1], v[2]], gain: v[3] };
+        for (x, old) in next.pos.iter_mut().chain([&mut next.gain]).zip(prev.pos.iter().chain([&prev.gain])) {
+            if !x.is_finite() {
+                *x = *old;
                 self.replaced += 1;
-                self.ramp_ms[k]
-            };
-            self.ramp_ms[k] = ramp_ms;
-            let ramp = ((ramp_ms * 1e-3 * self.rate) as usize).max(TILE);
-            // A position or gain that is not finite keeps the object's previous
-            // one; the finite ones apply (user, 2026-12-10).
-            let prev = self.to[k];
-            let mut next = Target { pos: [v.0[0], v.0[1], v.0[2]], gain: v.0[3] };
-            for (x, old) in next.pos.iter_mut().chain([&mut next.gain]).zip(prev.pos.iter().chain([&prev.gain])) {
-                if !x.is_finite() {
-                    *x = *old;
-                    self.replaced += 1;
-                }
-            }
-            let on = if v.0[5].is_finite() {
-                v.0[5] >= 0.5
-            } else {
-                self.replaced += 1;
-                self.distance[k]
-            };
-            if self.fresh {
-                // The instance's first look at the ports: filter-graph keeps them
-                // across instances, so a resume finds the object where it was.
-                // It starts there: no ramp from the origin, no delay glide.
-                let r = next.pos.iter().map(|x| x * x).sum::<f64>().sqrt();
-                let d = if on { (self.interp.half as f64 + r / SPEED_OF_SOUND * self.rate).min(self.max_delay) } else { self.interp.half as f64 };
-                (self.from[k], self.to[k], self.ramp_len[k], self.ramp_done[k]) = (next, next, TILE, TILE);
-                (self.distance[k], self.delay[k], self.glide_from[k], self.glide_len[k], self.glide_done[k]) = (on, d, d, 1, 1);
-                self.dist_from[k] = if on { 1.0 } else { 0.0 };
-                continue;
-            }
-            self.from[k] = now;
-            self.to[k] = next;
-            self.ramp_len[k] = ramp;
-            self.ramp_done[k] = 0;
-            // A switch of Distance, or a move quicker than GLIDE_MIN_S with it on:
-            // the delay and the distance effects glide (no jump, and no delay
-            // change squeezed into one tile).
-            let glide_min = (GLIDE_MIN_S * self.rate) as usize;
-            if on != self.distance[k] || (on && ramp < glide_min) {
-                self.dist_from[k] = self.distance_weight(k);
-                self.distance[k] = on;
-                self.glide_from[k] = self.delay[k];
-                self.glide_len[k] = ramp.max(glide_min);
-                self.glide_done[k] = 0;
             }
         }
+        let on = if v[5].is_finite() {
+            v[5] >= 0.5
+        } else {
+            self.replaced += 1;
+            self.distance[k]
+        };
+        if self.fresh {
+            // The instance's first look at the ports: filter-graph keeps them
+            // across instances, so a resume finds the object where it was.
+            // It starts there: no ramp from the origin, no delay glide.
+            let r = next.pos.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let d = if on { (self.interp.half as f64 + r / SPEED_OF_SOUND * self.rate).min(self.max_delay) } else { self.interp.half as f64 };
+            (self.from[k], self.to[k], self.ramp_len[k], self.ramp_done[k]) = (next, next, TILE, TILE);
+            (self.distance[k], self.delay[k], self.glide_from[k], self.glide_len[k], self.glide_done[k]) = (on, d, d, 1, 1);
+            self.dist_from[k] = if on { 1.0 } else { 0.0 };
+            return;
+        }
+        self.from[k] = now;
+        self.to[k] = next;
+        self.ramp_len[k] = ramp;
+        self.ramp_done[k] = 0;
+        // A switch of Distance, or a move quicker than GLIDE_MIN_S with it on:
+        // the delay and the distance effects glide (no jump, and no delay
+        // change squeezed into one tile).
+        let glide_min = (GLIDE_MIN_S * self.rate) as usize;
+        if on != self.distance[k] || (on && ramp < glide_min) {
+            self.dist_from[k] = self.distance_weight(k);
+            self.distance[k] = on;
+            self.glide_from[k] = self.delay[k];
+            self.glide_len[k] = ramp.max(glide_min);
+            self.glide_done[k] = 0;
+        }
+    }
+
+    /// The Commit value object k took last.
+    pub fn last_commit(&self, k: usize) -> f32 {
+        self.commit[k]
+    }
+
+    /// One control value that was not taken because it was not finite (a
+    /// Commit), for `take_replaced`.
+    pub fn count_replaced(&mut self) {
+        self.replaced += 1;
+    }
+
+    /// After the controls were read for a block: the instance's first look at
+    /// them (`fresh`, which starts every object where its controls put it) is over.
+    pub fn commits_done(&mut self) {
         self.fresh = false;
     }
 
@@ -611,6 +777,44 @@ impl Objects {
     /// # Safety
     /// `ins[k]` valid for `n` samples, `scene[c]` for `n` samples, n <= ring length.
     pub unsafe fn encode(&mut self, ins: &[*const f32], scene: &[*mut f32], n: usize) {
+        unsafe { self.encode_plus(ins, scene, &[], n) }
+    }
+
+    /// `encode`, with `plus[c]` (ACN/SN3D channels, at most NCH; a host's own
+    /// scene) added into scene channel c as it is written: no second pass
+    /// over the scene.
+    ///
+    /// # Safety
+    /// As `encode`; every `plus[c]` valid for `n` samples.
+    pub unsafe fn encode_plus(&mut self, ins: &[*const f32], scene: &[*mut f32], plus: &[*const f32], n: usize) {
+        unsafe { self.encode_turned(ins, scene, plus, None, n) };
+    }
+
+    /// `encode_plus` for a host that turns the whole scene by `turn` after
+    /// it (`render::Instance::scene_turn_mut`). Returns whether the scene
+    /// is written turned already: with the turn at rest (the same matrix
+    /// throughout the call, not the identity), nothing added in and no
+    /// object in motion, the matrix goes into each playing object's gains,
+    /// once (680 products an object), and the scene needs no rotation (680
+    /// products a sample). Else the scene is written as `encode_plus`
+    /// writes it and the host turns it.
+    ///
+    /// # Safety
+    /// As `encode_plus`.
+    pub unsafe fn encode_turned(&mut self, ins: &[*const f32], scene: &[*mut f32], plus: &[*const f32], turn: Option<&crate::rotation::Turn>, n: usize) -> bool {
+        let plus = &plus[..plus.len().min(NCH)];
+        self.busy = false;
+        let fold = turn.filter(|t| {
+            t.still() && plus.is_empty() && (0..self.count).all(|k| self.ramp_done[k] >= self.ramp_len[k] && self.glide_done[k] >= self.glide_len[k])
+        });
+        self.folded = fold.is_some();
+        if let Some(t) = fold
+            && self.turned_for != t.serial()
+        {
+            // Another turn than the turned gains were computed for.
+            self.turned_ok = [false; MAX_OBJECTS];
+            self.turned_for = t.serial();
+        }
         let half = self.interp.half as f64;
         let mask = self.ring_len - 1;
         // A tile with samples that are not finite, cleaned (the rare path).
@@ -620,7 +824,11 @@ impl Objects {
             let len = TILE.min(n - t0);
             // Phase A, per object: ring, state, gains, delayed and filtered tile.
             let mut n_act = 0;
-            for k in 0..MAX_OBJECTS.min(ins.len()) {
+            // An active object's gains were computed anew for this tile.
+            let mut moved = false;
+            // Objects whose turned gains were computed in this tile.
+            let mut turned_now = 0u64;
+            for k in 0..self.count.min(ins.len()) {
                 let raw = unsafe { std::slice::from_raw_parts(ins[k].add(t0), len) };
                 // The whole tile (a sample that is not finite may follow a busy
                 // one); such samples go into the delay ring as 0 (user, 2026-12-10).
@@ -667,26 +875,62 @@ impl Objects {
                     self.stale[k] = true;
                     continue;
                 }
-                if r > 1e-6 {
-                    self.dir[k] = ((-x).atan2(-z), y.atan2(x.hypot(z)));
-                }
-                let level = 1.0 + (if r > self.r_min { self.r_min / r } else { 1.0 } - 1.0) * w;
-                let mut sh = [0.0f32; NCH];
-                self.sh.eval(self.dir[k].0, self.dir[k].1, &mut sh);
-                #[cfg(test)]
-                {
-                    self.sh_evals += 1;
-                }
-                let amp = (st.gain * level) as f32;
-                for v in sh.iter_mut() {
-                    *v *= amp;
-                }
-                if self.stale[k] {
-                    // The first tile after skipped ones: nothing to ramp from.
-                    self.gains[k] = sh;
+                if self.settled[k] {
+                    // Nothing moved since `gains[k]` were computed (and
+                    // `new_gains[k]` equal them): the same values again,
+                    // also after tiles skipped in silence.
                     self.stale[k] = false;
+                } else {
+                    let level = 1.0 + (if r > self.r_min { self.r_min / r } else { 1.0 } - 1.0) * w;
+                    let mut sh = [0.0f32; NCH];
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        if r > 1e-6 {
+                            self.dir[k] = ((-x).atan2(-z), y.atan2(x.hypot(z)));
+                        }
+                        self.sh.eval(self.dir[k].0, self.dir[k].1, &mut sh);
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        if r > 1e-6 {
+                            // Azimuth atan2(-x, -z), elevation atan2(y, hypot(x, z)): their sines and cosines.
+                            let rho = (x * x + z * z).sqrt();
+                            let (ca, sa) = if rho > 1e-12 * r { (-z / rho, -x / rho) } else { (1.0, 0.0) };
+                            self.dir_t[k] = [y / r, rho / r, ca, sa];
+                        }
+                        let [se, ce, ca, sa] = self.dir_t[k];
+                        self.sh.eval_scaled(se, ce, ca, sa, st.gain * level, &mut sh);
+                    }
+                    #[cfg(test)]
+                    {
+                        self.sh_evals += 1;
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let amp = (st.gain * level) as f32;
+                        for v in sh.iter_mut() {
+                            *v *= amp;
+                        }
+                    }
+                    if self.stale[k] {
+                        // The first tile after skipped ones: nothing to ramp from.
+                        self.gains[k] = sh;
+                        self.stale[k] = false;
+                    }
+                    self.new_gains[k] = sh;
+                    self.turned_ok[k] = false;
+                    moved = true;
+                    // These are the gains from here on once the ramp and the glide are over.
+                    self.settled[k] = self.ramp_done[k] >= self.ramp_len[k] && self.glide_done[k] >= self.glide_len[k];
                 }
-                self.new_gains[k] = sh;
+                if let Some(t) = fold
+                    && !self.turned_ok[k]
+                {
+                    t.apply(&self.gains[k], &mut self.turned[k]);
+                    t.apply(&self.new_gains[k], &mut self.new_turned[k]);
+                    self.turned_ok[k] = true;
+                    turned_now |= 1 << k;
+                }
                 // Delayed read (fractional, Doppler when the delay moves).
                 let ring = &self.ring[k * self.ring_len..(k + 1) * self.ring_len];
                 let row = &mut self.rows[k * TILE..k * TILE + len];
@@ -760,13 +1004,25 @@ impl Objects {
             for (i, r) in self.ramp.iter_mut().enumerate().take(len) {
                 *r = (i + 1) as f32 / len as f32;
             }
-            for (c, &sp) in scene.iter().enumerate().take(NCH) {
+            self.busy |= n_act > 0;
+            #[cfg(target_arch = "aarch64")]
+            let whole = len == TILE && scene.len() >= NCH;
+            #[cfg(not(target_arch = "aarch64"))]
+            let whole = false;
+            let _ = moved;
+            #[cfg(target_arch = "aarch64")]
+            if whole {
+                unsafe { self.tile_neon(scene, plus, t0, n_act, moved) };
+            }
+            // The gains at the tile's start and end: turned ones when the turn is folded in.
+            let (ga, gb) = if self.folded { (&self.turned, &self.new_turned) } else { (&self.gains, &self.new_gains) };
+            for (c, &sp) in scene.iter().enumerate().take(if whole { 0 } else { NCH }) {
                 let out = unsafe { std::slice::from_raw_parts_mut(sp.add(t0), len) };
                 if len == TILE {
                     let mut acc = [0f32; TILE];
                     for &k in &self.active[..n_act] {
                         let k = k as usize;
-                        let (g0, g1) = (self.gains[k][c], self.new_gains[k][c]);
+                        let (g0, g1) = (ga[k][c], gb[k][c]);
                         if g0 == 0.0 && g1 == 0.0 {
                             continue;
                         }
@@ -781,20 +1037,225 @@ impl Objects {
                     out.iter_mut().for_each(|v| *v = 0.0);
                     for &k in &self.active[..n_act] {
                         let k = k as usize;
-                        let (g0, dg) = (self.gains[k][c], self.new_gains[k][c] - self.gains[k][c]);
+                        let (g0, dg) = (ga[k][c], gb[k][c] - ga[k][c]);
                         for ((o, &y), &r) in out.iter_mut().zip(&self.rows[k * TILE..k * TILE + len]).zip(&self.ramp[..len]) {
                             *o += y * (g0 + dg * r);
                         }
+                    }
+                }
+                if let Some(&p) = plus.get(c) {
+                    for (o, &a) in out.iter_mut().zip(unsafe { std::slice::from_raw_parts(p.add(t0), len) }) {
+                        *o += a;
                     }
                 }
             }
             for &k in &self.active[..n_act] {
                 self.gains[k as usize] = self.new_gains[k as usize];
             }
+            while turned_now != 0 {
+                let k = turned_now.trailing_zeros() as usize;
+                turned_now &= turned_now - 1;
+                self.turned[k] = self.new_turned[k];
+            }
             self.wpos = (self.wpos + len) & mask;
             t0 += len;
         }
+        self.folded
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Objects {
+    /// Phase B of a whole tile on aarch64 (`neon`): the kernel's gains are
+    /// laid out by channel, then the kernel runs per batch of active objects.
+    ///
+    /// # Safety
+    /// `scene` holds NCH pointers valid for TILE samples from `t0`, as every `plus[c]`.
+    unsafe fn tile_neon(&mut self, scene: &[*mut f32], plus: &[*const f32], t0: usize, n_act: usize, moved: bool) {
+        use neon::BATCH;
+        let act = &self.active[..n_act];
+        let (ga, gb) = if self.folded { (&self.turned, &self.new_turned) } else { (&self.gains, &self.new_gains) };
+        let fold = if self.folded { self.turned_for } else { 0 };
+        // Nothing moved, the same objects and the same turn as the gains were laid out for: as they are.
+        if moved || self.k_n != n_act || self.k_act[..n_act] != *act || self.k_fold != fold {
+            for (b, batch) in act.chunks(BATCH).enumerate() {
+                let base = b * NCH * BATCH;
+                for (a, four) in batch.chunks(4).enumerate() {
+                    // Up to four objects' rows; a missing one reads the first again and counts nothing.
+                    let row = |j: usize, t: &[[f32; NCH]]| t[four[j.min(four.len() - 1)] as usize].as_ptr();
+                    let g: [*const f32; 4] = std::array::from_fn(|j| row(j, ga));
+                    let ng: [*const f32; 4] = std::array::from_fn(|j| row(j, gb));
+                    unsafe { neon::turn_gains(g, ng, four.len(), self.k_g0.as_mut_ptr().add(base + 4 * a), self.k_dg.as_mut_ptr().add(base + 4 * a)) };
+                }
+            }
+            self.k_act[..n_act].copy_from_slice(act);
+            // After a tile with moving gains the start gains are stale.
+            self.k_n = if moved { usize::MAX } else { n_act };
+            self.k_fold = fold;
+        }
+        let mut pp = [ptr::null::<f32>(); NCH];
+        for (q, &p) in pp.iter_mut().zip(plus) {
+            *q = unsafe { p.add(t0) };
+        }
+        if n_act == 0 {
+            for (c, &sp) in scene.iter().enumerate().take(NCH) {
+                unsafe {
+                    if c < plus.len() {
+                        ptr::copy_nonoverlapping(pp[c], sp.add(t0), TILE);
+                    } else {
+                        ptr::write_bytes(sp.add(t0), 0, TILE);
+                    }
+                }
+            }
+            return;
+        }
+        for (b, batch) in act.chunks(BATCH).enumerate() {
+            let mut rows = [ptr::null::<f32>(); BATCH];
+            for (r, &k) in rows.iter_mut().zip(batch) {
+                *r = unsafe { self.rows.as_ptr().add(k as usize * TILE) };
+            }
+            // The first batch stores (and takes `plus` along), later ones add.
+            let f = neon::KERNEL[moved as usize][if b > 0 { 1 } else if plus.is_empty() { 0 } else { 2 }][batch.len().div_ceil(4) - 1];
+            let base = b * NCH * BATCH;
+            unsafe { f(&rows[..batch.len()], self.k_g0.as_ptr().add(base), self.k_dg.as_ptr().add(base), &self.ramp, scene, t0, &pp[..plus.len()]) };
+        }
+    }
+}
+
+/// The scene's tile kernel for aarch64 (the Android port), written for the
+/// phone's Cortex-A55: it runs in order and loads 8 bytes a cycle, so what
+/// costs is every byte loaded, not the arithmetic. Four samples at a time,
+/// every active object's four samples are loaded once and stay in registers
+/// for all 64 channels; a channel loads its gains four at a time and
+/// multiplies by element (one 128-bit load per 16 multiply-adds, where the
+/// portable loop loads the object's samples again for every channel). Gains
+/// that move across the tile take a second sum, `out = sum g0 x + ramp sum
+/// dg x`, instead of a gain per sample. Multiply-adds go to independent
+/// chains (the core waits 4 cycles for the sum it adds onto). Measured on
+/// the phone at 192 kHz, 24 objects, 768 samples: 0.36 ms with gains at
+/// rest, 0.57 ms moving, against 2.1 ms for the portable loop.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use std::arch::aarch64::*;
+
+    use crate::kernel::TILE;
+    use crate::sh::NCH;
+
+    /// Objects whose samples are in registers at once (24 of the 32, the
+    /// rest for the sums and the gains).
+    pub const BATCH: usize = 24;
+
+    /// Channels of a tile done together (`mix`).
+    const CHANNELS: usize = 16;
+
+    /// Floats of a gain table for `count` objects: `[batch][NCH][BATCH]`.
+    pub fn gains_len(count: usize) -> usize {
+        count.div_ceil(BATCH) * NCH * BATCH
+    }
+
+    pub type Kernel = unsafe fn(&[*const f32], *const f32, *const f32, &[f32; TILE], &[*mut f32], usize, &[*const f32]);
+
+    /// Four objects' gain rows (`g`: at the tile's start, `ng`: at its end,
+    /// NCH each) into the kernel's tables: `g0[c][0..4]` and `dg[c][0..4]`
+    /// for every channel c (`BATCH` floats apart), turned from rows to
+    /// columns four channels at a time in registers. Only the first `n`
+    /// objects count: the others' slots are zero.
+    ///
+    /// # Safety
+    /// Every row holds NCH floats; `g0` / `dg` hold `(NCH - 1) BATCH + 4`.
+    pub unsafe fn turn_gains(g: [*const f32; 4], ng: [*const f32; 4], n: usize, g0: *mut f32, dg: *mut f32) {
+        unsafe {
+            let z = vdupq_n_f32(0.0);
+            for c in (0..NCH).step_by(4) {
+                let a: [float32x4_t; 4] = std::array::from_fn(|j| if j < n { vld1q_f32(g[j].add(c)) } else { z });
+                let d: [float32x4_t; 4] = std::array::from_fn(|j| if j < n { vsubq_f32(vld1q_f32(ng[j].add(c)), a[j]) } else { z });
+                for (v, out) in [(a, g0), (d, dg)] {
+                    let (p, q) = (vtrn1q_f32(v[0], v[1]), vtrn2q_f32(v[0], v[1]));
+                    let (r, s) = (vtrn1q_f32(v[2], v[3]), vtrn2q_f32(v[2], v[3]));
+                    vst1q_f32(out.add(c * BATCH), vcombine_f32(vget_low_f32(p), vget_low_f32(r)));
+                    vst1q_f32(out.add((c + 1) * BATCH), vcombine_f32(vget_low_f32(q), vget_low_f32(s)));
+                    vst1q_f32(out.add((c + 2) * BATCH), vcombine_f32(vget_high_f32(p), vget_high_f32(r)));
+                    vst1q_f32(out.add((c + 3) * BATCH), vcombine_f32(vget_high_f32(q), vget_high_f32(s)));
+                }
+            }
+        }
+    }
+
+    /// One tile of every channel from one batch of objects: `rows[a]` (TILE
+    /// samples each), gains `g0[c][a]` and their change over the tile
+    /// `dg[c][a]` (`[NCH][BATCH]`, the slots up to 4 NV readable).
+    /// RAMPED: `dg` counts. OUT: 0 stored, 1 added to what `outs` hold (a
+    /// later batch), 2 stored with `plus[c]` (TILE samples each) added to the
+    /// channels that have one.
+    #[inline(always)]
+    unsafe fn mix<const NV: usize, const RAMPED: bool, const OUT: u8>(rows: &[*const f32], g0: *const f32, dg: *const f32, ramp: &[f32; TILE], outs: &[*mut f32], oo: usize, plus: &[*const f32]) {
+        unsafe {
+            let z = vdupq_n_f32(0.0);
+            // CHANNELS channels at a time through the tile: their gains,
+            // outputs and `plus` (17 KB with the rows) stay in the
+            // first-level cache (all 64 at once are 50 KB: every group of
+            // four samples then fetched its lines again).
+            for (cb, q) in (0..NCH / CHANNELS).flat_map(|cb| (0..TILE / 4).map(move |q| (cb * CHANNELS, q))) {
+                let mut x = [z; BATCH];
+                for (a, &p) in rows.iter().enumerate().take(4 * NV) {
+                    x[a] = vld1q_f32(p.add(4 * q));
+                }
+                let r = vld1q_f32(ramp.as_ptr().add(4 * q));
+                for c in cb..cb + CHANNELS {
+                    let gp = g0.add(c * BATCH);
+                    let o = outs[c].add(oo + 4 * q);
+                    let mut y = if RAMPED {
+                        let dp = dg.add(c * BATCH);
+                        let (mut a0, mut a1, mut b0, mut b1) = (z, z, z, z);
+                        for v in 0..NV {
+                            let g = vld1q_f32(gp.add(4 * v));
+                            let d = vld1q_f32(dp.add(4 * v));
+                            a0 = vfmaq_laneq_f32::<0>(a0, x[4 * v], g);
+                            b0 = vfmaq_laneq_f32::<0>(b0, x[4 * v], d);
+                            a1 = vfmaq_laneq_f32::<1>(a1, x[4 * v + 1], g);
+                            b1 = vfmaq_laneq_f32::<1>(b1, x[4 * v + 1], d);
+                            a0 = vfmaq_laneq_f32::<2>(a0, x[4 * v + 2], g);
+                            b0 = vfmaq_laneq_f32::<2>(b0, x[4 * v + 2], d);
+                            a1 = vfmaq_laneq_f32::<3>(a1, x[4 * v + 3], g);
+                            b1 = vfmaq_laneq_f32::<3>(b1, x[4 * v + 3], d);
+                        }
+                        vfmaq_f32(vaddq_f32(a0, a1), vaddq_f32(b0, b1), r)
+                    } else {
+                        let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+                        for v in 0..NV {
+                            let g = vld1q_f32(gp.add(4 * v));
+                            a0 = vfmaq_laneq_f32::<0>(a0, x[4 * v], g);
+                            a1 = vfmaq_laneq_f32::<1>(a1, x[4 * v + 1], g);
+                            a2 = vfmaq_laneq_f32::<2>(a2, x[4 * v + 2], g);
+                            a3 = vfmaq_laneq_f32::<3>(a3, x[4 * v + 3], g);
+                        }
+                        vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3))
+                    };
+                    if OUT == 1 {
+                        y = vaddq_f32(y, vld1q_f32(o));
+                    } else if OUT == 2 && c < plus.len() {
+                        y = vaddq_f32(y, vld1q_f32(plus[c].add(4 * q)));
+                    }
+                    vst1q_f32(o, y);
+                }
+            }
+        }
+    }
+
+    unsafe fn k<const NV: usize, const RAMPED: bool, const OUT: u8>(rows: &[*const f32], g0: *const f32, dg: *const f32, ramp: &[f32; TILE], outs: &[*mut f32], oo: usize, plus: &[*const f32]) {
+        unsafe { mix::<NV, RAMPED, OUT>(rows, g0, dg, ramp, outs, oo, plus) }
+    }
+
+    macro_rules! by_count {
+        ($r:literal, $o:literal) => {
+            [k::<1, $r, $o>, k::<2, $r, $o>, k::<3, $r, $o>, k::<4, $r, $o>, k::<5, $r, $o>, k::<6, $r, $o>]
+        };
+    }
+
+    /// `[gains move][OUT][gain vectors - 1]`: precompiled, as the fused
+    /// passes' variants are.
+    pub static KERNEL: [[[Kernel; 6]; 3]; 2] =
+        [[by_count!(false, 0), by_count!(false, 1), by_count!(false, 2)], [by_count!(true, 0), by_count!(true, 1), by_count!(true, 2)]];
 }
 
 /// Six control values read in one go.
@@ -827,6 +1288,27 @@ mod tests {
             }
         }
         assert!(worst < 1e-6, "{worst}");
+    }
+
+    #[test]
+    fn sh_from_sines_and_cosines_matches_the_angles() {
+        let f = ShFast::new();
+        let (mut a, mut b) = ([0f32; NCH], [0f32; NCH]);
+        for &(x, y, z) in &[(0.3f64, 0.2f64, -1.0f64), (-2.0, 0.0, 0.5), (0.0, 1.0, 0.0), (0.0, -3.0, 1e-9), (1e-3, 2e-3, -3e-3)] {
+            let r = (x * x + y * y + z * z).sqrt();
+            f.eval((-x).atan2(-z), y.atan2(x.hypot(z)), &mut a);
+            let rho = (x * x + z * z).sqrt();
+            let (ca, sa) = if rho > 1e-12 * r { (-z / rho, -x / rho) } else { (1.0, 0.0) };
+            f.eval_trig(y / r, rho / r, ca, sa, &mut b);
+            for c in 0..NCH {
+                assert!((a[c] - b[c]).abs() < 2e-6, "({x}, {y}, {z}) channel {c}: {} vs {}", a[c], b[c]);
+            }
+            // The rolling form, scaled: the same row times the gain.
+            f.eval_scaled(y / r, rho / r, ca, sa, 0.7, &mut b);
+            for c in 0..NCH {
+                assert!((0.7 * a[c] - b[c]).abs() < 2e-6, "scaled, ({x}, {y}, {z}) channel {c}: {} vs {}", 0.7 * a[c], b[c]);
+            }
+        }
     }
 
     /// The plan: error <= -90 dB below 20 kHz at every rate, for any fraction.
@@ -976,18 +1458,218 @@ mod tests {
     }
 
     #[test]
-    fn silent_objects_cost_no_direction_gains() {
-        // 4 busy objects and 60 silent ones: per tile only the busy ones get
-        // their SH row computed.
+    fn silent_and_still_objects_cost_no_direction_gains() {
+        // 4 busy objects and 60 silent ones: per tile only busy ones that
+        // move get their SH row computed.
         let mut o = Objects::new(48000.0, 10.0, 1.0);
         let mut ctrl = vec![0f32; MAX_OBJECTS * CONTROLS];
         for k in 0..MAX_OBJECTS {
             ctrl[k * CONTROLS..(k + 1) * CONTROLS].copy_from_slice(&[(k as f32) - 30.0, 1.0, -2.0, 1.0, 0.0, 0.0, 1.0]);
         }
-        drive(&mut o, &mut ctrl, 4, |k, i| if k < 4 { ((i % 7) as f32 - 3.0) * 0.01 } else { 0.0 });
+        let busy = |k: usize, i: usize| if k < 4 { ((i % 7) as f32 - 3.0) * 0.01 } else { 0.0 };
+        drive(&mut o, &mut ctrl, 4, busy);
         let before = o.sh_evals;
-        drive(&mut o, &mut ctrl, 4, |k, i| if k < 4 { ((i % 7) as f32 - 3.0) * 0.01 } else { 0.0 });
-        assert_eq!(o.sh_evals - before, 4 * 4 * (1024 / TILE as u64), "SH rows computed in 4 calls");
+        drive(&mut o, &mut ctrl, 4, busy);
+        assert_eq!(o.sh_evals - before, 0, "objects at rest: no SH rows in 4 calls");
+        // Objects 0 and 1 move for 4 calls (a 4096-sample ramp): theirs alone, every tile.
+        for k in 0..2 {
+            ctrl[k * CONTROLS] += 1.0;
+            ctrl[k * CONTROLS + 4] = 4096.0 * 1000.0 / 48000.0;
+            ctrl[k * CONTROLS + 6] += 1.0;
+        }
+        let before = o.sh_evals;
+        drive(&mut o, &mut ctrl, 4, busy);
+        assert_eq!(o.sh_evals - before, 2 * 4 * (1024 / TILE as u64), "SH rows of the moving objects in 4 calls");
+        let before = o.sh_evals;
+        drive(&mut o, &mut ctrl, 4, busy);
+        assert_eq!(o.sh_evals - before, 0, "at rest again");
+    }
+
+    /// Whole tiles (aarch64: the tile kernel) against the sum they stand
+    /// for, computed here in double precision from the encoder's own rows
+    /// and gains: objects at rest, objects moving, more objects than one
+    /// batch of the kernel holds, and channels added in (`encode_plus`).
+    #[test]
+    fn a_whole_tile_is_the_sum_of_the_objects_rows_times_their_gains() {
+        for (n_obj, plus_n) in [(3usize, 0usize), (11, 0), (24, 64), (40, 9)] {
+            let mut o = Objects::new(48000.0, 10.0, 1.0);
+            let place = |o: &mut Objects, commit: f32, shift: f64, ramp_ms: f64| {
+                for k in 0..n_obj {
+                    let a = 0.3 * k as f64 + shift;
+                    o.commit_values(k, commit, [2.0 * a.sin(), 0.4 * (k % 5) as f64 - 0.8, -2.0 * a.cos(), 0.4 + 0.02 * k as f64, ramp_ms, 0.0]);
+                }
+                o.commits_done();
+            };
+            place(&mut o, 1.0, 0.0, 0.0);
+            let mut seed = 77u32;
+            let mut noise = |v: &mut [f32]| {
+                for s in v.iter_mut() {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *s = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.5;
+                }
+            };
+            let mut x = vec![vec![0.0f32; TILE]; n_obj];
+            let mut plus = vec![vec![0.0f32; TILE]; plus_n];
+            let mut scene = vec![vec![0.0f32; TILE]; NCH];
+            for tile in 0..40 {
+                x.iter_mut().for_each(|c| noise(c));
+                plus.iter_mut().for_each(|c| noise(c));
+                if tile == 20 {
+                    // Every object moves for the next 12 tiles.
+                    place(&mut o, 2.0, 0.4, 12.0 * TILE as f64 * 1000.0 / 48000.0);
+                }
+                let before = o.gains.clone();
+                let ins: Vec<*const f32> = x.iter().map(|v| v.as_ptr()).collect();
+                let sc: Vec<*mut f32> = scene.iter_mut().map(|v| v.as_mut_ptr()).collect();
+                let pl: Vec<*const f32> = plus.iter().map(|v| v.as_ptr()).collect();
+                unsafe { o.encode_plus(&ins, &sc, &pl, TILE) };
+                // After the tile `gains` are its end gains; `rows` its delayed inputs.
+                let moving = (0..n_obj).any(|k| before[k] != o.gains[k]);
+                // A new encoder's first tile fades in from gains of zero.
+                assert_eq!(moving, tile == 0 || (20..32).contains(&tile), "tile {tile}: the gains move at the start and during the ramp only");
+                for c in 0..NCH {
+                    for t in 0..TILE {
+                        let r = (t + 1) as f64 / TILE as f64;
+                        let mut want = plus.get(c).map_or(0.0, |p| p[t] as f64);
+                        for k in 0..n_obj {
+                            let g0 = before[k][c] as f64;
+                            want += o.rows[k * TILE + t] as f64 * (g0 + (o.gains[k][c] as f64 - g0) * r);
+                        }
+                        let got = scene[c][t] as f64;
+                        assert!((got - want).abs() < 2e-6 * (1.0 + want.abs()), "{n_obj} objects, tile {tile}, channel {c}, sample {t}: {got} vs {want}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A turn at rest is folded into the gains: the scene comes out as the
+    /// unturned scene rotated, whole tiles and partial ones; with channels
+    /// added in, a turn that moves or an object in motion it is not folded.
+    #[test]
+    fn a_turn_at_rest_is_folded_into_the_gains() {
+        use crate::rotation::{self, COEFFS, Turn};
+        let (mut m0, mut m1) = ([0.0; COEFFS], [0.0; COEFFS]);
+        rotation::matrix(&rotation::from_vector([0.3, -0.5, 0.8]), &mut m0);
+        rotation::matrix(&rotation::from_vector([0.35, -0.5, 0.7]), &mut m1);
+        let mut turn = Turn::new();
+        turn.set(&m0, &m0);
+        let n_obj = 7;
+        let mk = || Objects::new(48000.0, 10.0, 1.0);
+        let (mut a, mut b) = (mk(), mk());
+        let place = |o: &mut Objects, commit: f32, shift: f64, ramp_ms: f64| {
+            for k in 0..n_obj {
+                let az = 0.9 * k as f64 + shift;
+                o.commit_values(k, commit, [2.0 * az.sin(), 0.3 * k as f64 - 0.9, -2.0 * az.cos(), 0.6, ramp_ms, 0.0]);
+            }
+            o.commits_done();
+        };
+        place(&mut a, 1.0, 0.0, 0.0);
+        place(&mut b, 1.0, 0.0, 0.0);
+        const N: usize = 1024;
+        let mut seed = 5u32;
+        let mut x = vec![vec![0.0f32; N]; n_obj];
+        let mut extra = vec![0.0f32; N];
+        let (mut ya, mut yb) = (vec![0.0f32; NCH * N], vec![0.0f32; NCH * N]);
+        // (call length, channels added in, the turn moves, a commit with a ramp before it, folded)
+        let calls = [
+            (1024usize, false, false, false, true),
+            (700, false, false, false, true),
+            (64, true, false, false, false),
+            (1000, false, false, false, true),
+            (512, false, true, false, false),
+            (300, false, false, false, true),
+            (640, false, false, true, false),
+            (640, false, false, false, false),
+            (640, false, false, false, true),
+        ];
+        for (call, &(n, added, moves, commit, want)) in calls.iter().enumerate() {
+            for c in x.iter_mut().chain([&mut extra]) {
+                for v in c.iter_mut() {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *v = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.5;
+                }
+            }
+            if commit {
+                // A ramp of 1000 samples: in motion through this call and the next.
+                place(&mut a, 2.0, 0.2, 1000.0 * 1000.0 / 48000.0);
+                place(&mut b, 2.0, 0.2, 1000.0 * 1000.0 / 48000.0);
+            }
+            if moves {
+                turn.set(&m0, &m1);
+            } else if call > 0 && calls[call - 1].2 {
+                turn.set(&m1, &m1);
+            }
+            let ins: Vec<*const f32> = x.iter().map(|v| v.as_ptr()).collect();
+            let plus: Vec<*const f32> = if added { vec![extra.as_ptr()] } else { Vec::new() };
+            let (sa, sb): (Vec<*mut f32>, Vec<*mut f32>) = ((0..NCH).map(|c| ya[c * N..].as_mut_ptr()).collect(), (0..NCH).map(|c| yb[c * N..].as_mut_ptr()).collect());
+            let folded = unsafe { a.encode_turned(&ins, &sa, &plus, Some(&turn), n) };
+            assert_eq!(folded, want, "call {call}");
+            if !folded {
+                rotation::rotate_scene(&turn, 7, &mut ya, N, n);
+            }
+            // The reference: never folded, always rotated.
+            unsafe { b.encode_plus(&ins, &sb, &plus, n) };
+            rotation::rotate_scene(&turn, 7, &mut yb, N, n);
+            for c in 0..NCH {
+                for t in 0..n {
+                    let (p, q) = (ya[c * N + t], yb[c * N + t]);
+                    assert!((p - q).abs() <= 3e-6 * (1.0 + q.abs()), "call {call}, channel {c}, sample {t}: {p} vs {q}");
+                }
+            }
+        }
+    }
+
+    /// An object at rest renders as it did when its gains were computed
+    /// every tile (bit for bit): a second encoder is committed anew before
+    /// every call, with a ramp of one tile to where it already is.
+    #[test]
+    fn settled_objects_render_what_evaluated_ones_do() {
+        let mk = || Objects::new(48000.0, 10.0, 1.0);
+        let (mut a, mut b) = (mk(), mk());
+        let place = |o: &mut Objects, commit: f32| {
+            for k in 0..6 {
+                o.commit_values(k, commit, [k as f64 - 2.5, 0.3 * k as f64, -1.0 - k as f64, 0.5 + 0.1 * k as f64, 0.0, (k % 2) as f64]);
+            }
+            o.commits_done();
+        };
+        place(&mut a, 1.0);
+        place(&mut b, 1.0);
+        let mut seed = 9u32;
+        let mut x = vec![vec![0.0f32; 1024]; 6];
+        let (mut ya, mut yb) = (vec![vec![0.0f32; 1024]; NCH], vec![vec![0.0f32; 1024]; NCH]);
+        for call in 0..12 {
+            for c in x.iter_mut() {
+                for v in c.iter_mut() {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *v = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.5;
+                }
+            }
+            let n = [1024, 700, 64, 1000][call % 4];
+            if call >= 4 {
+                place(&mut b, 2.0 + call as f32);
+            }
+            let ins: Vec<*const f32> = x.iter().map(|v| v.as_ptr()).collect();
+            let (sa, sb): (Vec<*mut f32>, Vec<*mut f32>) = (ya.iter_mut().map(|v| v.as_mut_ptr()).collect(), yb.iter_mut().map(|v| v.as_mut_ptr()).collect());
+            unsafe {
+                a.encode(&ins, &sa, n);
+                b.encode(&ins, &sb, n);
+            }
+            if call >= 6 {
+                for c in 0..NCH {
+                    for t in 0..n {
+                        // The tile kernel of aarch64 sums in another order with moving gains.
+                        let (p, q) = (ya[c][t], yb[c][t]);
+                        if cfg!(target_arch = "aarch64") {
+                            assert!((p - q).abs() <= 1e-6 * (1.0 + p.abs()), "call {call}, channel {c}, sample {t}: {p} vs {q}");
+                        } else {
+                            assert_eq!(p.to_bits(), q.to_bits(), "call {call}, channel {c}, sample {t}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(a.sh_evals < b.sh_evals / 4, "the settled encoder computes few SH rows: {} vs {}", a.sh_evals, b.sh_evals);
     }
 
     /// |H| of a biquad (b0, b1, b2, a1, a2) at `f` Hz.

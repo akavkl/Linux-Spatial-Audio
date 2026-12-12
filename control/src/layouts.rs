@@ -21,7 +21,7 @@ pub fn mirrored(left: (f64, f64), right: (f64, f64)) -> bool {
 mod tests {
     use super::*;
 
-    const VIRT_RS: &str = include_str!("../../matrix-plugin/src/virt.rs");
+    const VIRT_RS: &str = include_str!("../../core/src/virt.rs");
 
     #[test]
     fn copies_match_virt_rs() {

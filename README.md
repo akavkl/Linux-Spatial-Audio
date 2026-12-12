@@ -113,7 +113,8 @@ Once the Master is gone, WirePlumber picks another default output. Your settings
 | Path | What it is |
 | --- | --- |
 | `generate.py` | Builds and installs everything; the reference maths. Its docstring is the source of truth for what it builds and installs. `--check` runs the maths' self-test, `--build` builds without installing. |
-| `matrix-plugin/` | The LADSPA plugin (Rust; its only dependency is realfft, which brings rustfft). |
+| `core/` | The renderer (`lsa-core`, Rust; its only dependency is realfft, which brings rustfft): everything but the LADSPA, PipeWire and WirePlumber glue, used by the plugin and by the Android port. |
+| `matrix-plugin/` | The LADSPA plugin: the descriptors and ports, the WirePlumber script's state file, settings.ini and the status file around `core/`'s renderer. |
 | `control/` | The `spatial-audio` command and `spatial-audio-gui` (eframe on wgpu). |
 | `wireplumber/spatial-audio.lua` | The WirePlumber script. |
 | `tests/check_plugin.py` | Checks a built plugin offline against `generate.py`'s maths. |
@@ -124,7 +125,11 @@ Once the Master is gone, WirePlumber picks another default output. Your settings
 Every check below passes before anything is installed:
 
 ```sh
-cd matrix-plugin
+cd core
+cargo test
+RUSTFLAGS="-C target-cpu=native" cargo test --release
+
+cd ../matrix-plugin
 cargo test
 RUSTFLAGS="-C target-cpu=native" cargo test --release   # includes run()'s zero-allocation test
 

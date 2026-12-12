@@ -29,12 +29,28 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::config::{self, Config, Mode};
+use crate::config::{Config, Mode};
 use crate::design::{self, Design, Kind};
 use crate::engine;
 use crate::hrtf;
 use crate::kernel::{Plan, TILE};
 use crate::positions::{NAMES, N_POS};
+
+/// Where an instance's configuration comes from and where its status goes:
+/// the host's side of the worker. The plugin's (`wp_state.rs`): the
+/// WirePlumber script's state file and settings.ini, their modification
+/// times, and the status file in `$XDG_RUNTIME_DIR`. Called on the worker
+/// thread, and once from `render::Instance::new`.
+pub trait ConfigSource: Send + 'static {
+    /// What the worker compares to notice a change it was not told about (the
+    /// plugin: the modification times of the state file, settings.ini and the
+    /// device's curve directory, `config::stamps_in`).
+    fn stamps(&mut self, device: &str) -> [Option<std::time::SystemTime>; 3];
+    /// The configuration as it is now.
+    fn load(&mut self) -> Config;
+    /// The instance's status: `key=value` lines (`status_text`).
+    fn status(&mut self, text: &str);
+}
 
 /// The outputs of a set whose direct sound shares one delay (speaker distance
 /// compensation gives the speakers different ones), with their own gain plan.
@@ -375,7 +391,16 @@ pub fn fallback(kind: Kind, cfg: &Config, rate: u32, e: &str, allow_slow: bool) 
     build(kind, &stereo_fallback(), rate, allow_slow).ok().map(|d| (d, format!("{e}; rendering the stereo fallback")))
 }
 
-pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Option<String>, eq_lines: String, eq_pending: bool) -> std::io::Result<JoinHandle<()>> {
+/// The status as it is rewritten: the rejected configuration while one is,
+/// else the one shown with its design.
+fn rewrite(source: &mut dyn ConfigSource, shared: &Shared, shown: &(Config, Arc<Design>), shown_error: &Option<String>, rejected: &Option<(Config, String)>, extra: &str) {
+    match rejected {
+        Some((cfg, e)) => source.status(&status_text(shared, cfg, None, Some(e), "")),
+        None => source.status(&status_text(shared, &shown.0, Some(&shown.1), shown_error.as_deref(), extra)),
+    }
+}
+
+pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Option<String>, eq_lines: String, eq_pending: bool, mut source: Box<dyn ConfigSource>) -> std::io::Result<JoinHandle<()>> {
     // What the status file shows now (written by `instantiate`), read here and
     // not in the thread: PipeWire may call `activate` before the new thread
     // first runs, and the worker must still see that as a change.
@@ -389,7 +414,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
         // The serial of the active file the design in place was built from: the
         // 1 s poll can build a newer file than run() has asked for yet.
         let mut built_serial = cfg.serial;
-        let mut last_stamps = config::stamps_for(&cfg.device);
+        let mut last_stamps = source.stamps(&cfg.device);
         let mut pending = design.pending || eq_pending;
         let mut shown = (cfg, design);
         // What the status must keep saying when it is rewritten: the error
@@ -397,10 +422,6 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
         // that was rejected while the design in place keeps playing.
         let mut shown_error = error;
         let mut rejected: Option<(Config, String)> = None;
-        let rewrite = |shown: &(Config, Arc<Design>), shown_error: &Option<String>, rejected: &Option<(Config, String)>, extra: &str| match rejected {
-            Some((cfg, e)) => write_status(&shared, cfg, None, Some(e), ""),
-            None => write_status(&shared, &shown.0, Some(&shown.1), shown_error.as_deref(), extra),
-        };
         let mut pb = Prebuild::plan(&shared, &shown.0, &shown.1);
         let mut pb_waiting = false;
         // The per-speaker EQ's status lines of the set published last, and
@@ -423,10 +444,10 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                 shown_latency = reported;
                 shown_headroom = headroom;
                 shown_replaced = replaced;
-                rewrite(&shown, &shown_error, &rejected, &format!("{}{eq_lines}", pb.lines()));
+                rewrite(&mut *source, &shared, &shown, &shown_error, &rejected, &format!("{}{eq_lines}", pb.lines()));
             }
             let serial = shared.requested.load(Ordering::Acquire);
-            let stamps = config::stamps_for(&shown.0.device);
+            let stamps = source.stamps(&shown.0.device);
             if serial != last_serial && serial == built_serial && stamps == last_stamps && !pending {
                 // The poll already built this serial from these files: its request
                 // needs no second build (a second, identical design would be
@@ -437,7 +458,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                 pending = false;
                 last_serial = serial;
                 last_stamps = stamps;
-                let cfg = Config::load();
+                let cfg = source.load();
                 built_serial = cfg.serial;
                 match build(shared.kind, &cfg, shared.rate, true) {
                     Ok(d) => {
@@ -445,7 +466,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                         let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
                         eq_lines = attach_eq(set, &cfg, shared.rate, true);
                         eq_todo = eq_prebuilds(&cfg, shared.rate);
-                        write_status(&shared, &cfg, Some(&d), None, &format!("{}{eq_lines}", pb.lines()));
+                        source.status(&status_text(&shared, &cfg, Some(&d), None, &format!("{}{eq_lines}", pb.lines())));
                         unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
                         shown = (cfg, d);
                         shown_error = None;
@@ -461,7 +482,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                             pb = Prebuild::plan(&shared, &cfg, &d);
                             let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
                             eq_lines = attach_eq(set, &cfg, shared.rate, true);
-                            write_status(&shared, &cfg, Some(&d), Some(&fe), &format!("{}{eq_lines}", pb.lines()));
+                            source.status(&status_text(&shared, &cfg, Some(&d), Some(&fe), &format!("{}{eq_lines}", pb.lines())));
                             unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
                             shown = (cfg, d);
                             shown_error = Some(fe);
@@ -470,13 +491,13 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                         }
                         None => {
                             pb = Prebuild::default();
-                            write_status(&shared, &cfg, None, Some(&e), "");
+                            source.status(&status_text(&shared, &cfg, None, Some(&e), ""));
                             rejected = Some((cfg, e));
                         }
                     },
                     Err(e) => {
                         pb = Prebuild::default();
-                        write_status(&shared, &cfg, None, Some(&e), "");
+                        source.status(&status_text(&shared, &cfg, None, Some(&e), ""));
                         rejected = Some((cfg, e));
                     }
                 }
@@ -512,18 +533,16 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                     pb.failed.push(format!("{rate} Hz: {e}"));
                 }
             }
-            rewrite(&shown, &shown_error, &rejected, &format!("{}{eq_lines}", pb.lines()));
+            rewrite(&mut *source, &shared, &shown, &shown_error, &rejected, &format!("{}{eq_lines}", pb.lines()));
         }
     })
 }
 
-/// `$XDG_RUNTIME_DIR/spatial-audio/<label>.status`, replaced atomically.
+/// The status, `key=value` lines, as the host publishes it (the plugin:
+/// `$XDG_RUNTIME_DIR/spatial-audio/<label>.status`, `wp_state.rs`).
 /// `extra`: more `key=value` lines (the prebuild state).
-pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Option<&str>, extra: &str) {
+pub fn status_text(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Option<&str>, extra: &str) -> String {
     let label = shared.label;
-    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else { return };
-    let dir = std::path::Path::new(&dir).join("spatial-audio");
-    let _ = std::fs::create_dir_all(&dir);
     let mut s = format!(
         "plugin={label}\nserial={}\ndevice={}\npositions={}\nmode={}\n",
         cfg.serial,
@@ -574,10 +593,7 @@ pub fn write_status(shared: &Shared, cfg: &Config, d: Option<&Design>, error: Op
     if let Some(e) = error {
         s += &format!("error={e}\n");
     }
-    let tmp = dir.join(format!("{label}.status.tmp"));
-    if std::fs::write(&tmp, s).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join(format!("{label}.status")));
-    }
+    s
 }
 
 #[cfg(test)]

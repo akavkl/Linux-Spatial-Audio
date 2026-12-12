@@ -1175,7 +1175,7 @@ pub fn headphone_sh_if_cached(path: &str, rate: u32) -> Option<(Arc<HeadphoneSh>
 }
 
 /// Headphone SH filters for a SOFA file at a rate (cached in memory and on disk).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-api"))]
 pub fn headphone_sh(path: &str, rate: u32) -> Result<Arc<HeadphoneSh>, String> {
     headphone_sh_with_source(path, rate).map(|(h, _)| h)
 }

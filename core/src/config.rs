@@ -27,7 +27,9 @@
 //! 1000 m, `object_min_distance` 0.01 to 100 m. `distances` and `levels` keep
 //! their own rule: an item out of range is ignored, with a warning.
 //!
-//! `SPATIAL_AUDIO_CONFIG` and `SPATIAL_AUDIO_SETTINGS` override the two paths (tests).
+//! Where the two files are is the host's: the plugin's `wp_state.rs` (where
+//! `SPATIAL_AUDIO_CONFIG` and `SPATIAL_AUDIO_SETTINGS` override the two paths, for
+//! tests); `load_from` reads them from given paths.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -141,6 +143,11 @@ pub struct Config {
     /// rate ready at all times (`smallest_quantum`).
     pub min_quantum: u32,
     pub clock_rate: u32,
+    /// The host calls with the same number of samples every time,
+    /// `smallest_quantum` of them (an Android mixer thread; never PipeWire):
+    /// the filters' block is that call (`engine::Fir::new_for`), so a call is
+    /// one block and every input is transformed once per call.
+    pub fixed_quantum: bool,
     /// Problems found while reading (unknown keys or values), for the status file.
     pub warnings: Vec<String>,
 }
@@ -151,22 +158,6 @@ impl Config {
     pub fn smallest_quantum(&self, rate: u32) -> usize {
         (self.min_quantum as u64 * rate as u64).div_ceil(self.clock_rate.max(1) as u64) as usize
     }
-}
-
-pub fn active_path() -> PathBuf {
-    std::env::var_os("SPATIAL_AUDIO_CONFIG").map(PathBuf::from).unwrap_or_else(|| {
-        home().join(".local/state/wireplumber/spatial-audio-active")
-    })
-}
-
-pub fn settings_path() -> PathBuf {
-    std::env::var_os("SPATIAL_AUDIO_SETTINGS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".config/spatial-audio/settings.ini"))
-}
-
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// `eq_text`'s position for the all-channels curve.
@@ -211,11 +202,6 @@ pub fn stamps_in(active: &std::path::Path, settings: &std::path::Path, device: &
     [m(active), m(settings), eq]
 }
 
-/// `stamps_in` for the files `load` reads.
-pub fn stamps_for(device: &str) -> [Option<SystemTime>; 3] {
-    stamps_in(&active_path(), &settings_path(), device)
-}
-
 pub fn position_index(name: &str) -> Option<usize> {
     NAMES.iter().position(|n| n.eq_ignore_ascii_case(name.trim()))
 }
@@ -244,6 +230,61 @@ fn device_section(section: &str) -> Option<&str> {
     rest.strip_prefix('"')?.strip_suffix('"')
 }
 
+/// What the host knows about the device the sinks play into: on Linux the
+/// WirePlumber script's state file (`from_text`'s `active`), on Android
+/// AudioFlinger's output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceFacts {
+    /// The configuration's serial (a design carries the serial it was built from).
+    pub serial: u32,
+    /// The name `[device "..."]` sections and the curve directory use.
+    pub device: String,
+    /// The device's channels, as a mask of positions.
+    pub positions: u64,
+    /// What `mode = auto` resolves to: headphones, else speakers.
+    pub headphones: bool,
+    /// The host's rates (the worker prebuilds tables for them), its smallest
+    /// call at `clock_rate` (`Config::smallest_quantum`).
+    pub allowed_rates: Vec<u32>,
+    pub min_quantum: u32,
+    pub clock_rate: u32,
+    /// Every call is `min_quantum` samples at `clock_rate` (`Config::fixed_quantum`).
+    pub fixed_quantum: bool,
+}
+
+impl DeviceFacts {
+    /// The state file's text: `serial`, `device`, `type` (`headphones` or
+    /// `speakers`), `positions`, `allowed_rates`, `min_quantum`, `clock_rate`.
+    pub fn from_text(active: &str) -> DeviceFacts {
+        let mut f = DeviceFacts { serial: 0, device: String::new(), positions: 0, headphones: false, allowed_rates: Vec::new(), min_quantum: 32, clock_rate: 48000, fixed_quantum: false };
+        let mut device_type = "speakers".to_string();
+        for (_, k, v) in parse_ini(active) {
+            match k.as_str() {
+                "serial" => f.serial = v.parse().unwrap_or(0),
+                "device" => f.device = v,
+                "type" => device_type = v,
+                "min_quantum" => f.min_quantum = v.trim().parse().ok().filter(|&q: &u32| q > 0).unwrap_or(32),
+                "clock_rate" => f.clock_rate = v.trim().parse().ok().filter(|&r: &u32| r > 0).unwrap_or(48000),
+                "allowed_rates" => {
+                    f.allowed_rates = v.split(',').filter_map(|r| r.trim().parse().ok()).filter(|&r: &u32| r > 0).collect();
+                    f.allowed_rates.sort_unstable();
+                    f.allowed_rates.dedup();
+                }
+                "positions" => {
+                    for name in v.split(',').filter(|s| !s.trim().is_empty()) {
+                        if let Some(i) = position_index(name) {
+                            f.positions |= 1 << i;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        f.headphones = device_type == "headphones";
+        f
+    }
+}
+
 impl Config {
     /// `load` from these paths: the active file, `settings.ini`, and the
     /// active type's curve files beside it for the device.
@@ -254,14 +295,10 @@ impl Config {
         c
     }
 
-    pub fn load() -> Config {
-        Config::load_from(&active_path(), &settings_path())
-    }
-
     /// The active type's curve files for the device: `all.txt` with the
     /// toggle, else one per position the device has (read lossily, as
     /// settings.ini is).
-    fn read_eq(&mut self, settings: &std::path::Path) {
+    pub fn read_eq(&mut self, settings: &std::path::Path) {
         let Some(kind) = self.eq else { return };
         if self.device.is_empty() {
             return;
@@ -294,10 +331,16 @@ impl Config {
     }
 
     pub fn from_text(active: &str, settings: &str) -> Config {
+        Config::from_facts(&DeviceFacts::from_text(active), settings)
+    }
+
+    /// The configuration of the device these facts describe, with the
+    /// settings.ini text's `[global]` section and the device's own on top.
+    pub fn from_facts(facts: &DeviceFacts, settings: &str) -> Config {
         let mut c = Config {
-            serial: 0,
-            device: String::new(),
-            positions: 0,
+            serial: facts.serial,
+            device: facts.device.clone(),
+            positions: facts.positions,
             mode: Mode::Speakers,
             angles: std::array::from_fn(|i| (AZ[i], EL[i])),
             lfe_gain_db: 0.0,
@@ -315,34 +358,12 @@ impl Config {
             test_no_headroom: false,
             object_max_distance: 100.0,
             object_min_distance: 1.0,
-            allowed_rates: Vec::new(),
-            min_quantum: 32,
-            clock_rate: 48000,
+            allowed_rates: facts.allowed_rates.clone(),
+            min_quantum: facts.min_quantum,
+            clock_rate: facts.clock_rate,
+            fixed_quantum: facts.fixed_quantum,
             warnings: Vec::new(),
         };
-        let mut device_type = "speakers".to_string();
-        for (_, k, v) in parse_ini(active) {
-            match k.as_str() {
-                "serial" => c.serial = v.parse().unwrap_or(0),
-                "device" => c.device = v,
-                "type" => device_type = v,
-                "min_quantum" => c.min_quantum = v.trim().parse().ok().filter(|&q: &u32| q > 0).unwrap_or(32),
-                "clock_rate" => c.clock_rate = v.trim().parse().ok().filter(|&r: &u32| r > 0).unwrap_or(48000),
-                "allowed_rates" => {
-                    c.allowed_rates = v.split(',').filter_map(|r| r.trim().parse().ok()).filter(|&r: &u32| r > 0).collect();
-                    c.allowed_rates.sort_unstable();
-                    c.allowed_rates.dedup();
-                }
-                "positions" => {
-                    for name in v.split(',').filter(|s| !s.trim().is_empty()) {
-                        if let Some(i) = position_index(name) {
-                            c.positions |= 1 << i;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
 
         // [global] first, then the device's own section on top.
         let entries = parse_ini(settings);
@@ -457,7 +478,7 @@ impl Config {
                 if other != "auto" {
                     c.warnings.push(format!("unknown mode {other:?}, using auto"));
                 }
-                if device_type == "headphones" { Mode::Headphones } else { Mode::Speakers }
+                if facts.headphones { Mode::Headphones } else { Mode::Speakers }
             }
         };
         c
@@ -745,6 +766,34 @@ mod tests {
     fn there_is_no_target_layout() {
         let c = Config::from_text(ACTIVE, "[global]\ntarget = 7.1.4\n");
         assert_eq!(c.warnings, vec!["unknown setting \"target\"".to_string()]);
+    }
+
+    /// The state file's facts and the same facts given directly configure alike.
+    #[test]
+    fn facts_from_the_state_file_or_given_configure_alike() {
+        let active = "[a]\nserial=12\ndevice=alsa_output.x\npositions=FL,FR,FC,LFE,SL,SR\ntype=headphones\nallowed_rates=96000,44100,48000,44100\nmin_quantum=64\nclock_rate=96000\n";
+        let settings = "[global]\nlfe_gain_db = 3\n[device \"alsa_output.x\"]\nangles = FL:40\ncrossover = FL:90\n";
+        let f = DeviceFacts::from_text(active);
+        assert_eq!(
+            f,
+            DeviceFacts {
+                serial: 12,
+                device: "alsa_output.x".into(),
+                positions: 0b11_1111,
+                headphones: true,
+                allowed_rates: vec![44100, 48000, 96000],
+                min_quantum: 64,
+                clock_rate: 96000,
+                fixed_quantum: false,
+            }
+        );
+        let (a, b) = (Config::from_text(active, settings), Config::from_facts(&f, settings));
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        assert_eq!(a.mode, Mode::Headphones);
+        assert_eq!(a.angles[0].0, 40.0);
+        // No state file: the defaults the plugin always had.
+        let none = DeviceFacts::from_text("");
+        assert_eq!((none.serial, none.min_quantum, none.clock_rate, none.headphones), (0, 32, 48000, false));
     }
 
     #[test]

@@ -111,11 +111,11 @@ pub fn select() -> TileFn {
 
 #[inline(always)]
 fn madd(g: f32, x: f32, acc: f32) -> f32 {
-    #[cfg(target_feature = "fma")]
+    #[cfg(any(target_feature = "fma", target_arch = "aarch64"))]
     {
         x.mul_add(g, acc)
     }
-    #[cfg(not(target_feature = "fma"))]
+    #[cfg(not(any(target_feature = "fma", target_arch = "aarch64")))]
     {
         acc + g * x
     }

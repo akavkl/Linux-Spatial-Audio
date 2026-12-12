@@ -585,7 +585,7 @@ fn the_script_and_generated_config_in_a_private_session() {
     let (cli, gui, positions) = (dir.join("built/spatial-audio"), dir.join("built/spatial-audio-gui"), dir.join("built/positions.rs"));
     std::fs::write(&cli, "#!/bin/sh\necho the command's stand-in\n").unwrap();
     std::fs::write(&gui, "#!/bin/sh\necho the GUI's stand-in\n").unwrap();
-    let project_positions = project.join("matrix-plugin/src/positions.rs");
+    let project_positions = project.join("core/src/positions.rs");
     let positions_mtime = std::fs::metadata(&project_positions).unwrap().modified().unwrap();
     let o = s
         .cmd("python3")

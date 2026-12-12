@@ -415,11 +415,11 @@ impl BassState {
 
 #[inline(always)]
 pub(crate) fn fma(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(target_feature = "fma")]
+    #[cfg(any(target_feature = "fma", target_arch = "aarch64"))]
     {
         a.mul_add(b, c)
     }
-    #[cfg(not(target_feature = "fma"))]
+    #[cfg(not(any(target_feature = "fma", target_arch = "aarch64")))]
     {
         a * b + c
     }
@@ -727,7 +727,33 @@ macro_rules! out_row {
     };
 }
 
+/// With `out-rows-12` (Android): the rows compiled for 0..=OUT_ROWS_MAX live
+/// outputs; more play the N_POS row, padded (`render`).
+#[cfg(feature = "out-rows-12")]
+pub const OUT_ROWS_MAX: usize = 12;
+
+#[cfg(feature = "out-rows-12")]
+static OUT_PASS: [[OutFn; 18]; OUT_ROWS_MAX + 1] = [
+    out_row!(0),
+    out_row!(1),
+    out_row!(2),
+    out_row!(3),
+    out_row!(4),
+    out_row!(5),
+    out_row!(6),
+    out_row!(7),
+    out_row!(8),
+    out_row!(9),
+    out_row!(10),
+    out_row!(11),
+    out_row!(12)
+];
+
+#[cfg(feature = "out-rows-12")]
+static OUT_PASS_ALL: [OutFn; 18] = out_row!(35);
+
 /// `[N_OUT][out_index]`: every variant, compiled ahead of time.
+#[cfg(not(feature = "out-rows-12"))]
 static OUT_PASS: [[OutFn; 18]; N_POS + 1] = [
     out_row!(0),
     out_row!(1),
@@ -776,6 +802,11 @@ fn out_index(sd: bool, fade: bool, sdo: bool, hr: u8) -> usize {
 /// matters with `fade`).
 pub fn out_fn(n_live: usize, sd: bool, fade: bool, sdo: bool, hr: u8) -> OutFn {
     debug_assert!(hr <= HR_GLIDE);
+    #[cfg(feature = "out-rows-12")]
+    if n_live > OUT_ROWS_MAX {
+        debug_assert_eq!(n_live, N_POS, "more than OUT_ROWS_MAX outputs are padded to every position");
+        return OUT_PASS_ALL[out_index(sd, fade, sdo && fade, hr)];
+    }
     OUT_PASS[n_live][out_index(sd, fade, sdo && fade, hr)]
 }
 
@@ -1174,6 +1205,47 @@ mod tests {
         unsafe { lim.process(&ptrs, live, len) };
     }
 
+    /// `out-rows-12`'s fallback: 13 live outputs padded with the 22 silent
+    /// positions and played by the 35-output row equal the 13-output row,
+    /// bit for bit, and the padding stays silent.
+    #[cfg(not(feature = "out-rows-12"))]
+    #[test]
+    fn padding_to_every_position_renders_as_the_exact_row() {
+        let mut r = Rng(0x5eed_0012);
+        for &(sd, fade, sdo) in &[(false, false, false), (true, false, false), (false, true, false), (true, true, true)] {
+            // FL and FR live, as in every design (the sum/difference pair of
+            // headphones' mirror-symmetric sets is outputs 0 and 1).
+            let live: Vec<u8> = [0u8, 1].into_iter().chain((3..N_POS as u8).step_by(2).take(11)).collect();
+            let mut padded = live.clone();
+            padded.extend((0..N_POS as u8).filter(|o| !live.contains(o)));
+            let (mut hr_a, mut hr_b) = (Headroom { gain: 0.8, target: 0.5, step: -0.0005 }, Headroom { gain: 0.8, target: 0.5, step: -0.0005 });
+            let (mut lim_a, mut lim_b) = (Limiter::new(48000.0), Limiter::new(48000.0));
+            let mut fade_pos = 100;
+            for (call, &len) in [700usize, 64, 37, 1024, 1, 63].iter().enumerate() {
+                let loud = if call % 2 == 0 { 2.5 } else { 0.6 };
+                let mk = |r: &mut Rng| -> Vec<Vec<f32>> {
+                    (0..N_POS).map(|o| (0..len).map(|_| if live.contains(&(o as u8)) { r.next() * loud } else { 0.0 }).collect()).collect()
+                };
+                let (outs, old) = (mk(&mut r), mk(&mut r));
+                let (mut oa, mut ola, mut ob, mut olb) = (outs.clone(), old.clone(), outs, old);
+                let mode = hr_mode(&hr_a);
+                for (o, ol, l, hr, lim) in [(&mut oa, &mut ola, &live, &mut hr_a, &mut lim_a), (&mut ob, &mut olb, &padded, &mut hr_b, &mut lim_b)] {
+                    let po: Vec<*mut f32> = o.iter_mut().map(|v| v.as_mut_ptr()).collect();
+                    let pol: Vec<*mut f32> = ol.iter_mut().map(|v| v.as_mut_ptr()).collect();
+                    let f = out_fn(l.len(), sd, fade, sdo, mode);
+                    let mut p = OutPass { outs: &po, old: &pol, live: l, len, fade_pos, fade_step: 1.0 / 960.0, fade_lead: 0, hr, lim, n_lim: l.len(), lim_bass: &mut Limiter::new(48000.0), bass: None, bass_old: None, pre: true, post: true, replaced: 0 };
+                    unsafe { f(&mut p) };
+                }
+                for o in 0..N_POS {
+                    for k in 0..len {
+                        assert_eq!(oa[o][k].to_bits(), ob[o][k].to_bits(), "sd {sd} fade {fade} call {call}: output {o} sample {k}");
+                    }
+                }
+                fade_pos += len;
+            }
+        }
+    }
+
     /// `split`: the pass runs as its two phases (before the EQ, then after
     /// it), as with an EQ playing.
     fn out_case(r: &mut Rng, n_live: usize, sd: bool, fade: bool, sdo: bool, hr0: Headroom, split: bool) {
@@ -1267,7 +1339,7 @@ mod tests {
         let glide_up = Headroom { gain: 0.5, target: 1.0, step: 0.5 / 1500.0 };
         let steady = Headroom { gain: 0.6, target: 0.6, step: 0.0 };
         let unity = Headroom { gain: 1.0, target: 1.0, step: 0.0 };
-        for n_live in 0..=N_POS {
+        for n_live in compiled_rows() {
             for sd in [false, true] {
                 for (fade, sdo) in [(false, false), (true, false), (true, true)] {
                     for hr in [unity, steady, glide_down, glide_up] {
@@ -1288,7 +1360,7 @@ mod tests {
         let glide_down = Headroom { gain: 1.0, target: 0.4, step: -0.6 / 300.0 };
         let steady = Headroom { gain: 0.6, target: 0.6, step: 0.0 };
         let unity = Headroom { gain: 1.0, target: 1.0, step: 0.0 };
-        for n_live in 0..=N_POS {
+        for n_live in compiled_rows() {
             for sd in [false, true] {
                 for (fade, sdo) in [(false, false), (true, false), (true, true)] {
                     for hr in [unity, steady, glide_down] {
@@ -1309,8 +1381,22 @@ mod tests {
         assert!(eq(out_fn(8, false, true, false, HR_GLIDE), out_pass::<8, false, true, false, HR_GLIDE>));
         assert!(eq(out_fn(2, true, true, true, HR_STEADY), out_pass::<2, true, true, true, HR_STEADY>));
         assert!(eq(out_fn(35, false, true, true, HR_GLIDE), out_pass::<35, false, true, true, HR_GLIDE>));
+        #[cfg(not(feature = "out-rows-12"))]
         assert!(eq(out_fn(17, true, false, false, HR_STEADY), out_pass::<17, true, false, false, HR_STEADY>));
+        #[cfg(feature = "out-rows-12")]
+        assert!(eq(out_fn(12, true, false, false, HR_STEADY), out_pass::<12, true, false, false, HR_STEADY>));
     }
+
+    /// The live-output counts the output pass is compiled for: every one, or
+    /// with `out-rows-12` 0..=12 and all 35 (render pads 13-34 to 35).
+    fn compiled_rows() -> Vec<usize> {
+        if cfg!(feature = "out-rows-12") { (0..=OUT_ROWS_MAX_OR_ALL).chain([N_POS]).collect() } else { (0..=N_POS).collect() }
+    }
+
+    #[cfg(feature = "out-rows-12")]
+    const OUT_ROWS_MAX_OR_ALL: usize = OUT_ROWS_MAX;
+    #[cfg(not(feature = "out-rows-12"))]
+    const OUT_ROWS_MAX_OR_ALL: usize = N_POS;
 
     #[test]
     fn headroom_mode_from_gain_and_target() {

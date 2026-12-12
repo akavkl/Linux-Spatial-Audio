@@ -9,10 +9,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "master-ambisonics"
+name = "lsa-core"
 version = "3.0.7"
 dependencies = [
  "realfft",
+]
+
+[[package]]
+name = "master-ambisonics"
+version = "3.0.7"
+dependencies = [
+ "lsa-core",
 ]
 
 [[package]]

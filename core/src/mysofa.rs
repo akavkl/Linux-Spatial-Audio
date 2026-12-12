@@ -34,7 +34,8 @@ struct Hrtf {
     variables: *mut c_void,
 }
 
-#[link(name = "mysofa")]
+// On Android the host links a static libmysofa (built with Soong or the NDK).
+#[cfg_attr(not(target_os = "android"), link(name = "mysofa"))]
 unsafe extern "C" {
     fn mysofa_load(filename: *const c_char, err: *mut c_int) -> *mut Hrtf;
     fn mysofa_check(hrtf: *mut Hrtf) -> c_int;

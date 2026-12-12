@@ -3,14 +3,15 @@
 
 v2 renders for whatever output the Master plays into (see docs/plan-v2.md):
 headphones, speakers with HRTF virtual speakers, or pass-through, for any
-layout. The Rust LADSPA plugin in matrix-plugin/ computes its decoders at
-runtime from the device's channels; this script provides
+layout. The Rust LADSPA plugin in matrix-plugin/ (its renderer in core/, the
+lsa-core crate) computes its decoders at runtime from the device's channels;
+this script provides
 
   - the reference maths the plugin is tested against (pure Python):
     spherical harmonics (ACN/SN3D, 7th order), the speaker hull with
     imaginary speakers, VBAP, the AllRAD decoder for the Ambisonics scene and
     the 1:1 + VBAP router for channel beds;
-  - matrix-plugin/src/positions.rs (the 35 PipeWire positions and their
+  - core/src/positions.rs (the 35 PipeWire positions and their
     directions), which the plugin compiles in;
   - building and installing the plugin (~/.local/lib/ladspa/master-ambisonics.so,
     replaced atomically), the PipeWire config (three filter-chain modules:
@@ -51,8 +52,10 @@ NCH = (N + 1) ** 2         # 64
 HOME = os.path.expanduser("~")
 PROJECT = os.path.dirname(os.path.abspath(__file__))
 GENERATOR = os.path.join(PROJECT, "generate.py")
+# The renderer (lsa-core), which the plugin and the Android port use by path.
+CORE = os.path.join(PROJECT, "core")
 CRATE = os.path.join(PROJECT, "matrix-plugin")
-POSITIONS_RS = os.path.join(CRATE, "src", "positions.rs")
+POSITIONS_RS = os.path.join(CORE, "src", "positions.rs")
 BUILT_SO = os.path.join(CRATE, "target", "release", "libmaster_ambisonics.so")
 PLUGIN_SO = os.path.join(HOME, ".local/lib/ladspa/master-ambisonics.so")
 PW_CONF = os.path.join(HOME, ".config/pipewire/pipewire.conf.d/60-spatial-audio.conf")

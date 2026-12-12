@@ -1,3 +1,4 @@
 /matrix-plugin/target/
+/core/target/
 __pycache__/
 /control/target/

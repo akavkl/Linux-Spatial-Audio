@@ -36,12 +36,31 @@ pub fn build_hash() -> u64 {
     u64::from_str_radix(env!("SPATIAL_AUDIO_BUILD_HASH"), 16).unwrap_or(0)
 }
 
+/// The directory a host set for this process (`set_dir`).
+static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// Sets the cache directory for this process, for a host without a HOME of
+/// its own (the Android port, in audioserver); `None`: no disk cache.
+/// Consulted before `SPATIAL_AUDIO_CACHE`. The first call wins; returns
+/// whether this one did. Call it before the first instance.
+pub fn set_dir(d: Option<PathBuf>) -> bool {
+    DIR.set(d).is_ok()
+}
+
 /// The cache directory, or `None` for no disk cache.
 pub fn dir() -> Option<PathBuf> {
+    dir_from(DIR.get())
+}
+
+/// `dir` with the host's setting given (`None`: not set).
+fn dir_from(set: Option<&Option<PathBuf>>) -> Option<PathBuf> {
+    if let Some(d) = set {
+        return d.clone();
+    }
     if let Some(d) = std::env::var_os("SPATIAL_AUDIO_CACHE") {
         return Some(PathBuf::from(d));
     }
-    if cfg!(test) {
+    if cfg!(any(test, feature = "test-api")) {
         return None;
     }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/spatial-audio"))
@@ -376,6 +395,13 @@ pub fn has_sh(dir: &Path, key: &Key, rate: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_set_directory_comes_first() {
+        let d = PathBuf::from("/data/misc/audioserver/lsa/cache");
+        assert_eq!(dir_from(Some(&Some(d.clone()))), Some(d));
+        assert_eq!(dir_from(Some(&None)), None, "set to none: no disk cache, whatever the environment");
+    }
     use crate::geometry::unit;
 
     #[test]

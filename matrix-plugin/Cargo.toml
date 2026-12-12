@@ -6,9 +6,13 @@ description = "LADSPA plugins for the PipeWire Master: 35 named positions, a 7th
 publish = false
 
 [dependencies]
-# Real FFTs for the convolution engine (it brings rustfft, which picks AVX+FMA at runtime).
-# Only `process_with_scratch` with preallocated scratch is used in run(): no allocations.
-realfft = "3.5"
+# The renderer: everything but the LADSPA, PipeWire and WirePlumber glue (../core,
+# docs/superpowers/specs/2026-12-12-core-crate-design.md).
+lsa-core = { path = "../core" }
+
+[dev-dependencies]
+# Test-only helpers the plugin's own tests call, and no disk cache under test.
+lsa-core = { path = "../core", features = ["test-api"] }
 
 [lib]
 crate-type = ["cdylib", "rlib"]   # rlib: lets `cargo test` call the plugin through its C ABI
@@ -17,7 +21,7 @@ crate-type = ["cdylib", "rlib"]   # rlib: lets `cargo test` call the plugin thro
 # Hand-written AVX2/FMA kernel with a runtime CPU check and a portable fallback.
 # Without it, the portable kernel is auto-vectorized for the CPU given in
 # RUSTFLAGS (generate.py builds with -C target-cpu=native).
-intrinsics = []
+intrinsics = ["lsa-core/intrinsics"]
 
 [profile.release]
 opt-level = 3

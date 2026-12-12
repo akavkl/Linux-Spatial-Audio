@@ -121,6 +121,12 @@ struct Level {
     him: Vec<f32>,
     fwd: Arc<dyn RealToComplex<f32>>,
     inv: Arc<dyn ComplexToReal<f32>>,
+    /// aarch64: the forward transform of the input windows (`fft`: written
+    /// for the Android port's phone), for the block sizes it covers (every
+    /// power of two and three times one from 32). The filters' own spectra
+    /// and the inverse stay realfft's.
+    #[cfg(target_arch = "aarch64")]
+    own: Option<crate::fft::Plan>,
 }
 
 /// A filter set, built off the audio thread.
@@ -140,6 +146,10 @@ pub struct Fir {
     scratch_len: usize,
     max_parts: usize,
     fdl_stride: usize,
+    /// Built for a host with a fixed call (`new_for`): a call of whole
+    /// blocks reads each block's windows from the input history
+    /// (`State::render_zl`), where a block is exactly what the windows held.
+    whole_calls: bool,
 }
 
 impl Fir {
@@ -156,13 +166,53 @@ impl Fir {
         Fir::new_lanes(pairs, timing, b_max, small_b, 0)
     }
 
+    /// As `new`, for a host that may call with `small_b` samples every time
+    /// (`fixed`: `Config::fixed_quantum`, an Android mixer thread). Zero
+    /// latency then has one block size, `call_block(small_b)`: a call is a
+    /// whole number of blocks, so every input is transformed once per block
+    /// and nothing is transformed again mid-block (with power-of-two blocks a
+    /// 768-sample call of 512-sample blocks transformed every input twice).
+    /// Calls of another length still render exactly, in partial blocks.
+    pub fn new_for(pairs: Vec<Pair>, timing: Timing, b_max: usize, small_b: usize, fixed: bool) -> Result<Fir, String> {
+        match (timing, fixed.then(|| call_block(small_b)).flatten()) {
+            (Timing::ZeroLatency, Some(b)) => Fir::with_sizes(pairs, timing, vec![b], 0).map(|f| Fir { whole_calls: true, ..f }),
+            _ => Fir::new(pairs, timing, b_max, small_b),
+        }
+    }
+
+    /// The block size of the small lane (zero latency: the smallest one built).
+    pub fn small_block(&self) -> usize {
+        self.levels[self.small].b
+    }
+
     /// As `new`, its lanes holding the windows of a filter of `lane_taps`
     /// taps (at least): every filter of the same channels and block sizes
     /// built so has one layout (`same_layout`), and a state built for one
     /// renders any of them (`State::render_pair`). Only the filters' own
     /// partitions are stored and multiplied: longer lanes cost memory, not
     /// work per block.
-    pub fn new_lanes(mut pairs: Vec<Pair>, timing: Timing, b_max: usize, small_b: usize, lane_taps: usize) -> Result<Fir, String> {
+    pub fn new_lanes(pairs: Vec<Pair>, timing: Timing, b_max: usize, small_b: usize, lane_taps: usize) -> Result<Fir, String> {
+        let sizes: Vec<usize> = match timing {
+            Timing::ZeroLatency => {
+                let top = b_max.clamp(MIN_B, MAX_B).next_power_of_two().min(MAX_B);
+                // From the small lane's block up: a smaller one is never used
+                // (`level_for` never goes below the small lane).
+                let low = (1usize << small_b.max(1).ilog2()).clamp(MIN_B, top);
+                (0..).map(|k| low << k).take_while(|&b| b <= top).collect()
+            }
+            Timing::Fixed(b) => {
+                if !b.is_power_of_two() || !(MIN_B..=MAX_B).contains(&b) {
+                    return Err(format!("fixed block {b} must be a power of two in {MIN_B}..={MAX_B}"));
+                }
+                vec![b]
+            }
+        };
+        Fir::with_sizes(pairs, timing, sizes, lane_taps)
+    }
+
+    /// The filter set with these block sizes (ascending; the first is the
+    /// small lane's).
+    fn with_sizes(mut pairs: Vec<Pair>, timing: Timing, sizes: Vec<usize>, lane_taps: usize) -> Result<Fir, String> {
         pairs.sort_by_key(|p| (p.output, p.input));
         let mut inputs: Vec<usize> = pairs.iter().map(|p| p.input).collect();
         inputs.sort_unstable();
@@ -187,21 +237,6 @@ impl Fir {
         if taps.max(lane_taps) > MAX_TAPS {
             return Err(format!("filter of {} taps is longer than the {MAX_TAPS} supported", taps.max(lane_taps)));
         }
-        let sizes: Vec<usize> = match timing {
-            Timing::ZeroLatency => {
-                let top = b_max.clamp(MIN_B, MAX_B).next_power_of_two().min(MAX_B);
-                // From the small lane's block up: a smaller one is never used
-                // (`level_for` never goes below the small lane).
-                let low = (1usize << small_b.max(1).ilog2()).clamp(MIN_B, top);
-                (0..).map(|k| low << k).take_while(|&b| b <= top).collect()
-            }
-            Timing::Fixed(b) => {
-                if !b.is_power_of_two() || !(MIN_B..=MAX_B).contains(&b) {
-                    return Err(format!("fixed block {b} must be a power of two in {MIN_B}..={MAX_B}"));
-                }
-                vec![b]
-            }
-        };
         // A pair with the same taps as an earlier one reads that one's spectra
         // (the same values a copy of its own would hold): stored and
         // transformed once.
@@ -265,7 +300,20 @@ impl Fir {
             scratch_len = scratch_len.max(fwd.get_scratch_len()).max(inv.get_scratch_len());
             max_parts = max_parts.max(parts);
             fdl_stride = fdl_stride.max(parts * bins);
-            levels.push(Level { b, parts, used, first, count, off, hre, him, fwd, inv });
+            levels.push(Level {
+                b,
+                parts,
+                used,
+                first,
+                count,
+                off,
+                hre,
+                him,
+                fwd,
+                inv,
+                #[cfg(target_arch = "aarch64")]
+                own: crate::fft::Plan::new(b),
+            });
         }
         // Zero latency: the small lane's level is the first one built.
         let small = 0;
@@ -281,6 +329,7 @@ impl Fir {
             scratch_len,
             max_parts,
             fdl_stride,
+            whole_calls: false,
         })
     }
 
@@ -322,9 +371,30 @@ impl Fir {
 
 }
 
+/// The block for a host that calls with `call` samples every time: the
+/// call, or the call halved until it is at most MAX_B, when that is at least
+/// MIN_B and a power of two or three times one. Those are the sizes whose
+/// transform (twice the block) rustfft runs in radix 4 from a small
+/// butterfly, as fast per sample as a power of two (measured on the phone's
+/// Cortex-A55: 9.8 ns a sample at 768 points and 10.8 at 1536, 10.0 at 1024;
+/// 15.5 at 1920, 16.2 at 640, 26 at 882: with a factor of 5, 7 or 9 the one
+/// transform a call costs as much as the two of power-of-two blocks). None
+/// for any other call: the blocks are then the powers of two.
+pub fn call_block(call: usize) -> Option<usize> {
+    let mut b = call;
+    while b > MAX_B && b % 2 == 0 {
+        b /= 2;
+    }
+    let odd = b >> b.trailing_zeros().min(usize::BITS - 1);
+    ((MIN_B..=MAX_B).contains(&b) && (odd == 1 || odd == 3)).then_some(b)
+}
+
 /// Where the engine reads past input from when it fills lane slots: the
 /// instance's input history, or signals mixed from it (virtual speaker feeds).
 pub trait Windows {
+    /// The channels are stored as they are (the input history): a window is
+    /// one copy. Not so for signals mixed on demand.
+    const DIRECT: bool = false;
     /// Copies the `dst.len()` samples of channel `c` that end `back` samples
     /// before now into `dst`.
     fn copy_window(&self, c: usize, back: usize, dst: &mut [f32]);
@@ -334,6 +404,7 @@ pub trait Windows {
 }
 
 impl<const R: usize> Windows for History<R> {
+    const DIRECT: bool = true;
     fn copy_window(&self, c: usize, back: usize, dst: &mut [f32]) {
         History::copy_window(self, c, back, dst)
     }
@@ -578,14 +649,14 @@ impl<const R: usize> History<R> {
 /// (about 26 MB; 6 ms from the page cache). Pages the kernel drops later
 /// under memory pressure are mapped again on their next use. Best effort: a
 /// kernel without `MADV_POPULATE_READ` (before 5.14) maps them on first use.
-pub(crate) fn map_code() {
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub fn map_code() {
+    #[cfg(all(any(target_os = "linux", target_os = "android"), target_pointer_width = "64"))]
     unsafe {
         dl_iterate_phdr(map_object, std::ptr::null_mut());
     }
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), target_pointer_width = "64"))]
 #[repr(C)]
 struct Elf64Phdr {
     p_type: u32,
@@ -598,8 +669,8 @@ struct Elf64Phdr {
     p_align: u64,
 }
 
-/// The leading fields of glibc's `struct dl_phdr_info`.
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+/// The leading fields of glibc's (and bionic's) `struct dl_phdr_info`.
+#[cfg(all(any(target_os = "linux", target_os = "android"), target_pointer_width = "64"))]
 #[repr(C)]
 struct DlPhdrInfo {
     addr: usize,
@@ -608,20 +679,24 @@ struct DlPhdrInfo {
     phnum: u16,
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), target_pointer_width = "64"))]
 unsafe extern "C" {
+    fn getauxval(kind: std::ffi::c_ulong) -> std::ffi::c_ulong;
     fn dl_iterate_phdr(cb: unsafe extern "C" fn(*mut DlPhdrInfo, usize, *mut std::ffi::c_void) -> i32, data: *mut std::ffi::c_void) -> i32;
     fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
 }
 
 /// `map_code`'s visit of one loaded object: its read-only segments mapped
 /// when it holds the plugin's code, or it is libm.
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), target_pointer_width = "64"))]
 unsafe extern "C" fn map_object(info: *mut DlPhdrInfo, _size: usize, _data: *mut std::ffi::c_void) -> i32 {
     const PT_LOAD: u32 = 1;
     const PF_W: u32 = 2;
     const MADV_POPULATE_READ: i32 = 22;
-    const PAGE: usize = 4096;
+    // The kernel's page size (4 KB here; 16 KB kernels exist on Android): madvise wants it aligned.
+    const AT_PAGESZ: std::ffi::c_ulong = 6;
+    let page = unsafe { getauxval(AT_PAGESZ) } as usize;
+    let page = if page.is_power_of_two() { page } else { 4096 };
     let info = unsafe { &*info };
     if info.phdr.is_null() {
         return 0;
@@ -635,7 +710,7 @@ unsafe extern "C" fn map_object(info: *mut DlPhdrInfo, _size: usize, _data: *mut
     if ours || libm {
         for p in phdrs.iter().filter(|p| p.p_type == PT_LOAD && p.p_flags & PF_W == 0) {
             let (a, b) = span(p);
-            let (start, end) = (a & !(PAGE - 1), b.next_multiple_of(PAGE));
+            let (start, end) = (a & !(page - 1), b.next_multiple_of(page));
             unsafe { madvise(start as *mut std::ffi::c_void, end - start, MADV_POPULATE_READ) };
         }
     }
@@ -649,7 +724,7 @@ unsafe extern "C" fn map_object(info: *mut DlPhdrInfo, _size: usize, _data: *mut
 /// Every page the buffer's bytes span, by address: a buffer that starts
 /// within a page (large allocations start 16 bytes in) and is a whole number
 /// of pages long ends on one more page.
-pub(crate) fn prefault<T: Copy>(v: &mut [T]) {
+pub fn prefault<T: Copy>(v: &mut [T]) {
     const PAGE: usize = 4096;
     let size = std::mem::size_of::<T>();
     if v.is_empty() || size == 0 {
@@ -724,6 +799,15 @@ impl Lane {
         l
     }
 
+    /// As `Lane::new` left it, without allocating (`State::reset`).
+    fn clear(&mut self) {
+        (self.level, self.b, self.r, self.phase) = (NONE, 0, 0, 0);
+        self.re.fill(0.0);
+        self.im.fill(0.0);
+        self.nz.fill(false);
+        self.tag.fill(NO_TAG);
+    }
+
     fn reset(&mut self, fir: &Fir, level: usize, phase: u64) {
         let lv = &fir.levels[level];
         self.level = level;
@@ -770,12 +854,19 @@ struct Fft {
     time: Vec<f32>,
     spec: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
+    #[cfg(target_arch = "aarch64")]
+    work: crate::fft::Work,
 }
 
 impl Fft {
     /// Forward transform of `time[..2b]` into `re`, `im` (b + 1 bins).
     fn forward(&mut self, lv: &Level, re: &mut [f32], im: &mut [f32]) {
         let bins = lv.b + 1;
+        #[cfg(target_arch = "aarch64")]
+        if let Some(plan) = &lv.own {
+            plan.forward(&self.time[..2 * lv.b], &mut self.work, &mut re[..bins], &mut im[..bins]);
+            return;
+        }
         let _ = lv.fwd.process_with_scratch(&mut self.time[..2 * lv.b], &mut self.spec[..bins], &mut self.scratch);
         for (k, c) in self.spec[..bins].iter().enumerate() {
             re[k] = c.re;
@@ -795,11 +886,98 @@ impl Fft {
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn cmac(ar: &mut [f32], ai: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
     for (((((ar, ai), &a), &b), &c), &d) in ar.iter_mut().zip(ai.iter_mut()).zip(xr).zip(xi).zip(hr).zip(hi) {
         *ar += a * c - b * d;
         *ai += a * d + b * c;
+    }
+}
+
+/// aarch64 (the Android port): the same sum with fused multiply-adds,
+/// `ar = (ar + a c) - b d`, `ai = (ai + a d) + b c`, in an order written for
+/// the phone's Cortex-A55. That core runs in order, loads 8 bytes a cycle (a
+/// 128-bit load takes two), and stalls a multiply-add issued right behind
+/// the load it reads or behind the one it accumulates onto (4 cycles): so
+/// 16 bins a step, every load of the step first, then four independent
+/// chains of multiply-adds, then the stores, with the four streams
+/// prefetched 256 bytes ahead (measured on the phone, 769 bins, 192 terms:
+/// 7.5 cycles a bin against 9.7 for the loop above as compiled).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn cmac(ar: &mut [f32], ai: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32], hi: &[f32]) {
+    let n = ar.len().min(ai.len()).min(xr.len()).min(xi.len()).min(hr.len()).min(hi.len());
+    let steps = n / 16;
+    if steps > 0 {
+        // Safety: every pointer is read (and `ar`, `ai` written) for 64
+        // bytes a step, `steps` x 16 floats <= each slice's length; v8-v15
+        // (callee-saved) are not used; a prefetch never faults.
+        unsafe {
+            std::arch::asm!(
+                "2:",
+                "ldp q0, q1, [{ar}]",
+                "ldp q2, q3, [{ar}, #32]",
+                "ldp q4, q5, [{ai}]",
+                "ldp q6, q7, [{ai}, #32]",
+                "ldp q16, q17, [{xr}]",
+                "ldp q18, q19, [{xr}, #32]",
+                "ldp q20, q21, [{hr}]",
+                "ldp q22, q23, [{hr}, #32]",
+                "ldp q24, q25, [{hi}]",
+                "ldp q26, q27, [{hi}, #32]",
+                "ldp q28, q29, [{xi}]",
+                "ldp q30, q31, [{xi}, #32]",
+                "prfm pldl1keep, [{xr}, #256]",
+                "prfm pldl1keep, [{hr}, #256]",
+                "prfm pldl1keep, [{hi}, #256]",
+                "prfm pldl1keep, [{xi}, #256]",
+                "add {xr}, {xr}, #64",
+                "add {hr}, {hr}, #64",
+                "add {hi}, {hi}, #64",
+                "add {xi}, {xi}, #64",
+                "fmla v0.4s, v16.4s, v20.4s",
+                "fmla v1.4s, v17.4s, v21.4s",
+                "fmla v2.4s, v18.4s, v22.4s",
+                "fmla v3.4s, v19.4s, v23.4s",
+                "fmla v4.4s, v16.4s, v24.4s",
+                "fmla v5.4s, v17.4s, v25.4s",
+                "fmla v6.4s, v18.4s, v26.4s",
+                "fmla v7.4s, v19.4s, v27.4s",
+                "fmls v0.4s, v28.4s, v24.4s",
+                "fmls v1.4s, v29.4s, v25.4s",
+                "fmls v2.4s, v30.4s, v26.4s",
+                "fmls v3.4s, v31.4s, v27.4s",
+                "fmla v4.4s, v28.4s, v20.4s",
+                "fmla v5.4s, v29.4s, v21.4s",
+                "fmla v6.4s, v30.4s, v22.4s",
+                "fmla v7.4s, v31.4s, v23.4s",
+                "stp q0, q1, [{ar}]",
+                "stp q2, q3, [{ar}, #32]",
+                "add {ar}, {ar}, #64",
+                "stp q4, q5, [{ai}]",
+                "stp q6, q7, [{ai}, #32]",
+                "add {ai}, {ai}, #64",
+                "subs {n}, {n}, #1",
+                "b.ne 2b",
+                ar = inout(reg) ar.as_mut_ptr() => _,
+                ai = inout(reg) ai.as_mut_ptr() => _,
+                xr = inout(reg) xr.as_ptr() => _,
+                xi = inout(reg) xi.as_ptr() => _,
+                hr = inout(reg) hr.as_ptr() => _,
+                hi = inout(reg) hi.as_ptr() => _,
+                n = inout(reg) steps => _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack),
+            );
+        }
+    }
+    for k in steps * 16..n {
+        let (a, b, c, d) = (xr[k], xi[k], hr[k], hi[k]);
+        ar[k] = (-b).mul_add(d, a.mul_add(c, ar[k]));
+        ai[k] = b.mul_add(c, a.mul_add(d, ai[k]));
     }
 }
 
@@ -893,6 +1071,10 @@ pub struct State {
     ready: bool,
     /// The playing lane's windows are set up (zero latency).
     live: bool,
+    /// The windows were not kept up: the last call read its blocks' windows
+    /// from the input history (`Fir::whole_calls`). A call that needs them
+    /// sets them up again from the history first.
+    win_stale: bool,
     rise_want: (usize, u8),
     rise_ready: bool,
     zero_latency: bool,
@@ -942,6 +1124,56 @@ pub struct State {
 }
 
 impl State {
+    /// What `State::new(fir)` gives, without allocating or freeing: every
+    /// buffer zeroed, every lane, flag and position as new (a second filter's
+    /// sums dropped, their capacity kept). For a host that starts its signal
+    /// over on the audio thread (the Android port; the plugin's
+    /// `render::start_over` builds new states on the host's main thread).
+    /// `fir` is the filter set this state was made for.
+    pub fn reset(&mut self, fir: &Fir) {
+        let zl = fir.timing == Timing::ZeroLatency;
+        self.small.clear();
+        if zl {
+            self.big.clear();
+            self.rise.clear();
+        } else {
+            // Never allocated without zero latency (`Lane::default`): nothing to free.
+            self.big = Lane::default();
+            self.rise = Lane::default();
+        }
+        (self.on_big, self.started, self.ready, self.live, self.win_stale) = (false, false, false, false, false);
+        (self.rise_want, self.rise_ready, self.zero_latency) = ((NONE, 0), false, zl);
+        self.swin.fill(0.0);
+        self.swin_nz.fill(0);
+        self.sfill = 0;
+        self.pre_slot.fill(0);
+        self.job_slot.fill(0);
+        (self.fill, self.bm) = (0, fir.b_top());
+        self.win.fill(0.0);
+        self.win_nz.fill(0);
+        self.cur_re.fill(0.0);
+        self.cur_im.fill(0.0);
+        self.cur_nz.fill(false);
+        self.pre_re.fill(0.0);
+        self.pre_im.fill(0.0);
+        self.pre_nz.fill(false);
+        self.pre2_re.clear();
+        self.pre2_im.clear();
+        self.pre2_nz.clear();
+        self.pre2_key = (NO_TAG, NONE);
+        self.acc_re.fill(0.0);
+        self.acc_im.fill(0.0);
+        self.fft.time.fill(0.0);
+        #[cfg(target_arch = "aarch64")]
+        self.fft.work.clear();
+        self.fft.spec.fill(Complex::new(0.0, 0.0));
+        self.fft.scratch.fill(Complex::new(0.0, 0.0));
+        self.fifo.fill(0.0);
+        (self.emit, self.emit_valid, self.job_t, self.job_done, self.job_valid) = (0, false, 0, 0, false);
+        self.donor_map.fill(NO_DONOR);
+        (self.has_donor, self.work) = (false, 0.0);
+    }
+
     pub fn new(fir: &Fir) -> State {
         let bm = fir.b_top();
         let (ni, no) = (fir.inputs.len(), fir.outputs.len());
@@ -955,6 +1187,7 @@ impl State {
             started: false,
             ready: false,
             live: false,
+            win_stale: false,
             rise_want: (NONE, 0),
             rise_ready: false,
             zero_latency: zl,
@@ -984,6 +1217,8 @@ impl State {
                 time: vec![0.0; 2 * bm],
                 spec: vec![Complex::new(0.0, 0.0); bm + 1],
                 scratch: vec![Complex::new(0.0, 0.0); fir.scratch_len.max(1)],
+                #[cfg(target_arch = "aarch64")]
+                work: crate::fft::Work::new(bm),
             },
             fifo: vec![0.0; if zl { 0 } else { 2 * no * bm }],
             emit: 0,
@@ -1191,6 +1426,17 @@ impl State {
         if !self.live {
             self.activate(fir, false, now, hist, hist_end);
         }
+        // A host with a fixed call: a call of whole blocks from a block's
+        // start reads every block's window from the input history in one
+        // copy, instead of the new half into the window, the window into
+        // the transform and the window shifted at the block's end. The
+        // samples are the same ones, so is the output. The windows are then
+        // stale: a call that is not whole blocks sets them up again first.
+        let direct = W::DIRECT && fir.whole_calls && fir.levels.len() == 1 && self.fill == 0 && n % fir.levels[0].b == 0;
+        if self.win_stale && !direct {
+            self.activate(fir, false, now, hist, hist_end);
+        }
+        self.win_stale = direct;
 
         // Block size: down to the small lane at once; up once a lane is filled.
         let want = fir.level_for(want_n);
@@ -1262,7 +1508,7 @@ impl State {
             // the granule bits say silence the window already holds zeros
             // (zeroed at every block end and activation): nothing to read.
             for (i, &c) in fir.inputs.iter().enumerate() {
-                if !silence.any(c, t, len) {
+                if direct || !silence.any(c, t, len) {
                     continue;
                 }
                 let src = unsafe { std::slice::from_raw_parts(ins[c].add(t), len) };
@@ -1273,8 +1519,10 @@ impl State {
             let seg_end = now + (t + len) as u64;
             let block_end = self.fill + len == b;
             let last = t + len == n;
+            // The history's samples after this segment.
+            let back = (hist_end - seg_end) as usize;
             for i in 0..ni {
-                if self.win_nz[i] == 0 {
+                if if direct { hist.is_zero(fir.inputs[i], back, 2 * b) } else { self.win_nz[i] == 0 } {
                     self.cur_nz[i] = false;
                     continue;
                 }
@@ -1283,8 +1531,12 @@ impl State {
                         continue;
                     }
                 }
-                let w0 = i * 2 * self.bm;
-                self.fft.time[..2 * b].copy_from_slice(&self.win[w0..w0 + 2 * b]);
+                if direct {
+                    hist.copy_window(fir.inputs[i], back, &mut self.fft.time[..2 * b]);
+                } else {
+                    let w0 = i * 2 * self.bm;
+                    self.fft.time[..2 * b].copy_from_slice(&self.win[w0..w0 + 2 * b]);
+                }
                 let ci = i * (self.bm + 1);
                 self.fft.forward(lv, &mut self.cur_re[ci..ci + bins], &mut self.cur_im[ci..ci + bins]);
                 self.cur_nz[i] = true;
@@ -1303,7 +1555,7 @@ impl State {
                 if parts > 1 {
                     self.push_cur(fir, &mut lane, seg_end);
                 }
-                for i in 0..ni {
+                for i in 0..if direct { 0 } else { ni } {
                     shift_window(&mut self.win[i * 2 * self.bm..], b, &mut self.win_nz[i]);
                 }
                 self.fill = 0;
@@ -2034,6 +2286,33 @@ mod tests {
     /// renders bit for bit as the instance's ring, through block size
     /// changes, wrapping many times.
     #[test]
+    fn a_reset_state_renders_as_a_new_one() {
+        for timing in [Timing::ZeroLatency, Timing::Fixed(256)] {
+            let (pairs, x) = setup(21, 3, 2, 700, 9000);
+            let (_, other) = setup(22, 3, 2, 700, 9000);
+            let calls = [64usize, 100, 512, 33, 1024, 700, 2048, 77];
+            let a = run(&pairs, timing, 1024, 64, &calls, &x, 2, 0, false);
+            // Renders other input first (every lane, window and spectrum
+            // dirty), then resets and renders A's input from the start.
+            let mut b = run(&pairs, timing, 1024, 64, &calls, &other, 2, 0, false);
+            b.st.reset(&b.fir);
+            let total: usize = calls.iter().sum();
+            (b.y, b.rendering, b.from) = (vec![vec![0.0; total]; 2], false, None);
+            let mut hist = History::new(x.len());
+            let mut pos = 0;
+            for &n in &calls {
+                let ins: Vec<*const f32> = x.iter().map(|c| c[pos..].as_ptr()).collect();
+                let bits = push(&mut hist, &x, pos, n, false);
+                b.call(&ins, &bits, &hist, pos, n, CLOCK_START + pos as u64, None, false);
+                pos += n;
+            }
+            for (ya, yb) in a.y.iter().zip(&b.y) {
+                assert!(ya.iter().zip(yb).all(|(p, q)| p.to_bits() == q.to_bits()), "{timing:?}: a reset state renders differently");
+            }
+        }
+    }
+
+    #[test]
     fn a_shorter_history_ring_renders_the_same() {
         const SHORT: usize = MAX_TAPS + 4 * 1024;
         fn drive<const R: usize>(fir: &Fir, x: &[Vec<f32>], calls: &[usize], n_out: usize) -> (Vec<Vec<u32>>, Vec<usize>) {
@@ -2358,6 +2637,61 @@ mod tests {
         let (pairs, x) = setup(9, 2, 2, 1500, total);
         let got = run(&pairs, Timing::ZeroLatency, 2048, 32, &calls, &x, 2, 0, false);
         check(&got.y, &direct(&pairs, &x, 2, total, 0), 0, "B=32, 47 partitions");
+    }
+
+    #[test]
+    fn the_block_of_a_fixed_call() {
+        // The call itself, or halved down to MAX_B, when that is a power of
+        // two or three times one; none for any other call (powers of two then).
+        for (call, want) in [(768, Some(768)), (192, Some(192)), (384, Some(384)), (3072, Some(1536)), (6144, Some(1536)), (4096, Some(2048)), (64, Some(64)), (96, Some(96)), (3840, None), (960, None), (100, None), (441, None), (177, None), (31, None), (48, Some(48)), (24, None), (0, None)] {
+            assert_eq!(call_block(call), want, "call of {call}");
+        }
+    }
+
+    /// A host with a fixed call (`Fir::new_for`): one block size, the call
+    /// (not a power of two), exact; whole calls read their windows from the
+    /// history and render what the windows kept up render, value for value;
+    /// calls of other lengths in between stay exact.
+    #[test]
+    fn a_fixed_call_is_one_block_and_exact() {
+        let mk = |pairs: &Pairs| pairs.iter().map(|(i, o, t)| Pair { input: *i, output: *o, taps: t.clone() }).collect::<Vec<Pair>>();
+        for (call, taps, calls) in [
+            (768usize, 2003usize, vec![768usize; 14]),
+            (192, 700, [vec![192; 12], vec![100, 92, 50, 334, 192], vec![192; 12]].concat()),
+            (1536, 1500, vec![3072, 3072, 1536, 3072]),
+        ] {
+            let total: usize = calls.iter().sum();
+            let (pairs, mut x) = setup(5, 6, 2, taps, total);
+            // Input 2: silent stretches (windows that are never transformed).
+            let gap = total / 3..total / 3 + 5 * call / 2;
+            x[2][gap].iter_mut().for_each(|v| *v = 0.0);
+            let want = direct(&pairs, &x, 2, total, 0);
+            let drive = |fir: Fir| {
+                let mut r = Run::new(&pairs, Timing::ZeroLatency, 1024, 32, 0, 2, total, 0);
+                r.st = State::new(&fir);
+                r.fir = fir;
+                let mut hist = History::new(x.len());
+                let mut pos = 0;
+                for &n in &calls {
+                    let ins: Vec<*const f32> = x.iter().map(|c| c[pos..].as_ptr()).collect();
+                    let bits = push(&mut hist, &x, pos, n, false);
+                    r.call(&ins, &bits, &hist, pos, n, CLOCK_START + pos as u64, None, false);
+                    pos += n;
+                }
+                r
+            };
+            let fixed = drive(Fir::new_for(mk(&pairs), Timing::ZeroLatency, 1024, call, true).unwrap());
+            assert_eq!(fixed.fir.blocks(), [call], "one block size, the call's");
+            assert!(fixed.fir.whole_calls);
+            check(&fixed.y, &want, 0, &format!("a fixed call of {call}"));
+            // The same blocks with the windows kept up (no fixed call declared).
+            let kept = drive(Fir::with_sizes(mk(&pairs), Timing::ZeroLatency, vec![call], 0).unwrap());
+            for (a, b) in fixed.y.iter().zip(&kept.y) {
+                assert!(a.iter().zip(b).all(|(p, q)| p == q), "call of {call}: windows from the history changed the output");
+            }
+            // Without a fixed call the blocks are powers of two, as before.
+            assert_eq!(Fir::new_for(mk(&pairs), Timing::ZeroLatency, 1024, call, false).unwrap().blocks(), Fir::new(mk(&pairs), Timing::ZeroLatency, 1024, call).unwrap().blocks());
+        }
     }
 
     #[test]

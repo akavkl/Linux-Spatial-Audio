@@ -1,0 +1,31 @@
+[package]
+name = "lsa-core"
+version = "3.0.7"
+edition = "2024"
+description = "Linux Spatial Audio's renderer, everything but the PipeWire, WirePlumber and LADSPA glue: HRTF and SOFA, the designs, the convolution engine and the fused passes; used by the LADSPA plugin and by the Android port (/mnt/User_data/Android_spatial_audio)"
+publish = false
+
+[dependencies]
+# Real FFTs for the convolution engine (it brings rustfft, which picks AVX+FMA at runtime).
+# Only `process_with_scratch` with preallocated scratch is used in run(): no allocations.
+realfft = "3.5"
+
+[features]
+# Hand-written AVX2/FMA kernel with a runtime CPU check and a portable fallback.
+# Without it, the portable kernel is auto-vectorized for the CPU given in
+# RUSTFLAGS (generate.py builds with -C target-cpu=native).
+intrinsics = []
+# Test-only helpers the plugin's own tests call (a dev-dependency feature: never in a build
+# generate.py installs), and no disk cache under test (`cache::dir`).
+test-api = []
+# Android (the port's audioserver build): the output pass's precompiled rows for 0-12 live
+# outputs only (HAL outputs are 12 channels at most there) and the 35-output row, which plays
+# any larger count padded with silent positions (`render`). The user's decision, 2026-12-12.
+out-rows-12 = []
+
+# Only for the core's own tests: a path dependency is built with its consumer's profile.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"   # the worker catches panics in design code (catch_unwind); extern "C" entry points still abort

@@ -442,6 +442,15 @@ pub(crate) fn best_block(n_in: usize, n_out: usize, n_pairs: usize, taps: usize)
     best_b
 }
 
+/// The status's words for a filter set's block sizes: the largest one worth
+/// using, or the one block of a host with a fixed call (`Fir::new_for`).
+fn fir_blocks(cfg: &Config, rate: u32, timing: Timing, fir: &Fir, b_max: usize) -> String {
+    match (timing, cfg.fixed_quantum.then(|| engine::call_block(cfg.smallest_quantum(rate))).flatten()) {
+        (Timing::ZeroLatency, Some(_)) => format!("blocks of {}", fir.small_block()),
+        _ => format!("blocks up to {b_max}"),
+    }
+}
+
 /// The hidden `test_fir` file: one filter per line, `input output tap0 tap1 ...`.
 fn load_test_fir(path: &str, n_in: usize) -> Result<Vec<Pair>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("test_fir {path}: {e}"))?;
@@ -570,7 +579,8 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
     let taps = pairs.iter().map(|p| p.taps.len()).max().unwrap_or(1);
     let n_in = pairs.iter().map(|p| p.input).collect::<std::collections::BTreeSet<_>>().len();
     let b_max = best_block(n_in, 2, pairs.len(), taps);
-    let fir = Fir::new(pairs, timing, b_max, cfg.smallest_quantum(rate))?;
+    let fir = Fir::new_for(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum)?;
+    let blocks = fir_blocks(cfg, rate, timing, &fir, b_max);
     Ok(Design {
         energy,
         gains,
@@ -583,7 +593,7 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
         no_headroom: false,
         tables: Some(tables),
         feeds: None,
-        rendering: format!("headphones: {what} from {} ({:?}, blocks up to {b_max})", cfg.hrtf, timing),
+        rendering: format!("headphones: {what} from {} ({:?}, {blocks})", cfg.hrtf, timing),
         imaginary: Vec::new(),
         comp: Compensation::none(),
         bass: None,
@@ -650,7 +660,7 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
         for p in &pairs {
             live |= 1 << p.output;
         }
-        let f = Fir::new(pairs, timing, b_max, cfg.smallest_quantum(rate))?;
+        let f = Fir::new_for(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum)?;
         rendering = format!("{rendering} + test filters ({:?}, up to {b_max}-sample blocks)", f.timing);
         fir = Some(f);
         gain_delay = d;
@@ -813,7 +823,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
     check_direct_limit(tau + d, &comp)?;
     let n_pairs = pairs.len();
     let b_max = best_block(v.virt.len(), 2, n_pairs, taps + d);
-    let fir = Fir::new(pairs, timing, b_max, cfg.smallest_quantum(rate)).map_err(|e| {
+    let fir = Fir::new_for(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum).map_err(|e| {
         if comp.max_delay() > 0 { format!("{e} (with the speaker distances' delay of up to {} samples)", comp.max_delay()) } else { e }
     })?;
     let pair_names: Vec<String> = v.pairs.iter().map(|&(a, b)| format!("{}/{}", NAMES[a], NAMES[b])).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
