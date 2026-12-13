@@ -164,6 +164,10 @@ pub struct InputPass<'a> {
     pub quiet: &'a mut [u32; 64],
     /// The clean copies: input c at `c * CLEAN_STRIDE` (N_IN x CLEAN_STRIDE).
     pub clean: &'a mut [f32],
+    /// Bit c: input c may carry signal. An input outside it is silent by the
+    /// host's word (`render::Instance::set_live_inputs`) and is not read: no
+    /// scan, zeros for its history. All ones when the host says nothing.
+    pub live: u64,
     /// Out: samples that were not finite and were set to 0.
     pub replaced: u64,
 }
@@ -186,6 +190,14 @@ pub unsafe fn input_pass<const N_IN: usize, const HIST: bool>(p: &mut InputPass)
     let mut active = 0u64;
     let clean_base = p.clean.as_mut_ptr();
     for c in 0..N_IN {
+        if p.live >> c & 1 == 0 {
+            // Silent by the host's word: as an input of zeros, without reading it.
+            if HIST {
+                p.hist.push_silence(c, n, &mut p.bits[c]);
+            }
+            p.quiet[c] = p.quiet[c].saturating_add(n as u32);
+            continue;
+        }
         let x = unsafe { std::slice::from_raw_parts(p.ins[c], n) };
         let mut s = if HIST { p.hist.push_scan(c, x, &mut p.bits[c]) } else { scan(x) };
         if s.non_finite {
@@ -957,7 +969,7 @@ mod tests {
                 unsafe { want_hist.push(&ins_clean, want_active, n) };
             }
             let (active, replaced) = {
-                let mut p = InputPass { ins: &mut ins, n, hist: &mut hist, bits: &mut bits, quiet: &mut quiet, clean: &mut clean, replaced: 0 };
+                let mut p = InputPass { ins: &mut ins, n, hist: &mut hist, bits: &mut bits, quiet: &mut quiet, clean: &mut clean, live: u64::MAX, replaced: 0 };
                 let a = unsafe { input_pass::<N, HIST>(&mut p) };
                 (a, p.replaced)
             };
@@ -1036,6 +1048,74 @@ mod tests {
         input_pass_case::<64, true>();
     }
 
+    /// The host's live mask (`InputPass::live`): an input outside it is not
+    /// read (here it holds signal and samples that are not finite), and the
+    /// pass leaves what it leaves for an input of zeros.
+    fn live_mask_case<const N: usize, const HIST: bool>() {
+        let mut r = Rng(0x51ed_270b_1f0c_93a7 ^ N as u64 ^ (HIST as u64) << 9);
+        let (mut hist, mut want_hist) = (History::new(N), History::new(N));
+        let (mut bits, mut want_bits) = ([[0u64; GWORDS]; 64], [[0u64; GWORDS]; 64]);
+        let (mut quiet, mut want_quiet) = ([u32::MAX; 64], [u32::MAX; 64]);
+        let (mut clean, mut want_clean) = (vec![0f32; N * CLEAN_STRIDE], vec![0f32; N * CLEAN_STRIDE]);
+        let lens = [1024, 1, 33, 8192, 5000, 8192, 8192, 777, 8192, 64, 8192, 8192, 8192, 100, 8192];
+        for (call, &n) in lens.iter().enumerate() {
+            // Changes between calls: an input goes in and out of the mask with a signal in its ring.
+            let live = match call % 4 {
+                0 => 0,
+                1 => u64::MAX,
+                _ => (0..4).fold(0u64, |m, _| m << 16 | r.below(1 << 16) as u64),
+            };
+            let x: Vec<Vec<f32>> = (0..N).map(|c| signal(&mut r, c, n, call)).collect();
+            let mut masked = x.clone();
+            let mut zeroed = x.clone();
+            for c in (0..N).filter(|&c| live >> c & 1 == 0) {
+                masked[c][r.below(n)] = f32::NAN;
+                zeroed[c].iter_mut().for_each(|v| *v = 0.0);
+            }
+            let mut ins: Vec<*const f32> = masked.iter().map(|c| c.as_ptr()).collect();
+            let mut want_ins: Vec<*const f32> = zeroed.iter().map(|c| c.as_ptr()).collect();
+            let (active, replaced) = {
+                let mut p = InputPass { ins: &mut ins, n, hist: &mut hist, bits: &mut bits, quiet: &mut quiet, clean: &mut clean, live, replaced: 0 };
+                (unsafe { input_pass::<N, HIST>(&mut p) }, p.replaced)
+            };
+            let (want_active, want_replaced) = {
+                let mut p = InputPass {
+                    ins: &mut want_ins,
+                    n,
+                    hist: &mut want_hist,
+                    bits: &mut want_bits,
+                    quiet: &mut want_quiet,
+                    clean: &mut want_clean,
+                    live: u64::MAX,
+                    replaced: 0,
+                };
+                (unsafe { input_pass::<N, HIST>(&mut p) }, p.replaced)
+            };
+            assert_eq!(active, want_active, "N={N} HIST={HIST} call {call}: active mask");
+            assert_eq!(active & !live & (u64::MAX >> (64 - N)), 0, "N={N} HIST={HIST} call {call}: no input outside the mask is active");
+            assert_eq!(replaced, want_replaced, "N={N} HIST={HIST} call {call}: samples replaced");
+            assert_eq!(&quiet[..N], &want_quiet[..N], "N={N} HIST={HIST} call {call}: quiet counters");
+            for c in (0..N).filter(|&c| live >> c & 1 == 0) {
+                assert!(ins[c] == masked[c].as_ptr(), "N={N} HIST={HIST} call {call} channel {c}: not redirected");
+            }
+            if HIST {
+                assert_eq!(&bits[..N], &want_bits[..N], "N={N} call {call}: granule bits");
+                if let Err(e) = hist.same_as(&want_hist) {
+                    panic!("N={N} call {call}: history differs: {e}");
+                }
+            }
+        }
+        assert!(lens.iter().sum::<usize>() > 2 * RING, "the test must wrap the ring");
+    }
+
+    #[test]
+    fn an_input_outside_the_live_mask_is_silence_unread() {
+        live_mask_case::<35, false>();
+        live_mask_case::<35, true>();
+        live_mask_case::<64, false>();
+        live_mask_case::<64, true>();
+    }
+
     /// The input pass against the old path (an early-exit scan per input,
     /// then `History::push`), per call: `cargo test --release bench_input_pass -- --ignored --nocapture`.
     #[test]
@@ -1069,7 +1149,7 @@ mod tests {
                 t_old = t_old.min(t0.elapsed().as_secs_f64() / reps as f64);
                 let t0 = std::time::Instant::now();
                 for _ in 0..reps {
-                    let mut p = InputPass { ins: &mut ins_new, n, hist: &mut h_new, bits: &mut bits, quiet: &mut quiet, clean: &mut clean, replaced: 0 };
+                    let mut p = InputPass { ins: &mut ins_new, n, hist: &mut h_new, bits: &mut bits, quiet: &mut quiet, clean: &mut clean, live: u64::MAX, replaced: 0 };
                     std::hint::black_box(unsafe { input_pass::<N, true>(&mut p) });
                 }
                 t_new = t_new.min(t0.elapsed().as_secs_f64() / reps as f64);
@@ -1090,7 +1170,7 @@ mod tests {
                 s_old = s_old.min(t0.elapsed().as_secs_f64() / reps as f64);
                 let t0 = std::time::Instant::now();
                 for _ in 0..reps {
-                    let mut p = InputPass { ins: &mut ins_new, n, hist: &mut h_new, bits: &mut bits, quiet: &mut quiet, clean: &mut clean, replaced: 0 };
+                    let mut p = InputPass { ins: &mut ins_new, n, hist: &mut h_new, bits: &mut bits, quiet: &mut quiet, clean: &mut clean, live: u64::MAX, replaced: 0 };
                     std::hint::black_box(unsafe { input_pass::<N, false>(&mut p) });
                 }
                 s_new = s_new.min(t0.elapsed().as_secs_f64() / reps as f64);

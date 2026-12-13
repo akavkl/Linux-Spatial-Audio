@@ -118,6 +118,161 @@ pub struct RenderSet {
     /// instance takes it to play, or keeps the one playing when it is the
     /// same; a copy left here is freed with the set.
     pub eq: Option<Box<crate::eqk::EqRun>>,
+    /// A design that follows the listener (`Design::track`): its filters as
+    /// they are now.
+    pub follow: Option<Box<Follow>>,
+}
+
+/// The filters of a design that follows the listener: two copies of the
+/// design's filter set, the one that plays and the one written for the
+/// listener's rotation, and which rotation each pair of each copy was made
+/// for. All of it is the audio thread's after the set is built.
+pub struct Follow {
+    pub firs: [engine::Fir; 2],
+    /// The copy that plays.
+    pub cur: usize,
+    /// Per copy and pair: the serial of the rotation its filter was made
+    /// for (0: facing the stage, the design's own filter).
+    pair_ver: [Vec<u32>; 2],
+    /// Per position: the mesh face its direction was last found in.
+    hint: [usize; N_POS],
+    /// The other copy was written for this call: both render its first
+    /// chunk, crossfaded, and the other one plays on.
+    pub turning: bool,
+    /// Nothing of this set has been heard yet (a new set, or the signal
+    /// started over): its first filters go straight into the playing copy.
+    fresh: bool,
+    /// Among the pairs that wait for the listener's rotation, where the
+    /// next call starts: they take turns when a call cannot afford them all.
+    next_pair: usize,
+    /// An input counts for this many samples after it last carried signal:
+    /// the filters' length and the window a block reads.
+    horizon: u32,
+    scratch: engine::Replace,
+    taps: Vec<f32>,
+    tmp: Vec<f32>,
+    /// Both copies' outputs for a chunk: 2 x outputs x CHUNK.
+    pub y: Vec<f32>,
+}
+
+/// A turn's new filters are all in place within this long: a call that
+/// long writes them all, a shorter one its share (two at least). A filter
+/// costs tens of microseconds to make, whatever the call's length: all of a
+/// bed's at once fit a mixer's 20 ms cycle and overrun a 4 ms one.
+const FOLLOW_SPREAD_S: f32 = 0.02;
+
+impl Follow {
+    fn new(t: &design::Track, fir: &engine::Fir) -> Follow {
+        let pairs = fir.pairs();
+        let len = (0..pairs).map(|p| fir.pair(p).2).max().unwrap_or(1);
+        let mut y = vec![0.0; 2 * fir.outputs.len() * crate::CHUNK];
+        engine::prefault(&mut y);
+        debug_assert!(t.pad + t.bank.taps <= len);
+        Follow {
+            firs: [fir.copy(), fir.copy()],
+            cur: 0,
+            pair_ver: [vec![0; pairs], vec![0; pairs]],
+            hint: [0; N_POS],
+            turning: false,
+            fresh: true,
+            next_pair: 0,
+            horizon: (len + fir.window()) as u32,
+            scratch: fir.replace_scratch(),
+            taps: vec![0.0; len],
+            tmp: vec![0.0; t.bank.taps],
+            y,
+        }
+    }
+
+    /// The signal starts over (`render::Instance::restart`): the filters stay.
+    pub fn restart(&mut self) {
+        (self.turning, self.fresh) = (false, true);
+    }
+
+    /// Before the set renders a sub-block of `n` samples: if a pair whose
+    /// input carried signal within `horizon` (`quiet`: samples since each
+    /// input last did) plays a filter made for another rotation than the
+    /// listener's (`rot`, `serial`; 0: facing the stage), the other copy is
+    /// made ready and `turning` set: those pairs' filters for the
+    /// listener's rotation, as many as the call affords
+    /// (`FOLLOW_SPREAD_S`), every other pair as it plays. A set that has not
+    /// been heard yet takes them straight into the copy that plays: it
+    /// starts where the listener faces, with no crossfade from the stage.
+    /// `base`: the design's own filter set (a listener facing the stage).
+    /// Real-time safe.
+    pub fn update(&mut self, t: &design::Track, base: &engine::Fir, rot: &[[f64; 3]; 3], serial: u32, quiet: &[u32; 64], n: usize) {
+        if self.turning {
+            return;
+        }
+        // (heard from this call on, whether or not a filter is made in it)
+        let fresh = std::mem::take(&mut self.fresh);
+        let (cur, next) = (self.cur, self.cur ^ 1);
+        let pairs = self.pair_ver[cur].len();
+        let (mut live, mut waiting) = (0, 0);
+        for p in 0..pairs {
+            if quiet[self.firs[cur].pair(p).0] < self.horizon {
+                live += 1;
+                waiting += usize::from(self.pair_ver[cur][p] != serial);
+            }
+        }
+        if waiting == 0 {
+            return;
+        }
+        // (the design's own filters are copied, not made: all at once)
+        let spread = ((t.bank.rate as f32 * FOLLOW_SPREAD_S) as usize).max(1);
+        let mut budget = if serial == 0 { usize::MAX } else { (live * n).div_ceil(spread).max(2) };
+        let first = self.next_pair % pairs;
+        if fresh {
+            for k in 0..pairs {
+                let p = (first + k) % pairs;
+                let (input, ear, _) = self.firs[cur].pair(p);
+                if budget > 0 && quiet[input] < self.horizon && self.pair_ver[cur][p] != serial {
+                    budget -= 1;
+                    self.next_pair = p + 1;
+                    self.pair_ver[cur][p] = serial;
+                    self.make(t, base, cur, p, input, ear, rot, serial);
+                }
+            }
+            return;
+        }
+        for k in 0..pairs {
+            let p = (first + k) % pairs;
+            let (input, ear, _) = self.firs[next].pair(p);
+            if budget > 0 && quiet[input] < self.horizon && self.pair_ver[cur][p] != serial {
+                budget -= 1;
+                self.next_pair = p + 1;
+                if self.pair_ver[next][p] != serial {
+                    self.pair_ver[next][p] = serial;
+                    self.make(t, base, next, p, input, ear, rot, serial);
+                }
+            } else if self.pair_ver[next][p] != self.pair_ver[cur][p] {
+                // As it plays (a pair that waits its turn, or one whose input is silent).
+                let (a, b) = self.firs.split_at_mut(1);
+                let (dst, src) = if next == 0 { (&mut a[0], &b[0]) } else { (&mut b[0], &a[0]) };
+                dst.copy_pair(src, p);
+                self.pair_ver[next][p] = self.pair_ver[cur][p];
+            }
+        }
+        self.turning = true;
+    }
+
+    /// Pair `p` of copy `which`: the filter of its position's direction as
+    /// the rotation turns it (the design's own for a listener facing the stage).
+    #[allow(clippy::too_many_arguments)]
+    fn make(&mut self, t: &design::Track, base: &engine::Fir, which: usize, p: usize, input: usize, ear: usize, r: &[[f64; 3]; 3], serial: u32) {
+        if serial == 0 {
+            self.firs[which].copy_pair(base, p);
+            return;
+        }
+        let d = t.dirs[input];
+        let u = [0, 1, 2].map(|i| r[i][0] * d[0] + r[i][1] * d[1] + r[i][2] * d[2]);
+        let (face, w) = t.set.weights_unit(u, self.hint[input]);
+        self.hint[input] = face;
+        let n = t.pad + t.bank.taps;
+        self.taps[..t.pad].iter_mut().for_each(|x| *x = 0.0);
+        t.bank.filter(&t.set, &w, ear, &mut self.tmp, &mut self.taps[t.pad..n]);
+        self.firs[which].set_pair(p, &self.taps[..n], &mut self.scratch);
+    }
 }
 
 impl RenderSet {
@@ -128,8 +283,15 @@ impl RenderSet {
 }
 
 impl RenderSet {
+    /// The filter state a set of `design` renders with.
+    pub fn new_state(design: &Design) -> Option<engine::State> {
+        // (a design that follows the listener renders two filter sets at a turn)
+        design.fir.as_ref().map(|f| if design.track.is_some() { engine::State::new_pair(f) } else { engine::State::new(f) })
+    }
+
     pub fn boxed(design: Arc<Design>, serial: u32, n_in: usize) -> *mut RenderSet {
-        let fir = design.fir.as_ref().map(engine::State::new);
+        let fir = RenderSet::new_state(&design);
+        let follow = design.track.as_ref().zip(design.fir.as_ref()).map(|(t, f)| Box::new(Follow::new(t, f)));
         let nv = design.feeds.as_ref().map_or(0, |f| f.virt.len());
         let scratch = if nv > 0 { 2 * engine::MAX_B } else { 0 };
         let mut feeds = vec![0.0; nv * crate::CHUNK];
@@ -206,6 +368,7 @@ impl RenderSet {
             feed_plan: Plan::with_capacity(n_in, nv.max(1)),
             feed_key: None,
             mix_scratch: std::cell::RefCell::new(mix),
+            follow,
         }))
     }
 }

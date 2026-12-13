@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::geometry::{Mesh, Vec3};
 use crate::hash::xxh64;
-use crate::hrtf::{HeadphoneSh, HrtfSet, ShFit};
+use crate::hrtf::{Bank, HeadphoneSh, HrtfSet, ShFit};
 use crate::sh::NCH;
 
 const MAGIC: [u8; 8] = *b"SPAHRTF\0";
@@ -30,6 +30,7 @@ const HEADER: usize = 64;
 const WHAT_SET: u32 = 1;
 const WHAT_SH: u32 = 2;
 const WHAT_GEQ: u32 = 3;
+const WHAT_BANK: u32 = 4;
 
 /// The plugin's build hash (`build.rs`).
 pub fn build_hash() -> u64 {
@@ -96,6 +97,10 @@ impl Key {
 
     fn geq_name(&self, rate: u32) -> String {
         format!("{}-{rate}.geq", self.stem())
+    }
+
+    fn bank_name(&self, rate: u32) -> String {
+        format!("{}-{rate}.bank", self.stem())
     }
 }
 
@@ -357,6 +362,29 @@ pub fn save_sh(dir: &Path, key: &Key, rate: u32, h: &HeadphoneSh) -> std::io::Re
     store(dir, &key.sh_name(rate), key, WHAT_SH, rate, &sh_payload(h))
 }
 
+/// The minimum-phase bank of a SOFA file at `rate` (`hrtf::Bank`).
+pub fn load_bank(dir: &Path, key: &Key, rate: u32) -> Option<Bank> {
+    let b = load(dir, &key.bank_name(rate), key, WHAT_BANK, rate)?;
+    let mut r = R { b: &b };
+    let taps = r.u32()? as usize;
+    let points = r.u32()? as usize;
+    let ir = r.f32s()?;
+    (r.b.is_empty() && taps > 0 && points > 0 && ir.len() == points * 2 * taps).then(|| Bank::from_parts(rate, taps, ir))
+}
+
+pub fn save_bank(dir: &Path, key: &Key, b: &Bank) -> std::io::Result<()> {
+    let mut w = W(Vec::with_capacity(16 + 4 * b.ir.len()));
+    w.u32(b.taps as u32);
+    w.u32(b.points() as u32);
+    w.f32s(&b.ir);
+    store(dir, &key.bank_name(b.rate), key, WHAT_BANK, b.rate, &w.0)
+}
+
+/// Whether the bank for `rate` is on disk, judged as `has_sh` judges.
+pub fn has_bank(dir: &Path, key: &Key, rate: u32) -> bool {
+    has(dir, &key.bank_name(rate), key, WHAT_BANK, rate)
+}
+
 /// Whether SH filters for `rate` are on disk, judged by the header and the
 /// file length only (the checksum is checked when they are loaded).
 /// The key of a GraphicEQ's FIR (per-speaker EQ): its points' XXH64 in place
@@ -382,13 +410,17 @@ pub fn save_geq(dir: &Path, key: &Key, rate: u32, taps: &[f32], dev: f64) -> std
 }
 
 pub fn has_sh(dir: &Path, key: &Key, rate: u32) -> bool {
+    has(dir, &key.sh_name(rate), key, WHAT_SH, rate)
+}
+
+fn has(dir: &Path, name: &str, key: &Key, what: u32, rate: u32) -> bool {
     use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(dir.join(key.sh_name(rate))) else { return false };
+    let Ok(mut f) = std::fs::File::open(dir.join(name)) else { return false };
     let mut h = [0u8; HEADER];
     if f.read_exact(&mut h).is_err() {
         return false;
     }
-    let Some((len, _)) = check_header(&h, key, WHAT_SH, rate) else { return false };
+    let Some((len, _)) = check_header(&h, key, what, rate) else { return false };
     f.metadata().is_ok_and(|m| m.len() == HEADER as u64 + len)
 }
 

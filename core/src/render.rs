@@ -25,13 +25,16 @@ use crate::{eqk, objects, rotation, sh};
 
 const _: () = assert!(N_POS <= 64 && sh::NCH <= 64, "channels must fit the u64 masks");
 
+/// A listener facing the stage (`Instance::set_listener`).
+const FACING: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
 /// Crossfade between designs.
 const FADE_S: f32 = 0.020;
 /// Headroom (beds): an input counts as carrying signal for this long after
 /// its last non-zero sample. The gain goes down to a lower target over DROP_S
 /// and up to a higher one over GLIDE_S; after silence (nothing carried signal
 /// for HOLD_S, as at an instance's start) it starts at its target.
-const HOLD_S: f32 = 2.0;
+pub const HOLD_S: f32 = 2.0;
 const GLIDE_S: f32 = 0.5;
 const DROP_S: f32 = 0.005;
 
@@ -136,10 +139,22 @@ pub struct Instance {
     /// (`set_scene_add`; none on Linux), valid for the next `render`'s samples.
     scene_add: [*const f32; sh::NCH],
     scene_add_n: usize,
+    /// The inputs the host may have written this call (`set_live_inputs`):
+    /// all ones unless the host says.
+    host_live: u64,
+    /// The outputs the host reads (`set_outputs_read`): all unless the host says.
+    host_reads: u64,
     /// `master_objects`: the rotation of the encoded scene, objects and
     /// added channels together, before it is rendered (`scene_turn_mut`;
     /// the identity on Linux: nothing).
     turn: Option<Box<rotation::Turn>>,
+    /// The listener's rotation (`set_listener`: stage directions into the
+    /// listener's frame; the identity until set) and its serial (0: the
+    /// identity; another for every other rotation set), and the last serial
+    /// given out.
+    listener: [[f64; 3]; 3],
+    listener_serial: u32,
+    listener_count: u32,
     /// Beds' headroom: on for `master` only (its inputs are independent
     /// channels; the scene's are not). Samples since each input last carried
     /// signal, the current gain, its target and per-sample step, and what the
@@ -258,7 +273,12 @@ impl Instance {
             scene: if objs.is_some() { vec![0.0; sh::NCH * SCENE_STRIDE] } else { Vec::new() },
             scene_add: [ptr::null(); sh::NCH],
             scene_add_n: 0,
+            host_live: u64::MAX,
+            host_reads: u64::MAX,
             turn: objs.is_some().then(|| Box::new(rotation::Turn::new())),
+            listener: FACING,
+            listener_serial: 0,
+            listener_count: 0,
             objects: objs,
             extra_latency,
             headroom: sink == Sink::Master,
@@ -340,6 +360,9 @@ impl Instance {
                     if let (Some(st), Some(fir)) = (set.fir.as_mut(), set.design.fir.as_ref()) {
                         st.reset(fir);
                     }
+                    if let Some(tn) = set.follow.as_mut() {
+                        tn.restart();
+                    }
                     set.ready = set.fir.is_none() && set.max_delay <= set.design.gain_delay;
                     if let Some(b) = set.stage.as_mut() {
                         b.reset();
@@ -390,6 +413,48 @@ impl Instance {
     /// computed again per tile. Real-time safe.
     pub fn scene_turn_mut(&mut self) -> Option<&mut rotation::Turn> {
         self.turn.as_deref_mut()
+    }
+
+    /// For a design that follows the listener (`Config::listener_turns`: the
+    /// headphones' per-position filters under a head tracker, the Android
+    /// port): the rotation that takes stage directions into the listener's
+    /// frame (x front, y left, z up); the identity, a listener facing the
+    /// stage, until set. From the next `render` the filters of the inputs
+    /// that carry signal become those of their positions' directions so
+    /// turned, each crossfaded from the one before over a call's first
+    /// chunk: all in that call if it is 20 ms long, a shorter call's share
+    /// at a time. Any other design ignores it. Real-time safe.
+    pub fn set_listener(&mut self, r: &[[f64; 3]; 3]) {
+        if *r == self.listener {
+            return;
+        }
+        self.listener = *r;
+        self.listener_serial = if *r == FACING {
+            0
+        } else {
+            self.listener_count = self.listener_count.wrapping_add(1).max(1);
+            self.listener_count
+        };
+    }
+
+    /// For a host that knows which of its inputs it wrote (the Android port:
+    /// its buses): bit i of `mask` says input i may carry signal in the next
+    /// `render`; an input outside it is taken as silent without being read
+    /// (its pointer may dangle). The mask stays until set again; all ones
+    /// (every input is scanned) until the host sets one. Not for the objects
+    /// of Master Objects, which the encoder reads. Real-time safe.
+    pub fn set_live_inputs(&mut self, mask: u64) {
+        self.host_live = mask;
+    }
+
+    /// For a host that reads only some of the 35 outputs (the Android port:
+    /// the positions its device has): bit o of `mask` says output o is read
+    /// after `render`. An output outside it that no design drives is left
+    /// unwritten instead of filled with zeros every call (33 of 35 on a
+    /// stereo device); its pointer must still be valid. The mask stays until
+    /// set again; all ones until the host sets one. Real-time safe.
+    pub fn set_outputs_read(&mut self, mask: u64) {
+        self.host_reads = mask;
     }
 
     /// The start of a call: `serial`, the host's configuration serial (a new
@@ -472,8 +537,14 @@ impl Instance {
         if !s.preparing.is_null() {
             need_hist |= needs_history(unsafe { &*s.preparing });
         }
-        // The engine's block size follows the caller's (chunks are at most CHUNK).
-        let want_n = n.min(CHUNK);
+        // Chunks are at most CHUNK samples. Filters with one block size for a
+        // host's fixed call (`Fir::new_for`) get chunks of whole blocks: a
+        // call of several blocks cut at CHUNK would render every block in
+        // two parts, each with a transform of every input (a call of 3840
+        // in blocks of 960 took 1.5 times as long on the phone).
+        let chunk = cur.design.fir.as_ref().and_then(|f| f.call_block()).map_or(CHUNK, |b| (CHUNK / b).max(1) * b);
+        // The engine's block size follows the caller's.
+        let want_n = n.min(chunk);
         if need_hist && !s.hist_on {
             s.hist.restart();
         }
@@ -504,8 +575,11 @@ impl Instance {
         // position joining the main group. Those are not live, so their
         // outputs hold zeros (the sets clear dead outputs), which the pass
         // keeps at zero and no limiter sees.
+        #[allow(unused_mut)]
+        let mut every_out = false;
         #[cfg(feature = "out-rows-12")]
         if n_live > fused::OUT_ROWS_MAX {
+            every_out = true;
             let mut padded = [0u8; N_POS];
             let mut k = 0;
             for &o in &live[..n_lim] {
@@ -525,6 +599,11 @@ impl Instance {
             n_lim += N_POS - n_live;
             (live, n_live) = (padded, k);
         }
+        // The outputs the sets fill with zeros when nothing reaches them:
+        // those the host reads (`set_outputs_read`; all by default), those
+        // the output pass runs over (the live ones, or every output, above)
+        // and the bass bus rows behind the 35.
+        let clear = if every_out { u64::MAX } else { s.host_reads | live_mask | !((1u64 << N_POS) - 1) };
         // The precompiled variants for this call.
         let input = fused::input_fn(n_in, s.hist_on);
         let render_cur = set_fn(n_in, cur);
@@ -581,6 +660,8 @@ impl Instance {
                     bits: &mut s.bits,
                     quiet: &mut s.quiet,
                     clean: &mut s.clean,
+                    // (Master Objects' inputs here are its scene's channels)
+                    live: if s.objects.is_some() { u64::MAX } else { s.host_live },
                     replaced: 0,
                 };
                 let active = unsafe { input(&mut p) };
@@ -589,6 +670,12 @@ impl Instance {
                 }
                 active
             };
+            // A listener who turns: the playing set's filters follow
+            // (`Follow::update`), for the inputs that carry signal (the quiet
+            // counters are this sub-block's).
+            if let (Some(tn), Some(tr), Some(base)) = (cur.follow.as_mut(), cur.design.track.as_ref(), cur.design.fir.as_ref()) {
+                tn.update(tr, base, &s.listener, s.listener_serial, &s.quiet, sub);
+            }
             if s.headroom {
                 // While a new set settles its bass stage, the old one plays alone.
                 let playing = if !s.fading.is_null() && s.fade_pos < s.fade_lead { s.fading } else { s.current };
@@ -597,7 +684,7 @@ impl Instance {
             }
             let mut t = 0;
             while t < sub {
-                let len = (sub - t).min(CHUNK);
+                let len = (sub - t).min(chunk);
                 let after = sub - t - len;
                 let at = done + t; // in the plugin's buffers
                 let mut ins_at = [ptr::null::<f32>(); 64];
@@ -625,6 +712,7 @@ impl Instance {
                     g0: t / GRAN,
                     hist: &s.hist,
                     delayed: &mut s.delayed,
+                    clear,
                     now,
                     want_n,
                     donor: None,
@@ -780,7 +868,10 @@ fn start_over(s: &mut Instance) {
     }
     for set in [s.current, s.preparing] {
         if let Some(set) = unsafe { set.as_mut() } {
-            set.fir = set.design.fir.as_ref().map(engine::State::new);
+            set.fir = RenderSet::new_state(&set.design);
+            if let Some(tn) = set.follow.as_mut() {
+                tn.restart();
+            }
             set.ready = set.fir.is_none() && set.max_delay <= set.design.gain_delay;
             if let Some(b) = set.stage.as_mut() {
                 b.reset();
@@ -881,6 +972,9 @@ struct SetCall<'a> {
     hist: &'a History,
     /// Gain-path inputs read late, where the history can't lend them in place.
     delayed: &'a mut [f32],
+    /// The outputs a set fills with zeros when nothing reaches them (bit o;
+    /// `Instance::set_outputs_read`).
+    clear: u64,
     now: u64,
     /// The caller's block size.
     want_n: usize,
@@ -935,7 +1029,9 @@ unsafe fn render_groups<const N_IN: usize>(c: &mut SetCall, set: &mut RenderSet)
         row[i] = unsafe { rows.add(i * CHUNK) as *const f32 };
     }
     for &o in idle_out.iter() {
-        unsafe { ptr::write_bytes(c.outs[o as usize], 0, len) };
+        if c.clear >> o & 1 != 0 {
+            unsafe { ptr::write_bytes(c.outs[o as usize], 0, len) };
+        }
     }
     // Per group: where its window starts in the rings (NONE: nothing to render in the rounds).
     const NONE: usize = usize::MAX;
@@ -955,7 +1051,7 @@ unsafe fn render_groups<const N_IN: usize>(c: &mut SetCall, set: &mut RenderSet)
             g.plan.rebuild_within(gains, N_IN, act, g.outs);
             g.plan_key = Some(act);
         }
-        unsafe { kernel::clear_dead(c.outs, &g.plan, len) };
+        unsafe { kernel::clear_dead(c.outs, &g.plan, len, c.clear) };
         if act == 0 {
             continue;
         }
@@ -1022,6 +1118,39 @@ unsafe fn render_groups<const N_IN: usize>(c: &mut SetCall, set: &mut RenderSet)
     }
 }
 
+/// The filters of a set that follows the listener (`worker::Follow`): the
+/// playing copy; or, in the chunk after the listener turned, both copies
+/// from one set of input transforms, the old one's output crossfaded into
+/// the new one's over the chunk, and the new copy plays on.
+///
+/// # Safety
+/// As `render_set`.
+unsafe fn render_follow(c: &mut SetCall, st: &mut engine::State, tn: &mut worker::Follow, silence: &Silence) {
+    let cur = tn.cur;
+    if !tn.turning {
+        unsafe { st.render(&tn.firs[cur], c.ins, c.outs, c.len, silence, c.hist, c.after, c.now, c.want_n, c.donor) };
+        return;
+    }
+    let (len, n_out) = (c.len, tn.firs[cur].outputs.len());
+    tn.y.iter_mut().for_each(|x| *x = 0.0);
+    let rows = tn.y.as_mut_ptr();
+    let (mut old, mut new) = ([ptr::null_mut::<f32>(); N_POS], [ptr::null_mut::<f32>(); N_POS]);
+    for (k, &o) in tn.firs[cur].outputs.iter().enumerate() {
+        old[o] = unsafe { rows.add(k * CHUNK) };
+        new[o] = unsafe { rows.add((n_out + k) * CHUNK) };
+    }
+    unsafe { st.render_pair(&tn.firs[cur], &old, &tn.firs[cur ^ 1], &new, c.ins, len, silence, c.hist, c.after, c.now, c.want_n) };
+    let step = 1.0 / len as f32;
+    for &o in tn.firs[cur].outputs.iter() {
+        let (a, b, out) = unsafe { (std::slice::from_raw_parts(old[o], len), std::slice::from_raw_parts(new[o], len), std::slice::from_raw_parts_mut(c.outs[o], len)) };
+        for (t, ((y, &p), &q)) in out.iter_mut().zip(a).zip(b).enumerate() {
+            *y += p + (q - p) * ((t + 1) as f32 * step);
+        }
+    }
+    st.switch_to_second();
+    (tn.cur, tn.turning) = (cur ^ 1, false);
+}
+
 /// One set's contribution for `len` samples starting at time `now`: gains
 /// into `outs` (DELAY: from the inputs as they are; from inputs read
 /// `set.delay` samples late, only those the gains use and the history doesn't
@@ -1041,10 +1170,14 @@ unsafe fn render_set<const N_IN: usize, const DELAY: u8, const FILT: u8>(c: &mut
     if FILT == FILT_NONE {
         return;
     }
-    let RenderSet { design, fir: state, feeds, feed_plan, feed_key, mix_scratch, .. } = set;
+    let RenderSet { design, fir: state, feeds, feed_plan, feed_key, mix_scratch, follow, .. } = set;
     let (Some(fir), Some(st)) = (design.fir.as_ref(), state.as_mut()) else { return };
     if FILT == FILT_DIRECT {
         let silence = Silence { bits: c.bits, g0: c.g0 };
+        if let Some(tn) = follow.as_mut() {
+            unsafe { render_follow(c, st, tn, &silence) };
+            return;
+        }
         unsafe { st.render(fir, c.ins, c.outs, c.len, &silence, c.hist, c.after, c.now, c.want_n, c.donor) };
         return;
     }
@@ -1062,7 +1195,7 @@ unsafe fn render_set<const N_IN: usize, const DELAY: u8, const FILT: u8>(c: &mut
         fi[k] = fo[k];
     }
     unsafe {
-        kernel::clear_dead(&fo[..nv], feed_plan, c.len);
+        kernel::clear_dead(&fo[..nv], feed_plan, c.len, u64::MAX);
         render(c.tile, feed_plan, c.ins, &fo[..nv], c.len);
     }
     // A feed may carry signal where any input it mixes does.
@@ -1118,7 +1251,7 @@ unsafe fn render_gains<const N_IN: usize, const DELAY: u8>(c: &mut SetCall, set:
     };
     rebuild_plan(set, N_IN, active);
     unsafe {
-        kernel::clear_dead(c.outs, &set.plan, c.len);
+        kernel::clear_dead(c.outs, &set.plan, c.len, c.clear);
         render(c.tile, &set.plan, &gin[..N_IN], c.outs, c.len);
     }
 }
@@ -1359,6 +1492,14 @@ mod handoff_tests {
         }
     }
 
+    /// `call`, the outputs cleared first (the filters add to them).
+    unsafe fn call_into(inst: &mut Instance, x: &[Vec<f32>], y: &mut [Vec<f32>], n: usize) {
+        for c in y.iter_mut() {
+            c[..n].fill(0.0);
+        }
+        unsafe { call(inst, x, y, n) };
+    }
+
     unsafe fn call(inst: &mut Instance, x: &[Vec<f32>], y: &mut [Vec<f32>], n: usize) {
         inst.begin(1.0);
         let ins: Vec<*const f32> = x.iter().map(|c| c.as_ptr()).collect();
@@ -1409,6 +1550,384 @@ mod handoff_tests {
                 assert!(ya[o][..n].iter().zip(&yb[o][..n]).all(|(p, q)| p.to_bits() == q.to_bits()), "output {o} after a restart");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The host's hints (`set_live_inputs`, `set_outputs_read`): an input
+    /// outside the mask is not read (here it holds NaN), an output the host
+    /// does not read and no design drives is not written, and every output
+    /// the host reads holds what it holds without the hints. A design with
+    /// filters and a bass stage (the history, the bus rows), and a plain one.
+    #[test]
+    fn the_hosts_hints_change_nothing_it_reads() {
+        let dir = std::env::temp_dir().join(format!("lsa-hints-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fir = dir.join("fir");
+        let taps: Vec<String> = (0..300).map(|k| format!("{}", ((k * 37 % 101) as f32 / 101.0 - 0.5) * 0.98f32.powi(k))).collect();
+        std::fs::write(&fir, format!("0 0 {}\n2 1 {}\n", taps.join(" "), taps[..150].join(" "))).unwrap();
+        let cfgs = [
+            Config::from_text(
+                "[a]\nserial=1\ndevice=d\npositions=FL,FR,FC,LFE,SL,SR,RL,RR\ntype=speakers\n",
+                &format!("[global]\nmode = passthrough\ntest_fir = {}\n[device \"d\"]\ncrossover = FL:80, FR:80\n", fir.display()),
+            ),
+            Config::from_text("[a]\nserial=1\ndevice=d\npositions=FL,FR\ntype=speakers\n", "[global]\nmode = passthrough\n"),
+        ];
+        for (which, cfg) in cfgs.iter().enumerate() {
+            assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+            let mk = || Instance::new(Sink::Master, 48000, Box::new(Fixed(cfg.clone()))).expect("an instance");
+            let (mut a, mut b) = (mk(), mk());
+            a.activate();
+            b.activate();
+            // The host reads the device's positions.
+            let read = unsafe { &*a.current }.design.live;
+            b.set_outputs_read(read);
+            let n_in = Sink::Master.n_in();
+            let mut xa = vec![vec![0.0f32; 4096]; n_in];
+            let mut xb = vec![vec![f32::NAN; 4096]; n_in];
+            let (mut ya, mut yb) = (vec![vec![0.0f32; 4096]; N_POS], vec![vec![9.0f32; 4096]; N_POS]);
+            let mut seed = 11;
+            let calls = [480usize, 1024, 33, 4096, 700, 64, 960, 960, 4096, 1, 4096, 4096, 4096, 4096, 960];
+            for (k, &n) in calls.iter().enumerate() {
+                // The inputs the host wrote this call: they change, sometimes there are none.
+                let live: u64 = [0xff, 0x0f, 0, 0xa5, 0xff, 0x100][k % 6];
+                for c in 0..n_in {
+                    if live >> c & 1 != 0 {
+                        noise(&mut seed, &mut xa[c][..n]);
+                        xb[c][..n].copy_from_slice(&xa[c][..n]);
+                    } else {
+                        xa[c][..n].fill(0.0);
+                        xb[c][..n].fill(f32::NAN);
+                    }
+                }
+                b.set_live_inputs(live);
+                unsafe { call(&mut a, &xa, &mut ya, n) };
+                unsafe { call(&mut b, &xb, &mut yb, n) };
+                for o in 0..N_POS {
+                    if read >> o & 1 != 0 {
+                        assert!(ya[o][..n].iter().zip(&yb[o][..n]).all(|(p, q)| p.to_bits() == q.to_bits()), "design {which} call {k}: output {o}");
+                    } else {
+                        assert!(yb[o].iter().all(|v| *v == 9.0), "design {which} call {k}: output {o} is not written");
+                    }
+                }
+            }
+            assert_eq!(b.shared.replaced.load(Ordering::Relaxed), 0, "design {which}: no input outside the mask was read");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The headphones' bed with mirrored positions folded
+    /// (`Config::mirror_pairs`): what the positions' own filters render, to
+    /// about -100 dB (the two sides of the set agree to rounding, and the
+    /// sums are taken in another order), with every position playing, with
+    /// one side alone (one spectrum of a couple) and with the LFE; the same
+    /// energies for the headroom; with a host's fixed call and without.
+    #[test]
+    fn mirrored_positions_are_folded_into_sums_and_differences() {
+        const KEMAR: &str = "/usr/share/libmysofa/default.sofa";
+        if !std::path::Path::new(KEMAR).exists() {
+            eprintln!("skipped: {KEMAR} missing");
+            return;
+        }
+        crate::hrtf::set(KEMAR).unwrap();
+        let cfg = |mirror: bool, fixed: bool| {
+            let mut c = Config::from_text("[a]\nserial=1\ndevice=d\npositions=FL,FR\ntype=headphones\n", &format!("[global]\nhrtf = {KEMAR}\ntest_no_headroom = true\n"));
+            assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+            c.mirror_pairs = mirror;
+            if fixed {
+                (c.fixed_quantum, c.min_quantum, c.clock_rate) = (true, 480, 48000);
+            }
+            c
+        };
+        let mk = |mirror: bool, fixed: bool| {
+            for _ in 0..200 {
+                let mut i = Instance::new(Sink::Master, 48000, Box::new(Fixed(cfg(mirror, fixed)))).expect("an instance");
+                let d = &unsafe { &*i.current }.design;
+                if d.pending {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                assert!(d.fir.is_some() && d.sum_diff == mirror && d.rendering.contains("mirrored pairs") == mirror, "{}", d.rendering);
+                i.activate();
+                return i;
+            }
+            panic!("the headphones design, with its tables in memory");
+        };
+        let n_in = Sink::Master.n_in();
+        for fixed in [true, false] {
+            let n = if fixed { 480 } else { 512 };
+            let (mut a, mut b) = (mk(false, fixed), mk(true, fixed));
+            let (da, db) = (&unsafe { &*a.current }.design, &unsafe { &*b.current }.design);
+            assert!(da.energy.iter().zip(&db.energy).all(|(p, q)| p.to_bits() == q.to_bits()), "the same energies");
+            // 12 mirrored couples among the 31 bed positions; the other 7 are in the median plane.
+            assert!(db.rendering.contains("12 mirrored pairs"), "{}", db.rendering);
+            let mut x = vec![vec![0.0f32; n]; n_in];
+            let (mut ya, mut yb) = (vec![vec![0.0f32; n]; N_POS], vec![vec![0.0f32; n]; N_POS]);
+            let mut seed = 9;
+            let (mut err, mut all) = (0.0f64, 0.0f64);
+            for call in 0..24 {
+                for (c, v) in x.iter_mut().enumerate() {
+                    // Calls 8 to 15: the left side and the centre alone; from 16: the right side and the LFE alone.
+                    let (right, lfe) = (crate::positions::AZ[c] < 0.0, crate::positions::IS_LFE[c]);
+                    let on = match call {
+                        0..=7 => c < 12,
+                        8..=15 => c < 12 && !right && !lfe,
+                        _ => c < 12 && (right || lfe),
+                    };
+                    if on {
+                        noise(&mut seed, &mut v[..n]);
+                    } else {
+                        v[..n].fill(0.0);
+                    }
+                }
+                unsafe { call_into(&mut a, &x, &mut ya, n) };
+                unsafe { call_into(&mut b, &x, &mut yb, n) };
+                for o in 0..2 {
+                    err += ya[o].iter().zip(&yb[o]).map(|(p, q)| (*p as f64 - *q as f64).powi(2)).sum::<f64>();
+                    all += ya[o].iter().map(|p| (*p as f64).powi(2)).sum::<f64>();
+                }
+                for o in 2..N_POS {
+                    assert!(yb[o].iter().all(|&v| v == 0.0), "output {o} is no ear");
+                }
+            }
+            let db = 10.0 * (err / all).log10();
+            assert!(all > 0.0 && db < -100.0, "fixed {fixed}: folded pairs are {db:.1} dB from the positions' own filters");
+        }
+    }
+
+    /// The headphones' per-position filters under a listener who turns
+    /// (`Config::listener_turns`, `Instance::set_listener`). Facing the
+    /// stage they are `master`'s headphones, bit for bit. Turned a quarter
+    /// to the left, the centre is heard where the right side's position is.
+    /// A turn mid-stream leaves no step, and from the next call on plays
+    /// what a listener turned from the start hears, bit for bit.
+    #[test]
+    fn the_headphones_filters_follow_the_listener() {
+        const KEMAR: &str = "/usr/share/libmysofa/default.sofa";
+        if !std::path::Path::new(KEMAR).exists() {
+            eprintln!("skipped: {KEMAR} missing");
+            return;
+        }
+        // The tables in memory: an instance starts with what is there.
+        crate::hrtf::set(KEMAR).unwrap();
+        crate::hrtf::bank_with_source(KEMAR, 48000).unwrap();
+        // (no headroom: it is the design's, for the positions as the stage has them, whatever the
+        // listener's turn; one position's filters are compared with another's below)
+        let cfg = |turns: bool, fixed: bool| {
+            let mut c = Config::from_text("[a]\nserial=1\ndevice=d\npositions=FL,FR\ntype=headphones\n", &format!("[global]\nhrtf = {KEMAR}\ntest_no_headroom = true\n"));
+            assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+            c.listener_turns = turns;
+            if fixed {
+                (c.fixed_quantum, c.min_quantum, c.clock_rate) = (true, 960, 48000);
+            }
+            c
+        };
+        // (An instance never waits for a table: while another test's thread holds a cache for
+        // its own look-up, it starts on the stand-in. Then it is made again.)
+        let mk = |turns: bool, fixed: bool| {
+            for _ in 0..200 {
+                let mut i = Instance::new(Sink::Master, 48000, Box::new(Fixed(cfg(turns, fixed)))).expect("an instance");
+                let d = &unsafe { &*i.current }.design;
+                if d.pending {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                assert!(d.fir.is_some() && d.track.is_some() == turns, "the headphones design, at once");
+                i.activate();
+                return i;
+            }
+            panic!("the headphones design, with its tables in memory");
+        };
+        let n_in = Sink::Master.n_in();
+        // Tones up to 9.7 kHz (the two kinds of filters differ above 16 kHz: `hrtf`'s bank test).
+        let tones = |ch: usize, t: usize| [311.0f32, 1103.0, 2909.0, 6101.0, 9701.0].iter().enumerate().map(|(k, f)| (t as f32 * f * (1.0 + 0.07 * ch as f32) * std::f32::consts::TAU / 48000.0 + k as f32).sin() * 0.05).sum::<f32>();
+        let fill = |x: &mut [Vec<f32>], chans: &[usize], at: usize, n: usize| {
+            for c in x.iter_mut() {
+                c[..n].fill(0.0);
+            }
+            for &c in chans {
+                for t in 0..n {
+                    x[c][t] = tones(c, at + t);
+                }
+            }
+        };
+        let quarter_left = [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]; // the front lands on the right
+        let n = 960;
+        let mut x = vec![vec![0.0f32; n]; n_in];
+
+        // Facing the stage: as `master`'s headphones, with a fixed call and without.
+        for fixed in [true, false] {
+            let (mut a, mut b) = (mk(false, fixed), mk(true, fixed));
+            let (mut ya, mut yb) = (vec![vec![0.0f32; n]; N_POS], vec![vec![0.0f32; n]; N_POS]);
+            let mut seed = 5;
+            for call in 0..8 {
+                for c in x.iter_mut().take(12) {
+                    noise(&mut seed, &mut c[..n]);
+                }
+                if call == 4 {
+                    b.set_listener(&FACING);
+                }
+                unsafe { call_into(&mut a, &x, &mut ya, n) };
+                unsafe { call_into(&mut b, &x, &mut yb, n) };
+                for o in 0..2 {
+                    assert!(ya[o].iter().zip(&yb[o]).all(|(p, q)| p.to_bits() == q.to_bits()), "fixed {fixed} call {call} output {o}: facing the stage");
+                }
+            }
+        }
+
+        // A quarter to the left: the centre from the right side's direction.
+        let (mut a, mut b) = (mk(false, true), mk(true, true));
+        b.set_listener(&quarter_left);
+        let (mut ya, mut yb) = (vec![vec![0.0f32; n]; N_POS], vec![vec![0.0f32; n]; N_POS]);
+        let (mut err, mut all) = (0.0f64, 0.0f64);
+        for call in 0..6 {
+            fill(&mut x, &[5], call * n, n); // SR, 90 degrees to the right
+            unsafe { call_into(&mut a, &x, &mut ya, n) };
+            fill(&mut x, &[2], call * n, n); // FC
+            // (the same tones: channel 5's, so the two outputs can be compared)
+            for t in 0..n {
+                x[2][t] = tones(5, call * n + t);
+            }
+            unsafe { call_into(&mut b, &x, &mut yb, n) };
+            for o in 0..2 {
+                err += ya[o].iter().zip(&yb[o]).map(|(p, q)| (*p as f64 - *q as f64).powi(2)).sum::<f64>();
+                all += ya[o].iter().map(|p| (*p as f64).powi(2)).sum::<f64>();
+            }
+        }
+        let db = 10.0 * (err / all).log10();
+        assert!(all > 0.0 && db < -28.0, "the centre, a quarter turn: {db:.1} dB from the right side's filters");
+
+        // A turn mid-stream.
+        let turned = [[0.766, 0.643, 0.0], [-0.643, 0.766, 0.0], [0.0, 0.0, 1.0]];
+        let (mut d, mut e) = (mk(true, true), mk(true, true));
+        e.set_listener(&turned);
+        let (mut yd, mut ye) = (vec![vec![0.0f32; n]; N_POS], vec![vec![0.0f32; n]; N_POS]);
+        let mut last = [0.0f32; 2];
+        let (mut own, mut at_turn) = (0.0f32, 0.0f32);
+        for call in 0..9 {
+            fill(&mut x, &[0, 2], call * n, n);
+            if call == 4 {
+                d.set_listener(&turned);
+            }
+            unsafe { call_into(&mut d, &x, &mut yd, n) };
+            unsafe { call_into(&mut e, &x, &mut ye, n) };
+            for o in 0..2 {
+                // The largest step between samples: the signal's own, and around the turn.
+                let mut step = (yd[o][0] - last[o]).abs();
+                for t in 1..n {
+                    step = step.max((yd[o][t] - yd[o][t - 1]).abs());
+                }
+                last[o] = yd[o][n - 1];
+                match call {
+                    2 | 3 | 7 | 8 => own = own.max(step),
+                    4 | 5 => at_turn = at_turn.max(step),
+                    _ => {}
+                }
+                if call >= 5 {
+                    assert!(yd[o].iter().zip(&ye[o]).all(|(p, q)| p.to_bits() == q.to_bits()), "call {call} output {o}: as a listener turned from the start");
+                } else if call >= 1 {
+                    assert!(yd[o].iter().zip(&ye[o]).any(|(p, q)| p != q), "call {call}: the turn changes what is heard");
+                }
+            }
+        }
+        assert!(own > 0.0 && at_turn < 1.3 * own, "no step at the turn: {at_turn} against the signal's own {own}");
+
+        // Calls of 4 ms: a turn's filters are made a call's share at a time (two of the four
+        // here), so it is complete two calls later than in one of 20 ms, still without a step,
+        // and then plays what a listener turned from the start hears.
+        let n = 192;
+        let short = |turns: bool| {
+            let mut c = cfg(turns, false);
+            (c.fixed_quantum, c.min_quantum, c.clock_rate) = (true, n as u32, 48000);
+            for _ in 0..200 {
+                let mut i = Instance::new(Sink::Master, 48000, Box::new(Fixed(c.clone()))).expect("an instance");
+                if unsafe { &*i.current }.design.pending {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                i.activate();
+                return i;
+            }
+            panic!("the headphones design, with its tables in memory");
+        };
+        let (mut d, mut e) = (short(true), short(true));
+        e.set_listener(&turned);
+        let mut last = [0.0f32; 2];
+        let (mut own, mut at_turn, mut same_from) = (0.0f32, 0.0f32, None);
+        for call in 0..60 {
+            fill(&mut x, &[0, 2], call * n, n);
+            if call == 30 {
+                d.set_listener(&turned);
+            }
+            unsafe { call_into(&mut d, &x, &mut yd, n) };
+            unsafe { call_into(&mut e, &x, &mut ye, n) };
+            let mut same = true;
+            for o in 0..2 {
+                let mut step = (yd[o][0] - last[o]).abs();
+                for t in 1..n {
+                    step = step.max((yd[o][t] - yd[o][t - 1]).abs());
+                }
+                last[o] = yd[o][n - 1];
+                if (30..36).contains(&call) {
+                    at_turn = at_turn.max(step);
+                } else if call >= 20 {
+                    own = own.max(step);
+                }
+                same &= yd[o][..n].iter().zip(&ye[o][..n]).all(|(p, q)| p.to_bits() == q.to_bits());
+            }
+            if call >= 30 && same && same_from.is_none() {
+                same_from = Some(call);
+            }
+            assert!(call < 30 || same_from.is_none() || same, "call {call}: it stays what a listener turned from the start hears");
+        }
+        assert_eq!(same_from, Some(32), "four filters, two a call: complete in the turn's second call");
+        assert!(own > 0.0 && at_turn < 1.3 * own, "no step at the turn in short calls: {at_turn} against the signal's own {own}");
+    }
+
+    /// A host with a fixed call of several blocks (`engine::call_block`: a
+    /// mixer cycle of 3840 samples in blocks of 960): the call renders what
+    /// its blocks rendered one call each render, bit for bit (the chunks are
+    /// whole blocks, not CHUNK samples that cut every block in two).
+    #[test]
+    fn a_fixed_call_of_several_blocks_renders_them_whole() {
+        let dir = std::env::temp_dir().join(format!("lsa-blocks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fir = dir.join("fir");
+        let taps: Vec<String> = (0..700).map(|k| format!("{}", ((k * 37 % 101) as f32 / 101.0 - 0.5) * 0.99f32.powi(k / 3))).collect();
+        std::fs::write(&fir, format!("0 0 {}\n1 1 {}\n2 0 {}\n", taps.join(" "), taps[..400].join(" "), taps[100..].join(" "))).unwrap();
+        let mut cfg = Config::from_text(
+            "[a]\nserial=1\ndevice=d\npositions=FL,FR,FC,LFE,SL,SR\ntype=speakers\n",
+            &format!("[global]\nmode = passthrough\ntest_fir = {}\n", fir.display()),
+        );
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        (cfg.fixed_quantum, cfg.min_quantum, cfg.clock_rate) = (true, 3840, 48000);
+        let mk = || Instance::new(Sink::Master, 48000, Box::new(Fixed(cfg.clone()))).expect("an instance");
+        let (mut a, mut b) = (mk(), mk());
+        assert_eq!(unsafe { &*a.current }.design.fir.as_ref().and_then(|f| f.call_block()), Some(960));
+        a.activate();
+        b.activate();
+        let n_in = Sink::Master.n_in();
+        let mut x = vec![vec![0.0f32; 3840]; n_in];
+        let (mut ya, mut yb) = (vec![vec![0.0f32; 3840]; N_POS], vec![vec![0.0f32; 3840]; N_POS]);
+        let mut seed = 3;
+        for call in 0..5 {
+            for c in x.iter_mut().take(6) {
+                noise(&mut seed, &mut c[..]);
+            }
+            unsafe { call_into(&mut a, &x, &mut ya, 3840) };
+            // The same samples, a block a call.
+            for k in 0..4 {
+                let part: Vec<Vec<f32>> = x.iter().map(|c| c[k * 960..(k + 1) * 960].to_vec()).collect();
+                let mut out = vec![vec![0.0f32; 960]; N_POS];
+                unsafe { call_into(&mut b, &part, &mut out, 960) };
+                for o in 0..N_POS {
+                    yb[o][k * 960..(k + 1) * 960].copy_from_slice(&out[o]);
+                }
+            }
+            for o in 0..N_POS {
+                assert!(ya[o].iter().zip(&yb[o]).all(|(p, q)| p.to_bits() == q.to_bits()), "call {call} output {o}");
+            }
+        }
+        assert!(ya[0].iter().any(|&v| v != 0.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -88,6 +88,22 @@ pub struct Design {
     /// Bass management (a device section's `crossover`): None when no live
     /// speaker has a crossover, in headphones mode and with test filters.
     pub bass: Option<Bass>,
+    /// `Config::listener_turns`, headphones, `master`: what the filters of a
+    /// turned listener are made of. `fir` is then replaceable
+    /// (`Fir::new_for_replaceable`) and holds the filters of a listener who
+    /// faces the stage.
+    pub track: Option<Track>,
+}
+
+/// What a headphones design's filters follow the listener with
+/// (`render::Instance::set_listener`).
+pub struct Track {
+    pub set: Arc<hrtf::HrtfSet>,
+    pub bank: Arc<hrtf::Bank>,
+    /// Each bed position's direction (unit vector; the configuration's angles).
+    pub dirs: [crate::geometry::Vec3; N_POS],
+    /// Zeros before every filter (the latency setting).
+    pub pad: usize,
 }
 
 /// Bass rows at most: the gain path renders them as outputs N_POS.., and the
@@ -516,6 +532,8 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
     let mut gains = vec![0f32; N_POS * kind.n_in()];
     let mut pairs = Vec::new();
     let mut sum_diff = false;
+    let mut track = None;
+    let mut energy = None;
     let what;
     let tables;
     match kind {
@@ -523,6 +541,12 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
             let set = if allow_slow { Some(hrtf::set_with_source(&cfg.hrtf)?) } else { hrtf::set_if_cached(&cfg.hrtf) };
             let Some((set, source)) = set else { return Ok(stand_in(kind, cfg, rate)) };
             tables = source;
+            if cfg.listener_turns {
+                let bank = if allow_slow { Some(hrtf::bank_with_source(&cfg.hrtf, rate)?) } else { hrtf::bank_if_cached(&cfg.hrtf, rate) };
+                let Some((bank, _)) = bank else { return Ok(stand_in(kind, cfg, rate)) };
+                let dirs = std::array::from_fn(|i| crate::geometry::unit(cfg.angles[i].0, cfg.angles[i].1));
+                track = Some(Track { set: set.clone(), bank, dirs, pad: 0 });
+            }
             let beds: Vec<usize> = (0..N_POS).filter(|&i| !IS_LFE[i]).collect();
             let dirs: Vec<(f64, f64)> = beds.iter().map(|&i| cfg.angles[i]).collect();
             let (taps, f) = hrtf::filters_at(&set, &dirs, rate as f64);
@@ -536,8 +560,21 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
                 gains[i] = (0.5 * lfe_g) as f32; // FL row
                 gains[N_POS + i] = (0.5 * lfe_g) as f32; // FR row
             }
+            let mut folded = String::new();
+            if cfg.mirror_pairs && !cfg.listener_turns && set.symmetric {
+                // The energies are the ears' own, of the positions' own filters.
+                energy = Some(path_energy(kind.n_in(), &gains, MARGIN, &pairs, None, false));
+                let (m, n) = mirrored(&beds, &dirs, taps, &f);
+                pairs = m;
+                // A = (L + R) / 2 on FL, B = (L - R) / 2 on FR: an LFE's two equal halves are A alone.
+                for i in (0..N_POS).filter(|&i| IS_LFE[i]) {
+                    gains[N_POS + i] = 0.0;
+                }
+                sum_diff = true;
+                folded = format!(", {n} mirrored pairs of positions folded (L = A + B, R = A - B)");
+            }
             what = format!(
-                "HRTF pairs for {} bed channels, {taps} taps, from {} directions measured at {} Hz",
+                "HRTF pairs for {} bed channels, {taps} taps, from {} directions measured at {} Hz{folded}",
                 beds.len(),
                 set.n_measured,
                 set.source_rate
@@ -574,12 +611,19 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
             );
         }
     }
-    let energy = path_energy(kind.n_in(), &gains, MARGIN, &pairs, None, sum_diff);
+    let energy = energy.unwrap_or_else(|| path_energy(kind.n_in(), &gains, MARGIN, &pairs, None, sum_diff));
     let (pairs, timing, d) = with_latency(pairs, cfg.latency_ms, rate)?;
     let taps = pairs.iter().map(|p| p.taps.len()).max().unwrap_or(1);
     let n_in = pairs.iter().map(|p| p.input).collect::<std::collections::BTreeSet<_>>().len();
     let b_max = best_block(n_in, 2, pairs.len(), taps);
-    let fir = Fir::new_for(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum)?;
+    let fir = match &mut track {
+        // The filters follow the listener: every pair can be replaced in place.
+        Some(t) => {
+            t.pad = d;
+            Fir::new_for_replaceable(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum)?
+        }
+        None => Fir::new_for(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum)?,
+    };
     let blocks = fir_blocks(cfg, rate, timing, &fir, b_max);
     Ok(Design {
         energy,
@@ -597,7 +641,59 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
         imaginary: Vec::new(),
         comp: Compensation::none(),
         bass: None,
+        track,
     })
+}
+
+/// The headphones' filters with mirrored positions folded
+/// (`Config::mirror_pairs`), for a mirror-symmetric HRTF set: `f` holds
+/// `[position][ear][taps]` for the bed positions `beds` at `dirs`. Outputs 0
+/// and 1 are A = (L + R) / 2 and B = (L - R) / 2 (`Design::sum_diff` turns
+/// them into the ears). Returns the pairs and how many couples of positions
+/// were folded.
+/// - Two positions at opposite azimuths (x at the one, y at the other), with
+///   n the filter to the ear on a position's own side and r the one to the
+///   far ear: L = x n + y r and R = x r + y n, so A = (x + y) (n + r) / 2
+///   and B = (x - y) (n - r) / 2: two filters on the positions' sum and
+///   difference (`engine::coupled`) where four were. n and r are each the
+///   mean of the two sides' (the set's sides agree to rounding).
+/// - A position in the median plane hears the same in both ears: A alone,
+///   with the mean of its two filters.
+/// - A position without a mirror image among the others (angles set by
+///   hand): its own A and B, two filters as before.
+fn mirrored(beds: &[usize], dirs: &[(f64, f64)], taps: usize, f: &[f32]) -> (Vec<Pair>, usize) {
+    let h = |k: usize, ear: usize| &f[(k * 2 + ear) * taps..(k * 2 + ear + 1) * taps];
+    let mix = |a: &[f32], b: &[f32], s: f64| -> Vec<f32> { a.iter().zip(b).map(|(&x, &y)| (0.5 * (x as f64 + s * y as f64)) as f32).collect() };
+    let same = |a: f64, b: f64| ((a - b).rem_euclid(360.0) - 180.0).abs() > 180.0 - 1e-9;
+    let mut pairs = Vec::new();
+    let mut couples = 0;
+    // (each position is folded with one other at most: two positions in one
+    // direction take one image each)
+    let mut folded = vec![false; beds.len()];
+    for k in 0..beds.len() {
+        if folded[k] {
+            continue;
+        }
+        if same(dirs[k].0, -dirs[k].0) {
+            pairs.push(Pair { input: beds[k], output: 0, taps: mix(h(k, 0), h(k, 1), 1.0) });
+            continue;
+        }
+        let image = (k + 1..beds.len()).find(|&m| !folded[m] && same(dirs[m].0, -dirs[k].0) && (dirs[m].1 - dirs[k].1).abs() < 1e-9);
+        match image {
+            Some(m) => {
+                let (near, far) = (mix(h(k, 0), h(m, 1), 1.0), mix(h(k, 1), h(m, 0), 1.0));
+                pairs.push(Pair { input: engine::coupled(beds[k], beds[m], false), output: 0, taps: mix(&near, &far, 1.0) });
+                pairs.push(Pair { input: engine::coupled(beds[k], beds[m], true), output: 1, taps: mix(&near, &far, -1.0) });
+                folded[m] = true;
+                couples += 1;
+            }
+            None => {
+                pairs.push(Pair { input: beds[k], output: 0, taps: mix(h(k, 0), h(k, 1), 1.0) });
+                pairs.push(Pair { input: beds[k], output: 1, taps: mix(h(k, 0), h(k, 1), -1.0) });
+            }
+        }
+    }
+    (pairs, couples)
 }
 
 /// While the HRTF tables are built: panning to the front pair, with the gain
@@ -627,6 +723,7 @@ fn stand_in(kind: Kind, cfg: &Config, rate: u32) -> Design {
         imaginary,
         comp: Compensation::none(),
         bass: None,
+        track: None,
     }
 }
 
@@ -681,6 +778,7 @@ fn compute(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Desi
         imaginary,
         comp: Compensation::none(),
         bass: None,
+        track: None,
     })
 }
 
@@ -725,6 +823,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             imaginary,
             comp,
             bass: None,
+            track: None,
         });
     }
     if cfg.test_virtual_out {
@@ -754,6 +853,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             imaginary,
             comp,
             bass: None,
+            track: None,
         });
     }
     let tau = ctc::tau_samples(rate as f64);
@@ -784,6 +884,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
             imaginary: imag0,
             comp,
             bass: None,
+            track: None,
         });
     };
     // The limits a speaker's delay must keep, before anything is computed or
@@ -849,6 +950,7 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
         imaginary,
         comp,
         bass: None,
+        track: None,
     })
 }
 

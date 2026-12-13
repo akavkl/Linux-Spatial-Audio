@@ -148,6 +148,22 @@ pub struct Config {
     /// the filters' block is that call (`engine::Fir::new_for`), so a call is
     /// one block and every input is transformed once per call.
     pub fixed_quantum: bool,
+    /// The listener turns while the stage stays (set by a host with a head
+    /// tracker, the Android port; never read from the settings, never by a
+    /// PipeWire host): `master`'s headphones design is built so that its
+    /// per-position filters can follow `render::Instance::set_listener`.
+    pub listener_turns: bool,
+    /// `master`'s headphones design may fold positions that mirror each other
+    /// (set by the Android port for a listener who is not tracked; never read
+    /// from the settings, never by a PipeWire host): with a mirror-symmetric
+    /// HRTF set, a pair of positions at opposite azimuths is rendered as half
+    /// the ears' sum from the two positions' sum and half the ears'
+    /// difference from their difference (`engine::coupled`), two filters
+    /// where the four of the two positions were, and L = A + B, R = A - B
+    /// after them (`Design::sum_diff`). The same sound to about -110 dB (how
+    /// far the set's two sides agree). Not with `listener_turns`: a turned
+    /// listener's positions mirror nothing.
+    pub mirror_pairs: bool,
     /// Problems found while reading (unknown keys or values), for the status file.
     pub warnings: Vec<String>,
 }
@@ -362,6 +378,8 @@ impl Config {
             min_quantum: facts.min_quantum,
             clock_rate: facts.clock_rate,
             fixed_quantum: facts.fixed_quantum,
+            listener_turns: false,
+            mirror_pairs: false,
             warnings: Vec::new(),
         };
 

@@ -82,13 +82,16 @@ impl Plan {
     }
 }
 
-/// Writes zeros to the plan's dead outputs for `n` samples.
+/// Writes zeros to the plan's dead outputs for `n` samples: those in `clear`
+/// (bit o: output o is read by someone, so it has to hold its silence).
 ///
 /// # Safety
-/// Every output pointer must be valid for `n` samples.
-pub unsafe fn clear_dead(outs: &[*mut f32], plan: &Plan, n: usize) {
+/// Every output pointer in `clear` must be valid for `n` samples.
+pub unsafe fn clear_dead(outs: &[*mut f32], plan: &Plan, n: usize, clear: u64) {
     for &o in &plan.dead_out {
-        unsafe { ptr::write_bytes(outs[o as usize], 0, n) };
+        if clear >> o & 1 != 0 {
+            unsafe { ptr::write_bytes(outs[o as usize], 0, n) };
+        }
     }
 }
 

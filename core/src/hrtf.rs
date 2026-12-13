@@ -179,6 +179,15 @@ impl HrtfSet {
         (f, [0, 1, 2].map(|k| (t[k], g[k] / s)))
     }
 
+    /// `weights` for a unit vector. No allocation.
+    pub fn weights_unit(&self, u: crate::geometry::Vec3, hint: usize) -> (usize, [(usize, f64); 3]) {
+        let (f, g) = self.mesh.locate(u, hint);
+        let g = g.map(|x| x.max(0.0));
+        let s = g[0] + g[1] + g[2];
+        let t = self.mesh.tris[f];
+        (f, [0, 1, 2].map(|k| (t[k], g[k] / s)))
+    }
+
     /// Magnitude (dB, on the axis) and onset (s) of one ear at a direction.
     pub fn interpolate(&self, w: &[(usize, f64); 3], ear: usize, db: &mut [f32]) -> f64 {
         db.iter_mut().for_each(|x| *x = 0.0);
@@ -629,6 +638,130 @@ pub fn filters_at(set: &HrtfSet, dirs: &[(f64, f64)], rate: f64) -> (usize, Vec<
     (taps, out)
 }
 
+/// `Bank::filter`'s fractional delay: a windowed sinc of this many samples
+/// (Kaiser, beta 8), kept for this many fractions of a sample (the nearest
+/// one is used: 1/128 of a sample off at most, 0.16 us at 48 kHz).
+const FRAC_TAPS: usize = 16;
+const FRAC_PHASES: usize = 64;
+
+/// Every mesh point's minimum-phase filter at one rate, without its onset
+/// (the margin's delay only): what a filter for any direction is made of on
+/// the audio thread (`Bank::filter`), where `filters_at`'s minimum-phase
+/// synthesis is far too slow. For a listener who turns (the Android port's
+/// head tracking on the headphones' per-position filters).
+pub struct Bank {
+    pub rate: u32,
+    pub taps: usize,
+    /// `[point][ear][taps]`.
+    pub ir: Vec<f32>,
+    /// The fractional delays' kernels: `[phase][FRAC_TAPS]`, phase q for a
+    /// delay of q / FRAC_PHASES samples (tap j: FRAC_TAPS / 2 - 1 - j ahead).
+    frac: Vec<f32>,
+}
+
+/// The modified Bessel function of the first kind, order 0 (the Kaiser window's).
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
+    while term > 1e-16 * sum {
+        term *= (x / (2.0 * k)) * (x / (2.0 * k));
+        sum += term;
+        k += 1.0;
+    }
+    sum
+}
+
+impl Bank {
+    /// A bank of these filters (`build`, or read from the disk cache).
+    pub fn from_parts(rate: u32, taps: usize, ir: Vec<f32>) -> Bank {
+        let half = (FRAC_TAPS / 2) as f64;
+        let mut frac = Vec::with_capacity(FRAC_PHASES * FRAC_TAPS);
+        for q in 0..FRAC_PHASES {
+            let phi = q as f64 / FRAC_PHASES as f64;
+            let k: Vec<f64> = (0..FRAC_TAPS)
+                .map(|j| {
+                    let x = j as f64 - (half - 1.0) - phi;
+                    let sinc = if x == 0.0 { 1.0 } else { (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x) };
+                    sinc * bessel_i0(8.0 * (1.0 - (x / half) * (x / half)).max(0.0).sqrt()) / bessel_i0(8.0)
+                })
+                .collect();
+            let sum: f64 = k.iter().sum();
+            frac.extend(k.iter().map(|v| (v / sum) as f32));
+        }
+        Bank { rate, taps, ir, frac }
+    }
+
+    fn build(set: &HrtfSet, rate: u32) -> Bank {
+        let taps = taps_at(set, rate as f64);
+        let points = set.mag_db.len() / (2 * set.k());
+        let mut syn = Synth::new(set, rate as f64, taps);
+        let mut h = vec![0.0; taps];
+        let mut ir = Vec::with_capacity(points * 2 * taps);
+        for p in 0..points {
+            for ear in 0..2 {
+                syn.filter(set.point_db(p, ear), 0.0, &mut h, false);
+                ir.extend(h.iter().map(|&x| x as f32));
+            }
+        }
+        Bank::from_parts(rate, taps, ir)
+    }
+
+    pub fn points(&self) -> usize {
+        self.ir.len() / (2 * self.taps)
+    }
+
+    /// The filter of one ear for a direction between three mesh points
+    /// (`w`: `HrtfSet::weights_unit`), into `out[..taps]`: the points'
+    /// filters summed by their weights, delayed by the onsets summed the
+    /// same way (whole samples by position, the rest by a windowed sinc)
+    /// and faded out at the end as `Synth::filter` fades.
+    /// `tmp`: `taps` samples of scratch. No allocation.
+    pub fn filter(&self, set: &HrtfSet, w: &[(usize, f64); 3], ear: usize, tmp: &mut [f32], out: &mut [f32]) {
+        let taps = self.taps;
+        let (m, out) = (&mut tmp[..taps], &mut out[..taps]);
+        m.iter_mut().for_each(|x| *x = 0.0);
+        let mut onset = 0.0;
+        for &(p, g) in w {
+            let h = &self.ir[(p * 2 + ear) * taps..(p * 2 + ear + 1) * taps];
+            let g32 = g as f32;
+            for (a, &b) in m.iter_mut().zip(h) {
+                *a += g32 * b;
+            }
+            onset += g * set.onset[p * 2 + ear];
+        }
+        let d = (onset * self.rate as f64).max(0.0);
+        let mut whole = d.floor() as isize;
+        let mut q = ((d - d.floor()) * FRAC_PHASES as f64).round() as usize;
+        if q == FRAC_PHASES {
+            (whole, q) = (whole + 1, 0);
+        }
+        let kernel = &self.frac[q * FRAC_TAPS..(q + 1) * FRAC_TAPS];
+        out.iter_mut().for_each(|x| *x = 0.0);
+        for (j, &g) in kernel.iter().enumerate() {
+            if g == 0.0 {
+                continue;
+            }
+            // out[n] += g * m[n - shift]
+            let shift = whole + j as isize - (FRAC_TAPS / 2 - 1) as isize;
+            if shift < 0 {
+                if ((-shift) as usize) < taps {
+                    for (o, &v) in out.iter_mut().zip(&m[(-shift) as usize..]) {
+                        *o += g * v;
+                    }
+                }
+            } else if (shift as usize) < taps {
+                for (o, &v) in out[shift as usize..].iter_mut().zip(m.iter()) {
+                    *o += g * v;
+                }
+            }
+        }
+        let m_out = ((FADE_OUT_S * self.rate as f64).round() as usize).clamp(1, taps / 8 + 1);
+        for t in 0..m_out {
+            let c = (std::f64::consts::FRAC_PI_2 * (t + 1) as f64 / m_out as f64).cos();
+            out[taps - m_out + t] *= (c * c) as f32;
+        }
+    }
+}
+
 /// Headphone filters for the 64-channel scene: ear signal = sum over ACN
 /// channels c of `filters[ear][c]` * channel c.
 pub struct HeadphoneSh {
@@ -1039,6 +1172,9 @@ type SetCache = Vec<(String, Option<SystemTime>, Arc<HrtfSet>)>;
 type ShCache = Vec<(String, Option<SystemTime>, u32, Arc<HeadphoneSh>)>;
 static SETS: Mutex<SetCache> = Mutex::new(Vec::new());
 static SHS: Mutex<ShCache> = Mutex::new(Vec::new());
+/// The banks in memory: (path, the file's time, rate, bank).
+type BankCache = Vec<(String, Option<SystemTime>, u32, Arc<Bank>)>;
+static BANKS: Mutex<BankCache> = Mutex::new(Vec::new());
 
 fn mtime(path: &str) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
@@ -1101,6 +1237,55 @@ fn remember_sh(c: &mut ShCache, path: &str, m: Option<SystemTime>, rate: u32, h:
     if c.len() > 4 {
         c.remove(0);
     }
+}
+
+fn remember_bank(c: &mut BankCache, path: &str, m: Option<SystemTime>, rate: u32, b: Arc<Bank>) {
+    c.push((path.to_string(), m, rate, b));
+    if c.len() > 2 {
+        c.remove(0);
+    }
+}
+
+/// The minimum-phase bank of a SOFA file at a rate (memory, the disk cache,
+/// or built now and saved), and where it came from.
+pub fn bank_with_source(path: &str, rate: u32) -> Result<(Arc<Bank>, Source), String> {
+    let m = mtime(path);
+    {
+        let mut c = BANKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = c.iter().position(|(p, t, r, _)| p == path && *t == m && *r == rate) {
+            let e = c.remove(pos);
+            let b = e.3.clone();
+            c.push(e);
+            return Ok((b, Source::Memory));
+        }
+    }
+    let key = cache::Key::of(path);
+    if let (Some(dir), Some(k)) = (cache::dir(), key)
+        && let Some(b) = cache::load_bank(&dir, &k, rate)
+    {
+        let b = Arc::new(b);
+        remember_bank(&mut BANKS.lock().unwrap_or_else(|e| e.into_inner()), path, m, rate, b.clone());
+        return Ok((b, Source::Disk));
+    }
+    let s = set(path)?;
+    let b = Arc::new(Bank::build(&s, rate));
+    if let Some(k) = key {
+        save_if_unchanged(path, k, |dir| cache::save_bank(dir, &k, &b));
+    }
+    remember_bank(&mut BANKS.lock().unwrap_or_else(|e| e.into_inner()), path, m, rate, b.clone());
+    Ok((b, Source::Built))
+}
+
+/// The bank if it is in memory or on disk, without building it or waiting.
+pub fn bank_if_cached(path: &str, rate: u32) -> Option<(Arc<Bank>, Source)> {
+    let m = mtime(path);
+    let mut c = try_lock_cache(&BANKS)?;
+    if let Some(e) = c.iter().find(|(p, t, r, _)| p == path && *t == m && *r == rate) {
+        return Some((e.3.clone(), Source::Memory));
+    }
+    let b = Arc::new(cache::load_bank(&cache::dir()?, &cache::Key::of(path)?, rate)?);
+    remember_bank(&mut c, path, m, rate, b.clone());
+    Some((b, Source::Disk))
 }
 
 /// Saves under `key` only if the SOFA file still has that key (it was not
@@ -1320,6 +1505,83 @@ mod tests {
         }
     }
 
+    /// `Bank::filter` against `filters_at` (the minimum phase of the
+    /// interpolated magnitude, delayed by a phase ramp): at a measured point
+    /// the same filter but for the delay's interpolator; between points
+    /// close to it. And the bank through the disk cache.
+    #[test]
+    fn the_bank_makes_the_filter_of_any_direction() {
+        let Some(s) = kemar() else { return };
+        let rate = 48000u32;
+        let t0 = Instant::now();
+        let bank = Bank::build(&s, rate);
+        eprintln!("bank: {} points x 2 ears x {} taps built in {:.1} s", bank.points(), bank.taps, t0.elapsed().as_secs_f64());
+        assert_eq!((bank.points(), bank.taps), (s.dirs.len(), taps_at(&s, rate as f64)));
+        let (mut tmp, mut out) = (vec![0f32; bank.taps], vec![0f32; bank.taps]);
+        // Against the reference up to 16 kHz: the largest difference of the two
+        // responses (as complex numbers: level and delay) relative to the
+        // reference's, and of their magnitudes (dB). Above, the reference is
+        // flat to its roll-off at Nyquist and the delay's kernel is not.
+        let compare = |got: &[f32], want: &[f32]| {
+            let at = |h: &[f32], f: f64| {
+                let w = -2.0 * std::f64::consts::PI * f / rate as f64;
+                h.iter().enumerate().fold((0.0, 0.0), |(re, im), (t, &x)| (re + x as f64 * (w * t as f64).cos(), im + x as f64 * (w * t as f64).sin()))
+            };
+            let (mut rel, mut mag) = (0.0f64, 0.0f64);
+            for f in [250.0, 500.0, 1000.0, 2000.0, 4000.0, 6000.0, 8000.0, 12000.0, 16000.0] {
+                let (g, w) = (at(got, f), at(want, f));
+                let (gm, wm) = (g.0.hypot(g.1), w.0.hypot(w.1));
+                rel = rel.max((g.0 - w.0).hypot(g.1 - w.1) / wm);
+                mag = mag.max((20.0 * (gm / wm).log10()).abs());
+            }
+            (rel, mag)
+        };
+        let mut hint = 0;
+        let (mut worst_at, mut worst_between) = ((0.0f64, 0.0f64), (0.0f64, 0.0f64));
+        // Measured points all around.
+        for p in (0..s.n_measured).step_by(29) {
+            let (f, w) = s.weights(s.dirs[p].0, s.dirs[p].1, hint);
+            hint = f;
+            let (_, want) = filters_at(&s, &[s.dirs[p]], rate as f64);
+            for ear in 0..2 {
+                bank.filter(&s, &w, ear, &mut tmp, &mut out);
+                let (rel, mag) = compare(&out, &want[ear * bank.taps..(ear + 1) * bank.taps]);
+                worst_at = (worst_at.0.max(rel), worst_at.1.max(mag));
+            }
+        }
+        // Directions between the measurements.
+        for (az, el) in [(2.5, 0.0), (-47.5, 3.0), (92.0, 12.0), (178.0, -7.0), (33.0, 44.0), (-120.0, 28.0), (10.0, 80.0), (60.0, -35.0)] {
+            let (f, w) = s.weights(az, el, hint);
+            hint = f;
+            let (_, want) = filters_at(&s, &[(az, el)], rate as f64);
+            let (f2, w2) = s.weights_unit(unit(az, el), hint);
+            assert!(f2 == f && w2.iter().zip(&w).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-12), "weights of a unit vector");
+            for ear in 0..2 {
+                bank.filter(&s, &w, ear, &mut tmp, &mut out);
+                let (rel, mag) = compare(&out, &want[ear * bank.taps..(ear + 1) * bank.taps]);
+                worst_between = (worst_between.0.max(rel), worst_between.1.max(mag));
+            }
+        }
+        eprintln!(
+            "bank against filters_at up to 16 kHz: at measured points within {:.1} % and {:.2} dB; between them {:.1} % and {:.2} dB",
+            100.0 * worst_at.0,
+            worst_at.1,
+            100.0 * worst_between.0,
+            worst_between.1
+        );
+        assert!(worst_at.0 < 0.03 && worst_at.1 < 0.2, "at measured points: {worst_at:?}");
+        assert!(worst_between.0 < 0.25 && worst_between.1 < 1.0, "between measured points: {worst_between:?}");
+
+        let dir = std::env::temp_dir().join(format!("lsa-bank-{}", std::process::id()));
+        let key = cache::Key { path: 1, sofa: 2, build: cache::build_hash() };
+        cache::save_bank(&dir, &key, &bank).unwrap();
+        assert!(cache::has_bank(&dir, &key, rate) && !cache::has_bank(&dir, &key, 44100));
+        let back = cache::load_bank(&dir, &key, rate).expect("the bank from disk");
+        assert!(back.taps == bank.taps && back.rate == rate && back.ir.iter().zip(&bank.ir).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(cache::load_bank(&dir, &cache::Key { path: 9, ..key }, rate).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn same_response_at_every_rate() {
         let Some(s) = kemar() else { return };
@@ -1510,7 +1772,15 @@ mod tests {
         })
         .join();
         assert!(SETS.is_poisoned());
-        assert!(set_if_cached(KEMAR).is_some(), "instances must still find the cached set");
+        // (`set_if_cached` never waits: while another test's thread holds the
+        // cache for its own look-up, it finds nothing. Seen once in the gate.)
+        let found = (0..200).any(|_| {
+            set_if_cached(KEMAR).is_some() || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                false
+            }
+        });
+        assert!(found, "instances must still find the cached set");
     }
 
     #[test]
