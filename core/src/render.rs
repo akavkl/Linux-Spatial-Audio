@@ -215,7 +215,8 @@ pub struct Instance {
     /// Beds' headroom: on for `master` only (its inputs are independent
     /// channels; the scene's are not). Samples since each input last carried
     /// signal, the current gain, its target and per-sample step, and what the
-    /// target was computed for (design, inputs carrying signal).
+    /// target was computed for (design, inputs carrying signal). Where it is
+    /// off, the gain is the host's (`set_output_gain`), 1 until it sets one.
     headroom: bool,
     quiet: [u32; 64],
     hold: u32,
@@ -507,6 +508,20 @@ impl Instance {
     /// computed again per tile. Real-time safe.
     pub fn scene_turn_mut(&mut self) -> Option<&mut rotation::Turn> {
         self.turn.as_deref_mut()
+    }
+
+    /// Not for Master, whose gain at that place is the beds' headroom: a gain
+    /// on every output, from `g0` to `g1` in a straight line over the next
+    /// `render`'s `n` samples, then `g1` until set again (1 until set). It is
+    /// applied ahead of the limiters, so a host whose input is scaled by a
+    /// volume (the Android port: its object track's) gives it here: the
+    /// limiters then see what is played, not the programme at full scale.
+    /// Call it between `begin` and `render`. Real-time safe.
+    pub fn set_output_gain(&mut self, g0: f32, g1: f32, n: usize) {
+        debug_assert!(!self.headroom, "the beds' headroom owns this gain");
+        if !self.headroom {
+            self.hr = Headroom { gain: g0, target: g1, step: (g1 - g0) / n.max(1) as f32 };
+        }
     }
 
     /// For a design that follows the listener (`Config::listener_turns`: the
