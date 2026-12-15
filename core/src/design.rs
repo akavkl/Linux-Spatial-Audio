@@ -533,6 +533,8 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
     let mut pairs = Vec::new();
     let mut sum_diff = false;
     let mut track = None;
+    // The positions' own filters' longest tail point and their taps (Kind::Master).
+    let mut own_tail: Option<(usize, usize)> = None;
     let mut energy = None;
     let what;
     let tables;
@@ -550,6 +552,10 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
             let beds: Vec<usize> = (0..N_POS).filter(|&i| !IS_LFE[i]).collect();
             let dirs: Vec<(f64, f64)> = beds.iter().map(|&i| cfg.angles[i]).collect();
             let (taps, f) = hrtf::filters_at(&set, &dirs, rate as f64);
+            // What the positions in use need of those taps, each ear's filter to its own tail
+            // point (the set's length is its worst direction's): a fixed call's block may be
+            // cut to it (`Fir::new_for_cut`).
+            own_tail = Some((f.chunks_exact(taps).map(engine::tail_point).max().unwrap_or(taps), taps));
             for (k, &i) in beds.iter().enumerate() {
                 for ear in 0..2 {
                     let o = (k * 2 + ear) * taps;
@@ -622,9 +628,15 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
             t.pad = d;
             Fir::new_for_replaceable(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum)?
         }
-        None => Fir::new_for(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum)?,
+        None => {
+            let fade = hrtf::fade_taps(f64::from(rate));
+            // (the latency's leading zeros are before every filter)
+            let need = own_tail.map_or(usize::MAX, |(tail, own)| taps - own + tail + fade);
+            Fir::new_for_cut(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum, need, fade)?
+        }
     };
     let blocks = fir_blocks(cfg, rate, timing, &fir, b_max);
+    let fir_cut = fir.cut();
     Ok(Design {
         energy,
         gains,
@@ -637,12 +649,18 @@ fn headphones(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<D
         no_headroom: false,
         tables: Some(tables),
         feeds: None,
-        rendering: format!("headphones: {what} from {} ({:?}, {blocks})", cfg.hrtf, timing),
+        rendering: format!("headphones: {what} from {} ({:?}, {blocks}{})", cfg.hrtf, timing, cut_note(&fir_cut)),
         imaginary: Vec::new(),
         comp: Compensation::none(),
         bass: None,
         track,
     })
+}
+
+/// A design's status: the taps a fixed call's block took off its filters
+/// (`Fir::cut`), nothing when they are whole.
+fn cut_note(cut: &usize) -> String {
+    if *cut == 0 { String::new() } else { format!(", the filters' last {cut} taps cut for the call: under -40 dB of each one's energy") }
 }
 
 /// The headphones' filters with mirrored positions folded
@@ -924,9 +942,14 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
     check_direct_limit(tau + d, &comp)?;
     let n_pairs = pairs.len();
     let b_max = best_block(v.virt.len(), 2, n_pairs, taps + d);
-    let fir = Fir::new_for(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum).map_err(|e| {
+    // What the crosstalk filters and the direct feeds need of their taps: each to its own tail
+    // point, and the fade-out after it (`Fir::new_for_cut`).
+    let fade = hrtf::fade_taps(f64::from(rate));
+    let need = pairs.iter().map(|p| engine::tail_point(&p.taps)).max().unwrap_or(0) + fade;
+    let fir = Fir::new_for_cut(pairs, timing, b_max, cfg.smallest_quantum(rate), cfg.fixed_quantum, need, fade).map_err(|e| {
         if comp.max_delay() > 0 { format!("{e} (with the speaker distances' delay of up to {} samples)", comp.max_delay()) } else { e }
     })?;
+    let fir_cut = fir.cut();
     let pair_names: Vec<String> = v.pairs.iter().map(|&(a, b)| format!("{}/{}", NAMES[a], NAMES[b])).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     Ok(Design {
         energy,
@@ -941,11 +964,12 @@ fn speakers_mode(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Resul
         tables: Some(tables),
         feeds: Some(Feeds { virt: v.virt.clone(), gains: gvf }),
         rendering: format!(
-            "speakers: virtual {} by crosstalk cancellation on {} ({taps} taps, {:.1} ms modelling delay, {:?}){dropped}{note}",
+            "speakers: virtual {} by crosstalk cancellation on {} ({taps} taps, {:.1} ms modelling delay, {:?}{}){dropped}{note}",
             virt::names(&v.virt),
             pair_names.join(", "),
             tau as f64 * 1000.0 / rate as f64,
-            timing
+            timing,
+            cut_note(&fir_cut)
         ),
         imaginary,
         comp,
@@ -1098,6 +1122,9 @@ static CACHE: Mutex<Vec<(Kind, u32, Config, Arc<Design>)>> = Mutex::new(Vec::new
 /// (in `instantiate`): never builds HRTF tables, returns a pending stand-in
 /// instead, which is not cached.
 pub fn get(kind: Kind, cfg: &Config, rate: u32, allow_slow: bool) -> Result<Arc<Design>, String> {
+    if !cfg!(feature = "scene") && kind == Kind::Decoder {
+        return Err("built without the scene (the cargo feature `scene`)".to_string());
+    }
     let key = design_key(cfg);
     {
         let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1143,6 +1170,17 @@ mod tests {
 
     fn cfg(positions: &str) -> Config {
         Config::from_text(&format!("[spatial-audio-active]\npositions={positions}\n"), "")
+    }
+
+    /// Built without the cargo feature `scene` (`cargo test --no-default-features
+    /// --features mysofa the_scene`): the Master's designs as ever, the scene's refused.
+    #[cfg(not(feature = "scene"))]
+    #[test]
+    fn the_scene_is_refused_without_its_feature() {
+        let c = cfg("FL,FR");
+        assert!(get(Kind::Master, &c, 48000, false).is_ok());
+        let e = get(Kind::Decoder, &c, 48000, false).err().expect("no scene design");
+        assert!(e.contains("scene"), "{e}");
     }
 
     #[test]

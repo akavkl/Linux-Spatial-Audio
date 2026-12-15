@@ -96,8 +96,27 @@ host paths and status file (`wp_state.rs`).
   `activate` renders), `Instance::set_scene_add` (ACN channels added into Master Objects' encoded
   scene, so the Android port's bed objects and its head-tracked Ambisonics share one design; never
   set on Linux).
-- [ ] Not built yet (spec A2/A4): the features `mysofa` (default), `objects` and `scene` (for the
-  OpenJOC scene build, the Android plan's phase D); the History ring length from the host
+- [x] The cargo features `mysofa`, `objects` and `scene` (spec A2; 2026-12-14, for the OpenJOC fork's
+  scene mode, the Android plan's phase D), all three in `default`, so the plugin and the Android port
+  build what they built:
+  - `objects`: Master Objects' encoder alone, with what it rests on (`block`, `kernel`, `sh`,
+    `rotation`, `geometry`, `positions`): no libmysofa and no FFT crate (`realfft` is optional, the
+    renderer's). A host takes it with `default-features = false, features = ["objects"]`.
+  - `mysofa`: the HRTF sets through libmysofa and everything that renders with them (every other
+    module; `lib.rs` gates them). It holds the encoder (`mysofa = ["objects", "dep:realfft"]`).
+  - `scene`: the 64-input scene. Without it the scene's rows of the input pass and of the set render
+    are not compiled (`fused::INPUT_PASS`, `render::RENDER_SET`), and its designs and instances are
+    refused (`design::get`, `Instance::for_host`); the Master renders as ever.
+  - New `core/src/block.rs`: what the encoder took of the engine and the fused passes (`MAX_N`,
+    `prefault`, `Scan`, `scan`, `sanitize`), moved there and named by `engine` and `fused` as their
+    own (`pub use`), so no other path changed.
+  - Checked: `cargo check` with the default features, `--no-default-features --features objects`,
+    `--features mysofa` and none; `cargo test --release --no-default-features --features objects`
+    (48 pass); `design::tests::the_scene_is_refused_without_its_feature` (built without `scene`).
+    Gate and bit-identity on it (2026-12-14): both kernels bit for bit v3.0.7's, the exports the same,
+    every step passed (core's tests 208 in debug, 210 in release, 207 with `out-rows-12`; the plugin's
+    12; the command's 183; `check_plugin.py` and the PipeWire session test with each kernel).
+- [ ] Not built yet (spec A2/A4): the History ring length from the host
   (measured on the Android port: the input history is 4.6 MB of a Master and 8.4 MB of a scene
   instance, of +8 to +38 MB per mixer thread); the bed source mask (not measured on its own: a plain
   Master's whole call, 35 inputs with 8 live, measured 3 us per 4 ms call on the host).

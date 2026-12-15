@@ -447,6 +447,19 @@ pub struct Shared {
     /// `object_min_distance` (m, f64 bits) of the latest design published:
     /// Master Objects' level law follows it.
     pub object_min_distance: AtomicU64,
+    /// The instance's input history, for the threads that make its pages
+    /// hold memory (`touch_history`): where input 0's ring starts, the floats
+    /// from one input's ring to the next and of a ring; the inputs the host
+    /// may write (`declare_inputs`; every input unless the host declares
+    /// them: `render::HostCalls::lazy_history`), those whose pages have been
+    /// touched, and whether a design that reads the history was ever handed
+    /// to the audio thread.
+    pub hist: AtomicPtr<f32>,
+    pub hist_stride: usize,
+    pub hist_ring: usize,
+    pub hist_declared: AtomicU64,
+    pub hist_touched: AtomicU64,
+    pub hist_reads: AtomicBool,
 }
 
 impl Shared {
@@ -465,8 +478,59 @@ impl Shared {
             replaced: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             object_min_distance: AtomicU64::new(0),
+            hist: AtomicPtr::new(ptr::null_mut()),
+            hist_stride: 0,
+            hist_ring: 0,
+            hist_declared: AtomicU64::new(u64::MAX),
+            hist_touched: AtomicU64::new(u64::MAX),
+            hist_reads: AtomicBool::new(true),
         }
     }
+}
+
+/// The pages of the input history that have to hold memory, touched: the
+/// rings of the inputs the host may write, once a design reads the history
+/// (filters, delays). Called where either changes, never on the audio
+/// thread: before a set that reads the history is handed over (`publish`,
+/// `Instance::for_host`), and when the host declares inputs
+/// (`declare_inputs`). The audio thread writes an input's ring from the
+/// first block in which the input carries signal and not before
+/// (`History::new_untouched`), so a host that declares an input before it
+/// plays leaves that thread no page fault. An instance without
+/// `lazy_history` had every page touched when it was made.
+pub fn touch_history(shared: &Shared) {
+    if !shared.hist_reads.load(Ordering::Acquire) {
+        return;
+    }
+    let need = shared.hist_declared.load(Ordering::Acquire) & !shared.hist_touched.load(Ordering::Acquire);
+    let p = shared.hist.load(Ordering::Acquire);
+    let mut m = need;
+    while m != 0 && !p.is_null() {
+        let c = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if c < shared.kind.n_in() {
+            crate::engine::populate_write(unsafe { p.add(c * shared.hist_stride) }, shared.hist_ring);
+        }
+    }
+    shared.hist_touched.fetch_or(need, Ordering::AcqRel);
+}
+
+/// A host with a lazy history says which inputs it may write from now on
+/// (bit i: input i; added to those it declared before). Any thread but the
+/// audio thread, before those inputs carry signal.
+pub fn declare_inputs(shared: &Shared, mask: u64) {
+    if shared.hist_declared.fetch_or(mask, Ordering::AcqRel) | mask != shared.hist_touched.load(Ordering::Acquire) {
+        touch_history(shared);
+    }
+}
+
+/// Hands `set` to the audio thread (the set it replaces, if that one was
+/// never taken, is freed).
+fn publish(shared: &Shared, set: *mut RenderSet) {
+    if crate::render::needs_history(unsafe { &*set }) && !shared.hist_reads.swap(true, Ordering::AcqRel) {
+        touch_history(shared);
+    }
+    unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
 }
 
 /// The design for a configuration; a panic while computing it becomes an error.
@@ -630,7 +694,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                         eq_lines = attach_eq(set, &cfg, shared.rate, true);
                         eq_todo = eq_prebuilds(&cfg, shared.rate);
                         source.status(&status_text(&shared, &cfg, Some(&d), None, &format!("{}{eq_lines}", pb.lines())));
-                        unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
+                        publish(&shared, set);
                         shown = (cfg, d);
                         shown_error = None;
                         rejected = None;
@@ -646,7 +710,7 @@ pub fn spawn(shared: Arc<Shared>, cfg: Config, design: Arc<Design>, error: Optio
                             let set = RenderSet::boxed(d.clone(), cfg.serial, shared.kind.n_in());
                             eq_lines = attach_eq(set, &cfg, shared.rate, true);
                             source.status(&status_text(&shared, &cfg, Some(&d), Some(&fe), &format!("{}{eq_lines}", pb.lines())));
-                            unsafe { free(shared.pending.swap(set, Ordering::AcqRel)) };
+                            publish(&shared, set);
                             shown = (cfg, d);
                             shown_error = Some(fe);
                             rejected = None;

@@ -53,31 +53,11 @@ pub type Bits = [u64; GWORDS];
 /// spacing (that would put every input's copy in the same cache sets).
 pub const CLEAN_STRIDE: usize = MAX_N + 16;
 
-/// |x| as bits at or above this is not finite: the exponent is all ones (inf,
-/// NaN). The order of |x| bits is that of |x|, with inf and NaN above every
-/// finite value, so one maximum answers both questions a scan asks: not 0
-/// (signal), and at least this (not finite).
-const NON_FINITE: u32 = 0x7f80_0000;
-
-/// What a scan found: a sample that is not +-0, a sample that is not finite.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Scan {
-    pub busy: bool,
-    pub non_finite: bool,
-}
-
-impl Scan {
-    #[inline(always)]
-    fn of(max_abs_bits: u32) -> Scan {
-        Scan { busy: max_abs_bits != 0, non_finite: max_abs_bits >= NON_FINITE }
-    }
-}
-
-/// The largest |x| as bits over `x` (0 when every sample is +-0).
-#[inline(always)]
-fn max_abs_bits(x: &[f32]) -> u32 {
-    x.iter().fold(0u32, |m, v| m.max(v.to_bits() & 0x7fff_ffff))
-}
+// What a scan finds (`Scan`), the scan of a run of samples (`scan`), the copy
+// without samples that are not finite (`sanitize`), and what they rest on:
+// `block`, which the encoder shares.
+use crate::block::{NON_FINITE, max_abs_bits};
+pub use crate::block::{Scan, sanitize, scan};
 
 /// A whole granule's largest |x| bits, eight lanes (one vector), not reduced:
 /// tested lane-wise for signal and kept lane-wise for the channel's maximum.
@@ -93,13 +73,6 @@ fn gran_max(x: &[f32; GRAN]) -> [u32; 8] {
         }
     }
     a
-}
-
-/// Whether any sample of `x` carries signal and whether any is not finite:
-/// the whole slice (a non-finite sample may follow the first busy one).
-#[inline(always)]
-pub fn scan(x: &[f32]) -> Scan {
-    Scan::of(max_abs_bits(x))
 }
 
 /// Granule bits of `x` (at most MAX_N samples, granules from its start), and
@@ -141,18 +114,6 @@ pub fn scan_channel(x: &[f32], bits: &mut Bits) -> Scan {
     Scan { busy: any != 0, non_finite: max >= NON_FINITE }
 }
 
-/// Copies `x` into `out[..x.len()]` with every sample that is not finite set
-/// to 0; returns how many were.
-pub fn sanitize(x: &[f32], out: &mut [f32]) -> u64 {
-    let mut count = 0;
-    for (o, &v) in out.iter_mut().zip(x) {
-        let bad = v.to_bits() & 0x7fff_ffff >= NON_FINITE;
-        *o = if bad { 0.0 } else { v };
-        count += bad as u64;
-    }
-    count
-}
-
 /// One sub-block's inputs: `n` samples of each of the first N_IN `ins`.
 pub struct InputPass<'a> {
     /// Redirected to `clean` for an input that held a sample that is not finite.
@@ -162,7 +123,8 @@ pub struct InputPass<'a> {
     pub bits: &'a mut [Bits; 64],
     /// Samples since each input last carried signal (the beds' headroom).
     pub quiet: &'a mut [u32; 64],
-    /// The clean copies: input c at `c * CLEAN_STRIDE` (N_IN x CLEAN_STRIDE).
+    /// The clean copies: N_IN equal parts, input c's the c-th (CLEAN_STRIDE
+    /// floats each, or as many as the host's longest call and 16).
     pub clean: &'a mut [f32],
     /// Bit c: input c may carry signal. An input outside it is silent by the
     /// host's word (`render::Instance::set_live_inputs`) and is not read: no
@@ -185,7 +147,10 @@ pub struct InputPass<'a> {
 /// # Safety
 /// `ins[i]` valid for `n` samples for i < N_IN; `n <= MAX_N`.
 pub unsafe fn input_pass<const N_IN: usize, const HIST: bool>(p: &mut InputPass) -> u64 {
-    debug_assert!(p.ins.len() >= N_IN && p.n <= MAX_N && p.clean.len() >= N_IN * CLEAN_STRIDE);
+    // An input's clean copy: `clean` in N_IN equal parts (CLEAN_STRIDE each,
+    // or less for a host whose calls are shorter: `render::HostCalls`).
+    let stride = p.clean.len() / N_IN;
+    debug_assert!(p.ins.len() >= N_IN && p.n <= MAX_N && p.n <= stride);
     let n = p.n;
     let mut active = 0u64;
     let clean_base = p.clean.as_mut_ptr();
@@ -205,8 +170,8 @@ pub unsafe fn input_pass<const N_IN: usize, const HIST: bool>(p: &mut InputPass)
             // Its region comes from one base pointer: re-borrowing the whole
             // `clean` slice per input would invalidate the pointers kept in
             // `ins` for the inputs before it.
-            assert!((c + 1) * CLEAN_STRIDE <= p.clean.len());
-            let dst = unsafe { std::slice::from_raw_parts_mut(clean_base.add(c * CLEAN_STRIDE), n) };
+            assert!(n <= stride && (c + 1) * stride <= p.clean.len());
+            let dst = unsafe { std::slice::from_raw_parts_mut(clean_base.add(c * stride), n) };
             p.replaced += sanitize(x, dst);
             s = if HIST { p.hist.push_scan(c, dst, &mut p.bits[c]) } else { scan(dst) };
             p.ins[c] = dst.as_ptr();
@@ -222,11 +187,66 @@ pub unsafe fn input_pass<const N_IN: usize, const HIST: bool>(p: &mut InputPass)
 
 pub type InputFn = unsafe fn(&mut InputPass) -> u64;
 
-/// `[N_IN is NCH][HIST]`.
+/// What a host that writes its inputs into the history itself found in them
+/// (`render::Instance::render_written`): the inputs it wrote (bit i), and for
+/// each of those its samples' granule bits (as `scan_channel` gives them)
+/// and their largest |x| as bits.
+pub struct Written<'a> {
+    pub mask: u64,
+    pub bits: &'a [Bits],
+    pub max: &'a [u32],
+}
+
+/// The input pass for inputs the host wrote into the history's rings where
+/// `History::next_run` said (`at`, `n` samples): nothing is read. The host's
+/// scan of each input it wrote becomes the granule bits, the active mask
+/// (returned) and the quiet counters; an input it did not write is silence
+/// (`push_silence`); then the history moves on. The one exception: an input
+/// whose largest sample is not finite is read here, its samples that are not
+/// finite set to 0 where they lie (counted in `replaced`) and scanned again.
+///
+/// # Safety
+/// The host wrote `n` samples of every input in `w.mask` at `at`; `w.bits`
+/// and `w.max` hold `n_in` entries.
+pub unsafe fn accept_written(n_in: usize, at: usize, n: usize, w: &Written, hist: &mut History, bits: &mut [Bits; 64], quiet: &mut [u32; 64], replaced: &mut u64) -> u64 {
+    debug_assert!(n <= MAX_N && w.bits.len() >= n_in && w.max.len() >= n_in);
+    let mut active = 0u64;
+    for c in 0..n_in {
+        if w.mask >> c & 1 == 0 {
+            hist.push_silence(c, n, &mut bits[c]);
+            quiet[c] = quiet[c].saturating_add(n as u32);
+            continue;
+        }
+        let busy = if w.max[c] >= NON_FINITE {
+            let row = unsafe { std::slice::from_raw_parts_mut(hist.base_mut(c).add(at), n) };
+            for v in row.iter_mut() {
+                if v.to_bits() & 0x7fff_ffff >= NON_FINITE {
+                    *v = 0.0;
+                    *replaced += 1;
+                }
+            }
+            scan_channel(row, &mut bits[c]).busy
+        } else {
+            bits[c] = w.bits[c];
+            w.max[c] != 0
+        };
+        hist.pushed(c, n, busy);
+        active |= (busy as u64) << c;
+        quiet[c] = if busy { 0 } else { quiet[c].saturating_add(n as u32) };
+    }
+    hist.advance(n);
+    active
+}
+
+/// `[N_IN is NCH][HIST]`. The scene's row (64 inputs) only with the cargo
+/// feature `scene`.
+#[cfg(feature = "scene")]
 static INPUT_PASS: [[InputFn; 2]; 2] = [
     [input_pass::<N_POS, false>, input_pass::<N_POS, true>],
     [input_pass::<NCH, false>, input_pass::<NCH, true>],
 ];
+#[cfg(not(feature = "scene"))]
+static INPUT_PASS: [[InputFn; 2]; 1] = [[input_pass::<N_POS, false>, input_pass::<N_POS, true>]];
 
 /// The input pass for `n_in` inputs (N_POS: beds; NCH: scenes) and whether
 /// the history is kept.

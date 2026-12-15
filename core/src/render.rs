@@ -19,6 +19,7 @@ use crate::fused::{self, Bits, GRAN, GWORDS, Headroom, InputPass, OutPass, Silen
 use crate::kernel::{self, Plan, TILE};
 use crate::limiter::Limiter;
 use crate::positions::N_POS;
+use crate::probe;
 use crate::worker::{self, ConfigSource, RenderSet, Shared};
 use crate::{eqk, objects, rotation, sh};
 
@@ -50,6 +51,7 @@ pub const OUT_ROWS: usize = N_POS + design::BUS_MAX;
 /// cache set when the gain kernel mixes them (at exactly MAX_N, a power of
 /// two, 64 channels onto a 7.1 device measured 15.3 us instead of 8.4).
 const SCENE_STRIDE: usize = engine::MAX_N + 16;
+const _: () = assert!(objects::SCAN_GRAN == GRAN);
 
 /// The three sinks: Master (channel beds), Master Ambisonics (a 64-channel
 /// scene) and Master Objects (positioned mono objects, rendered with the
@@ -87,11 +89,53 @@ impl Sink {
 
 // ---------------------------------------------------------------- instances
 
+/// What a host that makes its own instances knows about them
+/// (`Instance::for_host`: the Android port, one instance per role of a mixer
+/// thread). The plugin's instances have neither.
+#[derive(Clone, Copy, Default)]
+pub struct HostCalls {
+    /// No call is longer than this many samples (0: any length): the clean
+    /// copies of inputs that held a sample that is not finite are sized for
+    /// it, not for MAX_N samples an input (1.1 MB for a Master, 2.1 MB for
+    /// 64 inputs).
+    pub max_call: usize,
+    /// The input history (32768 samples an input: 4.6 MB for a Master, 8.4
+    /// MB for 64 inputs) holds memory only for the inputs the host says it
+    /// may write (`Instance::inputs`, `Inputs::declare`), and only once a
+    /// design reads the history (filters, delays): those inputs' pages are
+    /// touched off the audio thread (`worker::touch_history`). An instance
+    /// of gains alone (a plain bed) holds none; a Master fed a 7.1.4 bed
+    /// holds 1.6 MB. The host declares an input before it carries signal: an
+    /// input it did not declare takes its page faults on the audio thread.
+    pub lazy_history: bool,
+}
+
+/// A host's handle on an instance's inputs, for any thread but the audio
+/// thread (`Instance::inputs`).
+pub struct Inputs(Arc<Shared>);
+
+impl Inputs {
+    /// The inputs the host may write from now on (bit i: input i; for
+    /// Master Objects: its scene's channels), added to those declared
+    /// before. Nothing to do, and harmless, for an instance without
+    /// `HostCalls::lazy_history`.
+    pub fn declare(&self, mask: u64) {
+        worker::declare_inputs(&self.0, mask);
+    }
+
+    /// The inputs whose history holds memory (tests, the status).
+    pub fn touched(&self) -> u64 {
+        self.0.hist_touched.load(Ordering::Acquire)
+    }
+}
+
 pub struct Instance {
     n_in: usize,
     ins: Vec<*const f32>,
     outs: Vec<*mut f32>,
     tile: kernel::TileFn,
+    /// The kernel for inputs that lie tile-major (`scene_tm`).
+    tile_compact: kernel::TileFn,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     worker_thread: Option<Thread>,
@@ -124,8 +168,11 @@ pub struct Instance {
     hist: History,
     hist_on: bool,
     /// Clean copies of inputs that held samples that are not finite, for one
-    /// sub-block: n_in x `fused::CLEAN_STRIDE` (`fused::input_pass`).
+    /// sub-block: n_in x (`max_sub` + 16) (`fused::input_pass`).
     clean: Vec<f32>,
+    /// Samples a sub-block holds at most: MAX_N, or the host's longest call
+    /// (`HostCalls::max_call`).
+    max_sub: usize,
     last_serial: f32,
     limiter: Limiter,
     /// The bass speakers' own limiter while a set has a bass stage.
@@ -134,6 +181,11 @@ pub struct Instance {
     /// and the latency the encoder adds (half the interpolator).
     objects: Option<Box<objects::Objects>>,
     scene: Vec<f32>,
+    /// For a host that says how long its calls are: the scene of a sub-block tile-major too
+    /// (tile k's channel c at `(k NCH + c) TILE`): a tile's 64 channels are 16 KB in four
+    /// pages, where `scene`'s rows are eight pages apart. The encoder writes each tile here
+    /// first, and a set's feed matrix reads it here (`SetCall::tm`).
+    scene_tm: Vec<f32>,
     extra_latency: u32,
     /// `master_objects`: ACN channels the host adds into the encoded scene
     /// (`set_scene_add`; none on Linux), valid for the next `render`'s samples.
@@ -142,6 +194,11 @@ pub struct Instance {
     /// The inputs the host may have written this call (`set_live_inputs`):
     /// all ones unless the host says.
     host_live: u64,
+    /// A call whose inputs the host writes into the history itself
+    /// (`input_rows`): where in the rings and how many samples; and, from
+    /// `render_written` to the input pass, what the host found in them.
+    fed_at: Option<(usize, usize)>,
+    fed: Option<(u64, *const Bits, *const u32)>,
     /// The outputs the host reads (`set_outputs_read`): all unless the host says.
     host_reads: u64,
     /// `master_objects`: the rotation of the encoded scene, objects and
@@ -168,6 +225,10 @@ pub struct Instance {
     drop: f32,
     /// The input pass's granule bits of the sub-block being rendered.
     bits: [Bits; 64],
+    /// Master Objects' scene as its encoder scanned it (`Objects::set_scan`), for a call
+    /// whose scene it wrote straight into the history.
+    scene_bits: Box<[Bits; 64]>,
+    scene_max: [u32; 64],
     /// Per-speaker EQ (v3 item 9), once per instance after the crossfade:
     /// the EQ playing (null: none); an edit's new one, or turning it off,
     /// while it becomes ready and fades in, and the samples since the edit;
@@ -196,10 +257,21 @@ impl Instance {
 
     /// `new` with Master Objects' object count (`objects::Objects::with_count`:
     /// its delay rings sized for that many; the plugin has MAX_OBJECTS).
-    pub fn with_objects(sink: Sink, rate: u32, mut source: Box<dyn ConfigSource>, n_objects: usize) -> Option<Instance> {
+    pub fn with_objects(sink: Sink, rate: u32, source: Box<dyn ConfigSource>, n_objects: usize) -> Option<Instance> {
+        Instance::for_host(sink, rate, source, n_objects, HostCalls::default())
+    }
+
+    /// `with_objects` for a host that knows its calls (`HostCalls`).
+    pub fn for_host(sink: Sink, rate: u32, mut source: Box<dyn ConfigSource>, n_objects: usize, host: HostCalls) -> Option<Instance> {
+        // Built without the scene (the cargo feature `scene`): the Master alone.
+        if !cfg!(feature = "scene") && sink != Sink::Master {
+            return None;
+        }
         let kind = sink.design();
         let n_in = sink.n_in();
         let cfg = source.load();
+        let mut hist = if host.lazy_history { History::new_untouched(n_in) } else { History::new(n_in) };
+        let max_sub = if host.max_call == 0 { engine::MAX_N } else { host.max_call.min(engine::MAX_N) };
         let rate_hz = rate.max(1);
         let objs = (sink == Sink::Objects)
             .then(|| Box::new(objects::Objects::with_count(n_objects, rate_hz as f64, cfg.object_max_distance, cfg.object_min_distance)));
@@ -207,6 +279,12 @@ impl Instance {
         let mut sh = Shared::new(kind, sink.label(), rate_hz, cfg.serial);
         sh.object_min_distance = std::sync::atomic::AtomicU64::new(worker::cfg_min_distance(&cfg));
         sh.extra_latency = extra_latency;
+        let (hist_mem, hist_stride, hist_ring) = hist.channel_memory();
+        (sh.hist, sh.hist_stride, sh.hist_ring) = (std::sync::atomic::AtomicPtr::new(hist_mem), hist_stride, hist_ring);
+        if host.lazy_history {
+            (sh.hist_declared, sh.hist_touched) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+            sh.hist_reads = std::sync::atomic::AtomicBool::new(false);
+        }
         let shared = Arc::new(sh);
         let mut error = None;
         let design = match worker::build(kind, &cfg, rate_hz, false) {
@@ -224,6 +302,10 @@ impl Instance {
             }
         };
         let current = RenderSet::boxed(design.clone(), cfg.serial, n_in);
+        // A first design that reads the history (the host declares its inputs next).
+        if needs_history(unsafe { &*current }) {
+            shared.hist_reads.store(true, Ordering::Release);
+        }
         // Never designs a GraphicEQ here either (a pending EQ the worker completes).
         let eq_lines = worker::attach_eq(current, &cfg, rate_hz, false);
         let eq_pending = unsafe { (*current).eq.as_ref() }.is_some_and(|e| e.pending);
@@ -236,6 +318,7 @@ impl Instance {
             ins: vec![ptr::null(); n_in],
             outs: vec![ptr::null_mut(); N_POS],
             tile: kernel::select(),
+            tile_compact: kernel::select_compact(),
             shared,
             worker,
             worker_thread,
@@ -264,16 +347,25 @@ impl Instance {
             fade_lead: 0,
             scratch: vec![0.0; N_POS * CHUNK],
             delayed: vec![0.0; n_in * CHUNK],
-            hist: History::new(n_in),
+            hist,
             hist_on: false,
-            clean: vec![0.0; n_in * fused::CLEAN_STRIDE],
+            clean: vec![0.0; n_in * (max_sub + 16)],
+            max_sub,
             last_serial: cfg.serial as f32,
             limiter: Limiter::new(rate),
             limiter_bass: Limiter::new(rate),
             scene: if objs.is_some() { vec![0.0; sh::NCH * SCENE_STRIDE] } else { Vec::new() },
+            // (a measuring build can leave it out, to measure the rows alone: LSA_PROBE_ROWS)
+            scene_tm: if objs.is_some() && host.max_call != 0 && !(cfg!(feature = "probe") && std::env::var_os("LSA_PROBE_ROWS").is_some()) {
+                vec![0.0; sh::NCH * TILE * max_sub.div_ceil(TILE)]
+            } else {
+                Vec::new()
+            },
             scene_add: [ptr::null(); sh::NCH],
             scene_add_n: 0,
             host_live: u64::MAX,
+            fed_at: None,
+            fed: None,
             host_reads: u64::MAX,
             turn: objs.is_some().then(|| Box::new(rotation::Turn::new())),
             listener: FACING,
@@ -289,6 +381,8 @@ impl Instance {
             hr_key: (0, 0),
             drop: (DROP_S * rate).max(1.0),
             bits: [[0; GWORDS]; 64],
+            scene_bits: Box::new([[0; GWORDS]; 64]),
+            scene_max: [0; 64],
         };
         let mut inst = inst;
         // Touch the large buffers here (the host's main thread), not in the first render().
@@ -447,6 +541,73 @@ impl Instance {
         self.host_live = mask;
     }
 
+    /// The handle through which a host with a lazy history declares the
+    /// inputs it may write (`HostCalls::lazy_history`, `Inputs::declare`).
+    pub fn inputs(&self) -> Inputs {
+        Inputs(self.shared.clone())
+    }
+
+    /// Whether the next call reads the input history: the playing set, the
+    /// fading one or the one being prepared has filters or a delayed gain
+    /// path.
+    fn reads_history(&self) -> bool {
+        [self.current, self.fading, self.preparing].iter().any(|s| !s.is_null() && needs_history(unsafe { &**s }))
+    }
+
+    /// For a host that mixes its inputs itself (the Android port: a
+    /// track's interleaved frames turned into the inputs' rows): where to
+    /// put the next call's `n` samples of every input, `rows[i]` for input
+    /// i, so that they are written once, into the input history, and the
+    /// input pass has nothing to read or copy. The host writes the inputs
+    /// that carry something, scans what it writes in the same pass
+    /// (`fused::Written`), and renders the call with `render_written`.
+    /// Call it after `begin`. False when this call's inputs cannot go
+    /// there (no design reads the history; the samples would wrap around
+    /// the ring's end, once in 32768 samples; more than MAX_N samples;
+    /// Master Objects, whose inputs are objects): the host then renders
+    /// from buffers of its own (`render`). Real-time safe.
+    pub fn input_rows(&mut self, n: usize, rows: &mut [*mut f32]) -> bool {
+        let s = self;
+        s.fed_at = None;
+        if s.objects.is_some() || n == 0 || n > s.max_sub || rows.len() < s.n_in || !s.reads_history() {
+            return false;
+        }
+        if !s.hist_on {
+            s.hist.restart();
+            s.hist_on = true;
+        }
+        let Some(at) = s.hist.next_run(n) else { return false };
+        for (i, r) in rows.iter_mut().enumerate().take(s.n_in) {
+            *r = unsafe { s.hist.base_mut(i).add(at) };
+        }
+        s.fed_at = Some((at, n));
+        true
+    }
+
+    /// `render` for a call whose inputs the host wrote at `input_rows`'s
+    /// rows: bit i of `written` says input i was written (any other is
+    /// silent: nothing was written for it); `bits[i]` and `max[i]` are what
+    /// the host found in input i's `n` samples (`fused::Written`: the
+    /// granule bits as `fused::scan_channel` gives them, and the largest |x|
+    /// as bits). The same samples come out as from `render` with those
+    /// inputs in buffers.
+    ///
+    /// # Safety
+    /// `input_rows(n, ..)` gave true since the last render and the host
+    /// wrote `n` samples of every input in `written` there; `bits` and
+    /// `max` hold an entry per input; `outs` as for `render`.
+    pub unsafe fn render_written(&mut self, written: u64, bits: &[Bits], max: &[u32], outs: &[*mut f32], n: usize) -> (u32, u32) {
+        let (at, fed_n) = self.fed_at.expect("render_written after input_rows");
+        assert!(fed_n == n && bits.len() >= self.n_in && max.len() >= self.n_in);
+        self.fed = Some((written, bits.as_ptr(), max.as_ptr()));
+        let mut ins = [ptr::null::<f32>(); 64];
+        for (i, p) in ins.iter_mut().enumerate().take(self.n_in) {
+            *p = unsafe { self.hist.base(i).add(at) };
+        }
+        let n_in = self.n_in;
+        unsafe { self.render(&ins[..n_in], outs, n) }
+    }
+
     /// For a host that reads only some of the 35 outputs (the Android port:
     /// the positions its device has): bit o of `mask` says output o is read
     /// after `render`. An output outside it that no design drives is left
@@ -525,6 +686,8 @@ impl Instance {
         let n_in = s.n_in;
         s.ins.copy_from_slice(&ins[..n_in]);
         s.outs.copy_from_slice(&outs[..N_POS]);
+        // The host wrote this call's inputs into the history itself (`render_written`).
+        let fed = s.fed.take().zip(s.fed_at.take());
 
         let cur = unsafe { &mut *s.current };
         let mut live_mask = cur.design.live;
@@ -613,11 +776,15 @@ impl Instance {
         let mut done = 0;
         while done < n {
             // At most MAX_N samples per history push (the engine's window limits).
-            let sub = (n - done).min(engine::MAX_N);
+            let sub = (n - done).min(s.max_sub);
             let mut ins_sub = [ptr::null::<f32>(); 64];
             for i in 0..n_in {
                 ins_sub[i] = unsafe { s.ins[i].add(done) };
             }
+            // The sub-block's scene lies tile-major in `scene_tm` as well; and Master Objects'
+            // encoder wrote it straight into the history, at this index of every ring.
+            let mut tm_valid = false;
+            let mut scene_at = None;
             // master_objects: the objects become the scene, which is the input from here on.
             if let Some(o) = s.objects.as_mut() {
                 let mut sc = [ptr::null_mut::<f32>(); 64];
@@ -634,13 +801,42 @@ impl Instance {
                 // scene turned (the matrix in its gains); else it is turned
                 // here: every order when an object played, else the orders
                 // of what was added in.
+                probe::mark(probe::stage::REST);
+                // For a host that says how long its calls are, each tile of the scene is
+                // written tile-major first (`scene_tm`: the sets mix it on from there), and
+                // from there into its rows. Where nothing turns the scene afterwards and the
+                // history's rings take the call in one run, those rows are the history's own:
+                // the encoder scans each tile as it goes there, and no pass copies or reads
+                // the scene again (`fused::accept_written`).
+                tm_valid = !s.scene_tm.is_empty();
+                if tm_valid {
+                    unsafe { o.set_tile_major(s.scene_tm.as_mut_ptr()) };
+                    let at = s.hist.next_run(sub).filter(|_| s.hist_on && s.turn.as_deref().is_none_or(rotation::Turn::is_identity));
+                    if let Some(at) = at {
+                        *s.scene_bits = [[0; GWORDS]; 64];
+                        s.scene_max = [0; 64];
+                        let mut skip = 0u64;
+                        for (c, p) in sc.iter_mut().enumerate().take(sh::NCH) {
+                            skip |= (s.hist.ring_silent(c) as u64) << c;
+                            *p = unsafe { s.hist.base_mut(c).add(at) };
+                        }
+                        unsafe { o.set_scan(s.scene_bits.as_mut_ptr().cast(), GWORDS, s.scene_max.as_mut_ptr(), skip) };
+                        scene_at = Some(at);
+                    }
+                }
                 let turned = unsafe { o.encode_turned(&ins_sub[..n_in], &sc[..sh::NCH], &plus[..s.scene_add_n], s.turn.as_deref(), sub) };
+                probe::mark(probe::stage::ENCODE);
+                // (turned in its rows below: the tile-major copy is then not the scene; a
+                // sample that is not finite is put right in the rows alone)
+                tm_valid &= turned || s.turn.as_deref().is_none_or(rotation::Turn::is_identity);
+                tm_valid &= scene_at.is_none() || s.scene_max.iter().all(|&m| m < crate::block::NON_FINITE);
                 if let Some(turn) = s.turn.as_deref().filter(|_| !turned) {
                     let chans = if o.busy() { sh::NCH } else { s.scene_add_n };
                     if chans > 0 {
                         let order = (0..=sh::ORDER).find(|l| (l + 1) * (l + 1) >= chans).unwrap_or(sh::ORDER);
                         rotation::rotate_scene_at(turn, order, &mut s.scene, SCENE_STRIDE, done, sub, n);
                     }
+                    probe::mark(probe::stage::TURN);
                 }
                 // Samples and control values (`read_controls`) that were not finite.
                 let r = o.take_replaced();
@@ -651,8 +847,27 @@ impl Instance {
                     ins_sub[c] = sc[c];
                 }
             }
+            probe::mark(probe::stage::REST);
             // One pass over the inputs: granule bits, history, quiet counters.
-            let active = {
+            // Not over inputs the host wrote into the history and scanned.
+            let active = if let Some(at) = scene_at {
+                // The encoder wrote and scanned every channel of the scene.
+                let w = fused::Written { mask: u64::MAX, bits: &s.scene_bits[..], max: &s.scene_max };
+                let mut replaced = 0;
+                let active = unsafe { fused::accept_written(n_in, at, sub, &w, &mut s.hist, &mut s.bits, &mut s.quiet, &mut replaced) };
+                if replaced > 0 {
+                    s.shared.replaced.fetch_add(replaced, Ordering::Relaxed);
+                }
+                active
+            } else if let Some(((mask, bits, max), (at, _))) = fed {
+                let w = fused::Written { mask, bits: unsafe { std::slice::from_raw_parts(bits, n_in) }, max: unsafe { std::slice::from_raw_parts(max, n_in) } };
+                let mut replaced = 0;
+                let active = unsafe { fused::accept_written(n_in, at, sub, &w, &mut s.hist, &mut s.bits, &mut s.quiet, &mut replaced) };
+                if replaced > 0 {
+                    s.shared.replaced.fetch_add(replaced, Ordering::Relaxed);
+                }
+                active
+            } else {
                 let mut p = InputPass {
                     ins: &mut ins_sub[..n_in],
                     n: sub,
@@ -670,6 +885,8 @@ impl Instance {
                 }
                 active
             };
+            probe::mark(probe::stage::INPUT);
+            probe::count(probe::count::INPUTS, active.count_ones() as usize);
             // A listener who turns: the playing set's filters follow
             // (`Follow::update`), for the inputs that carry signal (the quiet
             // counters are this sub-block's).
@@ -703,6 +920,8 @@ impl Instance {
                 let now = s.clock + at as u64;
                 let mut call = SetCall {
                     tile: s.tile,
+                    tile_compact: s.tile_compact,
+                    tm: if tm_valid && t % TILE == 0 { unsafe { s.scene_tm.as_ptr().add(t / TILE * sh::NCH * TILE) } } else { ptr::null() },
                     ins: &ins_at[..n_in],
                     outs: &outs_at[..n_cur],
                     len,
@@ -730,11 +949,16 @@ impl Instance {
                         old_at[N_POS + r] = unsafe { old.bus.as_mut_ptr().add(r * CHUNK) };
                     }
                     call.outs = &old_at[..n_old];
+                    probe::mark(probe::stage::REST);
                     unsafe { render_old(&mut call, old) };
+                    probe::count(probe::count::SETS, 1);
                     call.outs = &outs_at[..n_cur];
                     call.donor = lender(old);
                 }
+                probe::mark(probe::stage::REST);
                 unsafe { render_cur(&mut call, cur) };
+                probe::count(probe::count::SETS, 1);
+                probe::mark(probe::stage::REST);
                 if !s.preparing.is_null() {
                     let new = unsafe { &mut *s.preparing };
                     if !new.ready || new.fir.is_some() {
@@ -784,6 +1008,7 @@ impl Instance {
                 if p.replaced > 0 {
                     s.shared.replaced.fetch_add(p.replaced, Ordering::Relaxed);
                 }
+                probe::mark(probe::stage::OUTPUT);
                 // An EQ edit's transition is over: the new EQ alone plays.
                 if (!s.eq_next.is_null() || s.eq_off) && eqk::eq_done(s.eq_wait, s.eq_pos, s.fade_len) {
                     if s.eq_takeover {
@@ -810,6 +1035,7 @@ impl Instance {
             s.fading = ptr::null_mut();
         }
         s.clock += n as u64;
+        probe::mark(probe::stage::REST);
         (cur.serial, cur.design.latency + s.extra_latency)
     }
 }
@@ -936,6 +1162,7 @@ impl Drop for DenormalGuard {
 /// # Safety
 /// Pointers valid for `n` samples; outputs don't alias inputs.
 unsafe fn render(tile: kernel::TileFn, plan: &Plan, ins: &[*const f32], outs: &[*mut f32], n: usize) {
+    probe::count(probe::count::TERMS, plan.term_in.len() * n.div_ceil(TILE));
     let mut t = 0;
     while t + TILE <= n {
         unsafe { tile(ins, t, outs, t, plan) };
@@ -956,6 +1183,10 @@ fn rebuild_plan(set: &mut RenderSet, n_in: usize, active: u64) {
 /// One chunk for one set (see `render_set`).
 struct SetCall<'a> {
     tile: kernel::TileFn,
+    /// The inputs tile-major, if they lie so too (Master Objects' scene: tile k's input i at
+    /// `tm + (k n_in + i) TILE`), and the kernel for them; else null.
+    tile_compact: kernel::TileFn,
+    tm: *const f32,
     /// The inputs at the chunk's start (n_in valid) and the 35 outputs.
     ins: &'a [*const f32],
     outs: &'a [*mut f32],
@@ -1168,11 +1399,13 @@ unsafe fn render_set<const N_IN: usize, const DELAY: u8, const FILT: u8>(c: &mut
         unsafe { render_gains::<N_IN, DELAY>(c, set) };
     }
     if FILT == FILT_NONE {
+        probe::mark(probe::stage::MATRIX);
         return;
     }
     let RenderSet { design, fir: state, feeds, feed_plan, feed_key, mix_scratch, follow, .. } = set;
     let (Some(fir), Some(st)) = (design.fir.as_ref(), state.as_mut()) else { return };
     if FILT == FILT_DIRECT {
+        probe::mark(probe::stage::MATRIX);
         let silence = Silence { bits: c.bits, g0: c.g0 };
         if let Some(tn) = follow.as_mut() {
             unsafe { render_follow(c, st, tn, &silence) };
@@ -1196,7 +1429,11 @@ unsafe fn render_set<const N_IN: usize, const DELAY: u8, const FILT: u8>(c: &mut
     }
     unsafe {
         kernel::clear_dead(&fo[..nv], feed_plan, c.len, u64::MAX);
-        render(c.tile, feed_plan, c.ins, &fo[..nv], c.len);
+        if c.tm.is_null() {
+            render(c.tile, feed_plan, c.ins, &fo[..nv], c.len);
+        } else {
+            render_compact::<N_IN>(c.tile_compact, feed_plan, c.tm, &fo[..nv], c.len);
+        }
     }
     // A feed may carry signal where any input it mixes does.
     let mut fbits = [[0u64; GWORDS]; 64];
@@ -1213,7 +1450,29 @@ unsafe fn render_set<const N_IN: usize, const DELAY: u8, const FILT: u8>(c: &mut
     }
     let mixed = Mixed { hist: c.hist, gains: &fd.gains, n_in: N_IN, scratch: mix_scratch };
     let silence = Silence { bits: &fbits[..nv], g0: c.g0 };
+    probe::mark(probe::stage::MATRIX);
     unsafe { st.render(fir, &fi[..nv], c.outs, c.len, &silence, &mixed, c.after, c.now, c.want_n, None) };
+}
+
+/// `render` for inputs that lie tile-major at `tm` (`SetCall::tm`): every tile's inputs are
+/// one stretch of memory.
+///
+/// # Safety
+/// As `render`; `tm` holds N_IN x TILE floats for every tile `n` reaches into.
+unsafe fn render_compact<const N_IN: usize>(tile: kernel::TileFn, plan: &Plan, tm: *const f32, outs: &[*mut f32], n: usize) {
+    probe::count(probe::count::TERMS, plan.term_in.len() * n.div_ceil(TILE));
+    let mut ins = [ptr::null::<f32>(); 64];
+    for (i, p) in ins.iter_mut().enumerate().take(N_IN) {
+        *p = unsafe { tm.add(i * TILE) };
+    }
+    let mut t = 0;
+    while t + TILE <= n {
+        unsafe { tile(&ins[..N_IN], t * N_IN, outs, t, plan) };
+        t += TILE;
+    }
+    if t < n {
+        unsafe { kernel::part_compact(&ins[..N_IN], t * N_IN, outs, t, plan, n - t) };
+    }
 }
 
 /// The gain path with no delay or one delay for every live output (see
@@ -1268,8 +1527,13 @@ macro_rules! set_rows {
     };
 }
 
-/// `[n_in is NCH][DELAY][FILT]`: every variant, compiled ahead of time.
+/// `[n_in is NCH][DELAY][FILT]`: every variant, compiled ahead of time. The
+/// scene's row (64 inputs) only with the cargo feature `scene`: without it
+/// no instance of a scene sink exists (`Instance::for_host`).
+#[cfg(feature = "scene")]
 static RENDER_SET: [[[SetFn; 3]; 3]; 2] = [set_rows!({ N_POS }), set_rows!({ sh::NCH })];
+#[cfg(not(feature = "scene"))]
+static RENDER_SET: [[[SetFn; 3]; 3]; 1] = [set_rows!({ N_POS })];
 
 /// The set render for `n_in` inputs (N_POS or NCH) and this set: groups when
 /// its live outputs have two or more distinct delays, the uniform delay when
@@ -1293,7 +1557,7 @@ fn set_fn(n_in: usize, set: &RenderSet) -> SetFn {
 
 /// Whether a set reads the input history: its filters' state, or a delayed
 /// gain path.
-fn needs_history(set: &RenderSet) -> bool {
+pub(crate) fn needs_history(set: &RenderSet) -> bool {
     set.design.fir.is_some() || set.max_delay > 0
 }
 
@@ -1615,6 +1879,203 @@ mod handoff_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A host that writes its inputs into the history itself (`input_rows`,
+    /// `render_written`) gets the samples `render` gives from the same
+    /// inputs in buffers, to the bit: a design with filters and a bass stage
+    /// (the history), inputs that come and go, a sample that is not finite
+    /// (set to 0 and counted, as `render` does), and the calls that cannot
+    /// go there (they wrap around the ring's end, or are too long), which
+    /// go through `render`. A design that reads no history takes none.
+    #[test]
+    fn inputs_the_host_writes_into_the_history_render_the_same() {
+        let dir = std::env::temp_dir().join(format!("lsa-written-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fir = dir.join("fir");
+        let taps: Vec<String> = (0..300).map(|k| format!("{}", ((k * 37 % 101) as f32 / 101.0 - 0.5) * 0.98f32.powi(k))).collect();
+        std::fs::write(&fir, format!("0 0 {}\n2 1 {}\n", taps.join(" "), taps[..150].join(" "))).unwrap();
+        let cfg = Config::from_text(
+            "[a]\nserial=1\ndevice=d\npositions=FL,FR,FC,LFE,SL,SR,RL,RR\ntype=speakers\n",
+            &format!("[global]\nmode = passthrough\ntest_fir = {}\n[device \"d\"]\ncrossover = FL:80, FR:80\n", fir.display()),
+        );
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        let mk = |cfg: &Config| Instance::new(Sink::Master, 48000, Box::new(Fixed(cfg.clone()))).expect("an instance");
+        let (mut a, mut b) = (mk(&cfg), mk(&cfg));
+        a.activate();
+        b.activate();
+        let n_in = Sink::Master.n_in();
+        let mut x = vec![vec![0.0f32; 9000]; n_in];
+        let (mut ya, mut yb) = (vec![vec![0.0f32; 9000]; N_POS], vec![vec![0.0f32; 9000]; N_POS]);
+        let mut seed = 23;
+        let calls = [vec![480usize, 1024, 33, 4096, 700, 64, 9000, 1], vec![480; 60], vec![8192, 960, 960]].concat();
+        let (mut written, mut plain) = (0, 0);
+        for (k, &n) in calls.iter().enumerate() {
+            let live: u64 = [0xff, 0x0f, 0, 0xa5, 0xff, 0x100][k % 6];
+            for (c, v) in x.iter_mut().enumerate() {
+                if live >> c & 1 != 0 {
+                    noise(&mut seed, &mut v[..n]);
+                } else {
+                    v[..n].fill(0.0);
+                }
+            }
+            // Two samples that are not finite (in inputs the host writes), in a
+            // call that goes into the history and in one that does not.
+            if k == 9 || k == 6 {
+                x[0][n / 2] = f32::NAN;
+                x[2][n / 3] = f32::INFINITY;
+            }
+            unsafe { call(&mut a, &x, &mut ya, n) };
+            b.begin(1.0);
+            let outs: Vec<*mut f32> = yb.iter_mut().map(|c| c.as_mut_ptr()).collect();
+            let mut rows = [ptr::null_mut::<f32>(); 64];
+            if b.input_rows(n, &mut rows) {
+                let (mut bits, mut max) = ([[0u64; fused::GWORDS]; 64], [0u32; 64]);
+                for c in (0..n_in).filter(|c| live >> c & 1 != 0) {
+                    unsafe { std::slice::from_raw_parts_mut(rows[c], n) }.copy_from_slice(&x[c][..n]);
+                    fused::scan_channel(&x[c][..n], &mut bits[c]);
+                    max[c] = x[c][..n].iter().fold(0, |m, v| m.max(v.to_bits() & 0x7fff_ffff));
+                }
+                unsafe { b.render_written(live, &bits, &max, &outs, n) };
+                written += 1;
+            } else {
+                let ins: Vec<*const f32> = x.iter().map(|c| c.as_ptr()).collect();
+                unsafe { b.render(&ins, &outs, n) };
+                plain += 1;
+            }
+            for o in 0..N_POS {
+                assert!(ya[o][..n].iter().zip(&yb[o][..n]).all(|(p, q)| p.to_bits() == q.to_bits()), "call {k} of {n}: output {o}");
+            }
+        }
+        assert!(written > 60 && plain >= 2, "{written} calls into the history, {plain} not (too long, around the ring's end)");
+        assert_eq!(a.shared.replaced.load(Ordering::Relaxed), 4, "two samples that are not finite, twice");
+        assert_eq!(b.shared.replaced.load(Ordering::Relaxed), 4);
+        // Nothing reads the history of a design of gains alone.
+        let plain_cfg = Config::from_text("[a]\nserial=1\ndevice=d\npositions=FL,FR\ntype=speakers\n", "[global]\nmode = passthrough\n");
+        let mut c = mk(&plain_cfg);
+        c.activate();
+        c.begin(1.0);
+        assert!(!c.input_rows(480, &mut [ptr::null_mut(); 64]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A host's instance (`Instance::for_host`): of the input history only
+    /// the rings of the inputs the host declared hold memory, and only once
+    /// a design reads the history: none while its design is gains alone,
+    /// the declared ones when the host declares them under a design that
+    /// reads it, and before the audio thread takes a later design that
+    /// does; its clean copies fit its longest call. Whatever it renders in calls of up to that length is
+    /// what the plugin's instance renders, to the bit, samples that are not
+    /// finite included (a longer call is rendered in parts of that length:
+    /// the same to the bit for gains alone, to rounding with filters, whose
+    /// blocks then fall elsewhere).
+    #[test]
+    fn a_hosts_instance_touches_its_history_only_for_a_design_that_reads_it() {
+        /// The first configuration until the flag is set, then the second.
+        struct Switching([Config; 2], Arc<std::sync::atomic::AtomicBool>);
+        impl ConfigSource for Switching {
+            fn stamps(&mut self, _: &str) -> [Option<std::time::SystemTime>; 3] {
+                [None; 3]
+            }
+            fn load(&mut self) -> Config {
+                self.0[usize::from(self.1.load(Ordering::Acquire))].clone()
+            }
+            fn status(&mut self, _: &str) {}
+        }
+        let dir = std::env::temp_dir().join(format!("lsa-lazy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fir = dir.join("fir");
+        let taps: Vec<String> = (0..300).map(|k| format!("{}", ((k * 37 % 101) as f32 / 101.0 - 0.5) * 0.98f32.powi(k))).collect();
+        std::fs::write(&fir, format!("0 0 {}\n2 1 {}\n", taps.join(" "), taps[..150].join(" "))).unwrap();
+        let plain = Config::from_text("[a]\nserial=1\ndevice=d\npositions=FL,FR\ntype=speakers\n", "[global]\nmode = passthrough\n");
+        let filtered = Config::from_text(
+            "[a]\nserial=2\ndevice=d\npositions=FL,FR,FC,LFE,SL,SR,RL,RR\ntype=speakers\n",
+            &format!("[global]\nmode = passthrough\ntest_fir = {}\n", fir.display()),
+        );
+        assert!(plain.warnings.is_empty() && filtered.warnings.is_empty());
+        let host = HostCalls { max_call: 960, lazy_history: true };
+        let touched = |i: &Instance| i.inputs().touched();
+        let n_in = Sink::Master.n_in();
+        let mut x = vec![vec![0.0f32; 4096]; n_in];
+        let (mut ya, mut yb) = (vec![vec![0.0f32; 4096]; N_POS], vec![vec![0.0f32; 4096]; N_POS]);
+        let mut seed = 31;
+        // The same calls through the plugin's instance and the host's, one of them with
+        // samples that are not finite.
+        let mut same = |a: &mut Instance, b: &mut Instance, calls: &[usize], what: &str| {
+            for (k, &n) in calls.iter().enumerate() {
+                for v in x.iter_mut().take(8) {
+                    noise(&mut seed, &mut v[..n]);
+                }
+                if k == 3 {
+                    (x[0][5], x[1][n - 1]) = (f32::NAN, f32::NEG_INFINITY);
+                }
+                unsafe {
+                    call_into(a, &x, &mut ya, n);
+                    call_into(b, &x, &mut yb, n);
+                }
+                for o in 0..N_POS {
+                    assert!(ya[o][..n].iter().zip(&yb[o][..n]).all(|(p, q)| p.to_bits() == q.to_bits()), "{what}, call {k}: output {o}");
+                }
+            }
+        };
+        // Gains alone: nothing of the history is touched, whatever plays.
+        let mk = |cfg: &Config, host: Option<HostCalls>| match host {
+            Some(h) => Instance::for_host(Sink::Master, 48000, Box::new(Fixed(cfg.clone())), objects::MAX_OBJECTS, h),
+            None => Instance::new(Sink::Master, 48000, Box::new(Fixed(cfg.clone()))),
+        }
+        .expect("an instance");
+        let (mut a, mut b) = (mk(&plain, None), mk(&plain, Some(host)));
+        a.activate();
+        b.activate();
+        b.inputs().declare(0xff);
+        assert!(touched(&a) == u64::MAX && touched(&b) == 0);
+        same(&mut a, &mut b, &[480, 960, 2000, 960, 33, 960], "gains alone");
+        assert!(touched(&b) == 0, "a design of gains alone read the history");
+        assert_eq!(b.clean.len(), n_in * (960 + 16));
+        // A first design with filters: the inputs the host declares, when it declares them.
+        // (With the serial the calls below ask for, `begin(1.0)`: asked for another one than
+        // its configuration has, the worker loads again and makes the set again, and each new
+        // set, of the same design, takes the last one's place with a crossfade: a last bit's
+        // difference in some call, in one instance or the other.)
+        let first = Config { serial: 1, ..filtered.clone() };
+        let (mut a, mut b) = (mk(&first, None), mk(&first, Some(host)));
+        a.activate();
+        b.activate();
+        assert!(touched(&b) == 0);
+        b.inputs().declare(0x0f);
+        assert!(touched(&b) == 0x0f);
+        b.inputs().declare(0xf0);
+        assert!(touched(&b) == 0xff);
+        same(&mut a, &mut b, &[480, 960, 960, 960, 33, 960], "filters from the start");
+        // (started over: a ring that never held a sample is still known as silence)
+        a.activate();
+        b.activate();
+        same(&mut a, &mut b, &[480, 960, 960, 960, 33, 960], "filters, started over");
+        assert!(touched(&b) == 0xff);
+        // Gains alone, then a design with filters: touched before the audio thread has it.
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut c = Instance::for_host(Sink::Master, 48000, Box::new(Switching([plain.clone(), filtered.clone()], flag.clone())), objects::MAX_OBJECTS, host).expect("an instance");
+        c.activate();
+        c.inputs().declare(0xff);
+        unsafe { call_into(&mut c, &x, &mut yb, 480) };
+        assert!(touched(&c) == 0);
+        flag.store(true, Ordering::Release);
+        let outs: Vec<*mut f32> = yb.iter_mut().map(|c| c.as_mut_ptr()).collect();
+        let ins: Vec<*const f32> = x.iter().map(|c| c.as_ptr()).collect();
+        let t0 = std::time::Instant::now();
+        loop {
+            c.begin(2.0);
+            // (a set the audio thread holds, playing or being prepared, was published touched)
+            assert!(touched(&c) == 0xff || (c.preparing.is_null() && unsafe { &*c.current }.serial == 1));
+            let (serial, _) = unsafe { c.render(&ins, &outs, 480) };
+            if serial == 2 {
+                break;
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the second design never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(touched(&c) == 0xff);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The headphones' bed with mirrored positions folded
     /// (`Config::mirror_pairs`): what the positions' own filters render, to
     /// about -100 dB (the two sides of the set agree to rounding, and the
@@ -1691,6 +2152,128 @@ mod handoff_tests {
             }
             let db = 10.0 * (err / all).log10();
             assert!(all > 0.0 && db < -100.0, "fixed {fixed}: folded pairs are {db:.1} dB from the positions' own filters");
+        }
+    }
+
+    /// A fixed call's filters are cut where its block gets cheaper
+    /// (`engine::fitted_cut`), and what that does to the output is measured
+    /// here: every position's impulse through the design as a host with a
+    /// fixed call gets it, and as it is built without one (the filters
+    /// whole); each output's difference as a share of that output's energy,
+    /// over all of it and octave by octave, and the change of each octave's
+    /// level. The rule the filters' own length follows (`hrtf::TAIL_DB`:
+    /// -40 dB of a filter's energy left) holds for every position and
+    /// output, and no octave's level moves by a quarter of a decibel. The
+    /// default set at 48 kHz: the speakers' 960-sample call runs on 1536
+    /// points (2048 uncut: -51.5 dB at the worst path, +0.06 dB the largest
+    /// change of an octave), their 480-sample call in one partition of 1024
+    /// (two: -43.7 dB, +0.21 dB in the 63 Hz octave); the headphones' calls
+    /// of 480 and 960 are not cut (no shorter transform holds what their
+    /// filters need) and come out value for value. Calls of 192 (a 4 ms
+    /// cycle) on 384 points: the headphones' filters in two partitions
+    /// (three: -41.0 dB, 0.03 dB), the speakers' in three (four: -51.0 dB,
+    /// +0.06 dB).
+    #[test]
+    fn a_fixed_calls_cut_filters_stay_within_the_tail_limit() {
+        const KEMAR: &str = "/usr/share/libmysofa/default.sofa";
+        if !std::path::Path::new(KEMAR).exists() {
+            eprintln!("skipped: {KEMAR} missing");
+            return;
+        }
+        crate::hrtf::set(KEMAR).unwrap();
+        const OCTAVES: [f64; 9] = [63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+        for (kind, n, points, cut) in [("headphones", 480usize, 1024usize, false), ("headphones", 960, 1536, false), ("headphones", 192, 384, true), ("speakers", 192, 384, true), ("speakers", 480, 1024, true), ("speakers", 960, 1536, true)] {
+            let cfg = |fixed: bool| {
+                let mut c = Config::from_text(&format!("[a]\nserial=1\ndevice=d\npositions=FL,FR\ntype={kind}\n"), &format!("[global]\nhrtf = {KEMAR}\ntest_no_headroom = true\n"));
+                assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+                if fixed {
+                    (c.fixed_quantum, c.min_quantum, c.clock_rate) = (true, n as u32, 48000);
+                }
+                c
+            };
+            let mk = |fixed: bool| {
+                for _ in 0..400 {
+                    let mut i = Instance::new(Sink::Master, 48000, Box::new(Fixed(cfg(fixed)))).expect("an instance");
+                    let d = &unsafe { &*i.current }.design;
+                    if d.pending {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    assert!(d.fir.is_some(), "{}", d.rendering);
+                    i.activate();
+                    return i;
+                }
+                panic!("the {kind} design, with its tables in memory");
+            };
+            let (mut a, mut b) = (mk(true), mk(false));
+            assert_eq!(unsafe { &*a.current }.design.fir.as_ref().unwrap().transforms(), [points], "{kind}, calls of {n}");
+            // Longer than any filter with its delays: the impulse has left both engines.
+            let calls = 2400usize.div_ceil(n);
+            let len = calls * n;
+            let fft_len = len.next_power_of_two();
+            let fwd = realfft::RealFftPlanner::<f64>::new().plan_fft_forward(fft_len);
+            let spectrum = |v: &[f64]| {
+                let mut t = vec![0.0f64; fft_len];
+                t[..v.len()].copy_from_slice(v);
+                let mut s = fwd.make_output_vec();
+                fwd.process(&mut t, &mut s).unwrap();
+                s.iter().map(|c| c.norm_sqr()).collect::<Vec<f64>>()
+            };
+            let n_in = Sink::Master.n_in();
+            let mut x = vec![vec![0.0f32; n]; n_in];
+            let (mut ya, mut yb) = (vec![vec![0.0f32; n]; N_POS], vec![vec![0.0f32; n]; N_POS]);
+            let (mut worst, mut at, mut paths) = (f64::NEG_INFINITY, (0, 0), 0);
+            let mut worst_band = [f64::NEG_INFINITY; OCTAVES.len()];
+            let mut worst_level = [0.0f64; OCTAVES.len()];
+            for p in 0..N_POS {
+                let (mut ra, mut rb) = (vec![Vec::with_capacity(len); N_POS], vec![Vec::with_capacity(len); N_POS]);
+                for call in 0..calls {
+                    x[p][0] = if call == 0 { 1.0 } else { 0.0 };
+                    unsafe { call_into(&mut a, &x, &mut ya, n) };
+                    unsafe { call_into(&mut b, &x, &mut yb, n) };
+                    for o in 0..N_POS {
+                        ra[o].extend(ya[o][..n].iter().map(|&v| f64::from(v)));
+                        rb[o].extend(yb[o][..n].iter().map(|&v| f64::from(v)));
+                    }
+                }
+                x[p][0] = 0.0;
+                for o in 0..N_POS {
+                    let all: f64 = rb[o].iter().map(|v| v * v).sum();
+                    if all == 0.0 {
+                        assert!(ra[o].iter().all(|&v| v == 0.0), "{kind}, calls of {n}: position {p} reaches output {o} only when cut");
+                        continue;
+                    }
+                    paths += 1;
+                    let e: Vec<f64> = ra[o].iter().zip(&rb[o]).map(|(p, q)| p - q).collect();
+                    let err: f64 = e.iter().map(|v| v * v).sum();
+                    let db = 10.0 * (err / all).log10();
+                    if db > worst {
+                        (worst, at) = (db, (p, o));
+                    }
+                    let (se, sy, sa) = (spectrum(&e), spectrum(&rb[o]), spectrum(&ra[o]));
+                    for (k, c) in OCTAVES.iter().enumerate() {
+                        let bins = (c / 2f64.sqrt() * fft_len as f64 / 48000.0).ceil() as usize..((c * 2f64.sqrt() * fft_len as f64 / 48000.0).ceil() as usize).min(se.len());
+                        let (be, by, ba): (f64, f64, f64) = (se[bins.clone()].iter().sum(), sy[bins.clone()].iter().sum(), sa[bins].iter().sum());
+                        if by > 0.0 {
+                            worst_band[k] = worst_band[k].max(10.0 * (be / by).log10());
+                            // (an octave that holds under a millionth of the path's energy is not a level to compare)
+                            if by > 1e-6 * all && (10.0 * (ba / by).log10()).abs() > worst_level[k].abs() {
+                                worst_level[k] = 10.0 * (ba / by).log10();
+                            }
+                        }
+                    }
+                }
+            }
+            let bands: Vec<String> = OCTAVES.iter().zip(&worst_band).map(|(c, d)| format!("{c:.0} Hz {d:.1}")).collect();
+            let levels: Vec<String> = OCTAVES.iter().zip(&worst_level).map(|(c, d)| format!("{c:.0} Hz {d:+.2}")).collect();
+            eprintln!("cut filters, {kind}, calls of {n} on {points} points: {paths} paths from a position to an output; the largest difference {worst:.1} dB of the path's energy (position {}, output {}); per octave, dB of that octave's energy: {}; the largest change of an octave's level, dB: {}", crate::positions::NAMES[at.0], at.1, bands.join(", "), levels.join(", "));
+            assert!(paths > 0);
+            if cut {
+                assert!(worst > -120.0 && worst <= crate::hrtf::TAIL_DB, "{kind}, calls of {n}: {worst:.1} dB at position {}, output {}", crate::positions::NAMES[at.0], at.1);
+                assert!(worst_level.iter().all(|d| d.abs() <= 0.25), "{kind}, calls of {n}: an octave's level moved by {worst_level:?} dB");
+            } else {
+                assert!(worst < -100.0, "{kind}, calls of {n}: not cut, and {worst:.1} dB from the whole filters");
+            }
         }
     }
 

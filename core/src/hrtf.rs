@@ -66,9 +66,14 @@ const MINPHASE_SPAN_S: f64 = 0.17;
 const MINPHASE_MIN_N: usize = 32768;
 /// Filters end where less than this much energy (dB re total) is left: 10 ms
 /// for KEMAR, which keeps the 192 kHz budget (decided 2026-12-05).
-const TAIL_DB: f64 = -40.0;
+pub(crate) const TAIL_DB: f64 = -40.0;
 /// Fade-out at the end of a truncated filter.
 const FADE_OUT_S: f64 = 0.000_5;
+
+/// The fade-out's taps at `rate`.
+pub(crate) fn fade_taps(rate: f64) -> usize {
+    ((FADE_OUT_S * rate).round() as usize).max(1)
+}
 /// A pole gets a fill point when no measurement lies within this angle.
 const POLE_GAP_DEG: f64 = 10.0;
 

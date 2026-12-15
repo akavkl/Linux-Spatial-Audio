@@ -210,6 +210,11 @@ impl Turn {
         self.serial = self.serial.wrapping_add(1).max(1);
     }
 
+    /// It leaves a scene as it is (`rotate_scene` then does nothing).
+    pub fn is_identity(&self) -> bool {
+        self.identity
+    }
+
     pub fn moving(&self) -> bool {
         self.moving
     }

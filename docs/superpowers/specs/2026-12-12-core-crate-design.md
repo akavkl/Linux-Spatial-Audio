@@ -47,6 +47,9 @@ tangled with the LADSPA, PipeWire and WirePlumber glue:
     links a static libmysofa.
   - `objects`: Master Objects' encoder.
   - `scene`: the 64-input scene rows and designs.
+  - As built on 2026-12-14 (the plan has the detail): all three are in `default`; `mysofa` gates the
+    HRTF sets and with them every module that renders, and holds `objects`; `objects` alone is the
+    encoder and what it rests on (no libmysofa, no FFT crate); `scene` depends on `mysofa`.
   - `intrinsics`: the AVX2 kernel.
   - `test-api`: the test-only helpers the plugin's own tests call.
   - `out-rows-12`: the Android variant cap.

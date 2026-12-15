@@ -65,12 +65,12 @@ use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
 use crate::fused::{self, Bits, Silence};
+use crate::probe;
 
 pub const MIN_B: usize = 32;
 pub const MAX_B: usize = 2048;
-/// Longest call `render` / `History::push` take (PipeWire's quantum-limit);
-/// callers split longer blocks.
-pub const MAX_N: usize = 8192;
+// (the longest call `render` / `History::push` take: `block`, which the encoder shares)
+pub use crate::block::MAX_N;
 /// Input history per channel (power of two): enough for the longest filter's
 /// windows up to MAX_N samples back.
 pub const RING: usize = 32768;
@@ -226,6 +226,77 @@ fn fitted_len(b: usize, taps: usize) -> Option<usize> {
     (n < transform_len(b)).then_some(n)
 }
 
+/// Where a filter's tail holds less than `hrtf::TAIL_DB` of its energy: the
+/// taps before it are the filter (the set's own rule for a direction's
+/// length, applied to one filter).
+pub fn tail_point(taps: &[f32]) -> usize {
+    let total: f64 = taps.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    let lim = total * 10f64.powf(crate::hrtf::TAIL_DB / 10.0);
+    let (mut t, mut tail) = (taps.len(), 0.0f64);
+    while t > 0 && tail + f64::from(taps[t - 1]) * f64::from(taps[t - 1]) <= lim {
+        t -= 1;
+        tail += f64::from(taps[t]) * f64::from(taps[t]);
+    }
+    t
+}
+
+/// What a block of `b` costs with filters of up to `taps` taps: its
+/// transform's length and the partitions of the longest filter.
+fn block_shape(b: usize, taps: usize) -> (usize, usize) {
+    let n = fitted_len(b, taps).unwrap_or_else(|| transform_len(b));
+    (n, last_part(b, last_taps(b, n), taps.saturating_sub(1)) + 1)
+}
+
+/// The length a fixed call's filters are cut to, when none of them needs
+/// more than `need` taps (the design measured them: each one's taps to its
+/// `tail_point` and a fade-out after it; for the two ears of a position, on
+/// the position's own filters, also where the set holds their sums and
+/// differences). Where that is shorter than the filters are built (a set's
+/// length is its worst direction's; the positions in use end sooner) and a
+/// block of `b` gets a shorter transform or fewer partitions for it, they
+/// are cut to all the taps that cheaper block holds. None: nothing gets
+/// cheaper. The default set at 48 kHz, measured: the speakers' crosstalk
+/// filters are built with 597 taps and need 482, so a block of 960 runs on
+/// 1536 points (577 taps) where 597 took 2048, and a block of 480 in one
+/// partition of 1024 points (545 taps) where 597 took two; the headphones'
+/// filters are built with 501 and need 349, which no shorter transform
+/// holds for a block of 480 (768 points hold 289) or of 960.
+fn fitted_cut(b: usize, pairs: &[Pair], need: usize) -> Option<usize> {
+    let reach = pairs.iter().map(|p| p.taps.iter().rposition(|&x| x != 0.0).map_or(0, |hi| hi + 1)).max()?;
+    if need >= reach {
+        return None;
+    }
+    let (n, parts) = block_shape(b, need);
+    (block_shape(b, reach) > (n, parts)).then(|| (last_taps(b, n) + (parts - 1) * b).min(reach))
+}
+
+/// `taps` cut to `len` with a fade-out over its last `fade` taps
+/// (`hrtf::Synth::filter`'s), and what the cut took from the filter's sum
+/// put back as a smooth bump over those taps. The sum is the filter's gain
+/// at 0 Hz, and a tail is the slow end of a response: without it the lowest
+/// octaves' level moves (measured on the speakers' crosstalk filters at
+/// 48 kHz, 20 taps cut of 597: -1.0 dB in the 63 Hz octave of the worst
+/// path and -0.3 dB at 125 Hz; with the sum kept +0.04 and +0.06 dB.
+/// `render`'s test measures every path).
+fn cut_taps(taps: &mut Vec<f32>, len: usize, fade: usize) {
+    if taps.len() <= len {
+        return;
+    }
+    let whole: f64 = taps.iter().map(|&x| f64::from(x)).sum();
+    taps.truncate(len);
+    let fade = fade.min(len);
+    for t in 0..fade {
+        let c = (std::f64::consts::FRAC_PI_2 * (t + 1) as f64 / fade as f64).cos();
+        taps[len - fade + t] = (f64::from(taps[len - fade + t]) * c * c) as f32;
+    }
+    let lost = whole - taps.iter().map(|&x| f64::from(x)).sum::<f64>();
+    // sin^2 over the fade's taps: its sum is half their number
+    for t in 0..fade {
+        let w = (std::f64::consts::PI * (t as f64 + 0.5) / fade as f64).sin().powi(2);
+        taps[len - fade + t] = (f64::from(taps[len - fade + t]) + lost * w * 2.0 / fade as f64) as f32;
+    }
+}
+
 /// The partition that holds tap `hi` as a filter's last one: the first j with
 /// hi below j b + tail (hi / b where tail is b).
 fn last_part(b: usize, tail: usize, hi: usize) -> usize {
@@ -262,6 +333,9 @@ pub struct Fir {
     pair_len: Vec<usize>,
     /// Built by `new_for_replaceable`.
     replaceable: bool,
+    /// The taps a fixed call's block took off the longest filter
+    /// (`fitted_cut`); 0: the filters are whole.
+    cut: usize,
 }
 
 /// Buffers for `Fir::set_pair` (one per thread that replaces filters).
@@ -278,6 +352,12 @@ impl Fir {
     #[cfg(test)]
     pub(crate) fn blocks(&self) -> Vec<usize> {
         self.levels.iter().map(|l| l.b).collect()
+    }
+
+    /// The taps a fixed call's block took off the longest filter
+    /// (`fitted_cut`), 0 when the filters are whole: for the design's status.
+    pub fn cut(&self) -> usize {
+        self.cut
     }
 
     /// The transform lengths of the levels built (tests).
@@ -301,8 +381,17 @@ impl Fir {
     /// 768-sample call of 512-sample blocks transformed every input twice).
     /// Calls of another length still render exactly, in partial blocks.
     pub fn new_for(pairs: Vec<Pair>, timing: Timing, b_max: usize, small_b: usize, fixed: bool) -> Result<Fir, String> {
+        Fir::new_for_cut(pairs, timing, b_max, small_b, fixed, usize::MAX, 0)
+    }
+
+    /// As `new_for`, for filters the design made from an HRTF set and
+    /// measured: none needs more than `need` taps (`fitted_cut`). A fixed
+    /// call's are cut, with a fade-out over the last `fade` taps, when the
+    /// call's block gets cheaper for it. A host that is not called with a
+    /// fixed length renders them as they are.
+    pub fn new_for_cut(pairs: Vec<Pair>, timing: Timing, b_max: usize, small_b: usize, fixed: bool, need: usize, fade: usize) -> Result<Fir, String> {
         match (timing, fixed.then(|| call_block(small_b)).flatten()) {
-            (Timing::ZeroLatency, Some(b)) => Fir::build(pairs, timing, vec![b], 0, false, true).map(|f| Fir { whole_calls: true, ..f }),
+            (Timing::ZeroLatency, Some(b)) => Fir::build(pairs, timing, vec![b], 0, false, true, (need, fade)).map(|f| Fir { whole_calls: true, ..f }),
             _ => Fir::new(pairs, timing, b_max, small_b),
         }
     }
@@ -315,8 +404,8 @@ impl Fir {
     /// of the same channels and lengths has one layout (`same_layout`).
     pub fn new_for_replaceable(pairs: Vec<Pair>, timing: Timing, b_max: usize, small_b: usize, fixed: bool) -> Result<Fir, String> {
         match (timing, fixed.then(|| call_block(small_b)).flatten()) {
-            (Timing::ZeroLatency, Some(b)) => Fir::build(pairs, timing, vec![b], 0, true, true).map(|f| Fir { whole_calls: true, ..f }),
-            _ => Fir::build(pairs, timing, Fir::lane_sizes(timing, b_max, small_b)?, 0, true, false),
+            (Timing::ZeroLatency, Some(b)) => Fir::build(pairs, timing, vec![b], 0, true, true, (usize::MAX, 0)).map(|f| Fir { whole_calls: true, ..f }),
+            _ => Fir::build(pairs, timing, Fir::lane_sizes(timing, b_max, small_b)?, 0, true, false, (usize::MAX, 0)),
         }
     }
 
@@ -364,6 +453,7 @@ impl Fir {
             whole_calls: self.whole_calls,
             pair_len: self.pair_len.clone(),
             replaceable: self.replaceable,
+            cut: self.cut,
         }
     }
 
@@ -493,14 +583,24 @@ impl Fir {
     /// The filter set with these block sizes (ascending; the first is the
     /// small lane's).
     fn with_sizes(pairs: Vec<Pair>, timing: Timing, sizes: Vec<usize>, lane_taps: usize) -> Result<Fir, String> {
-        Fir::build(pairs, timing, sizes, lane_taps, false, false)
+        Fir::build(pairs, timing, sizes, lane_taps, false, false, (usize::MAX, 0))
     }
 
     /// `with_sizes`; `replaceable`: every pair with all its partitions and
     /// spectra of its own (`new_for_replaceable`). `fit`: the transform as
     /// short as the filters allow (`fitted_len`: a fixed call's one block).
-    fn build(mut pairs: Vec<Pair>, timing: Timing, sizes: Vec<usize>, lane_taps: usize, replaceable: bool, fit: bool) -> Result<Fir, String> {
+    /// `cut`: the taps no filter needs more than, and a fade-out's: the
+    /// filters are cut where that block gets cheaper (`fitted_cut`; never a
+    /// replaceable set's: any filter may take a pair's place).
+    fn build(mut pairs: Vec<Pair>, timing: Timing, sizes: Vec<usize>, lane_taps: usize, replaceable: bool, fit: bool, cut: (usize, usize)) -> Result<Fir, String> {
         pairs.sort_by_key(|p| (p.output, p.input));
+        let mut cut_off = 0;
+        if fit && !replaceable && lane_taps == 0 {
+            if let Some(len) = sizes.first().and_then(|&b| fitted_cut(b, &pairs, cut.0)) {
+                cut_off = pairs.iter().map(|p| p.taps.len()).max().unwrap_or(0).saturating_sub(len);
+                pairs.iter_mut().for_each(|p| cut_taps(&mut p.taps, len, cut.1));
+            }
+        }
         let mut inputs: Vec<usize> = pairs.iter().flat_map(|p| {
             let (a, b) = uncouple(p.input);
             [Some(a), b.map(|(b, _)| b)]
@@ -636,6 +736,7 @@ impl Fir {
             whole_calls: false,
             pair_len,
             replaceable,
+            cut: cut_off,
         })
     }
 
@@ -742,12 +843,21 @@ pub trait Windows {
     /// True when channel `c` is known to be silent over the `len` samples that
     /// end `back` samples before now (no need to copy it).
     fn is_zero(&self, c: usize, back: usize, len: usize) -> bool;
+    /// Those samples where they lie, if they lie in one piece (`copy_window`
+    /// otherwise): a transform that reads its input without changing it
+    /// reads them there.
+    fn window(&self, _c: usize, _back: usize, _len: usize) -> Option<&[f32]> {
+        None
+    }
 }
 
 impl<const R: usize> Windows for History<R> {
     const DIRECT: bool = true;
     fn copy_window(&self, c: usize, back: usize, dst: &mut [f32]) {
         History::copy_window(self, c, back, dst)
+    }
+    fn window(&self, c: usize, back: usize, len: usize) -> Option<&[f32]> {
+        History::window(self, c, back, len)
     }
     fn is_zero(&self, c: usize, back: usize, len: usize) -> bool {
         History::is_zero(self, c, back, len)
@@ -798,6 +908,12 @@ pub struct History<const R: usize = RING> {
     /// How many of the newest samples are valid: older ones read as silence
     /// (after `restart`, the ring still holds samples from before the pause).
     filled: usize,
+    /// `new_untouched`: a channel's ring is written only while it has to be
+    /// (`dirty`), so the ring of a channel that never carried signal is
+    /// never written and its pages never hold memory.
+    lazy: bool,
+    /// Per channel: its ring may hold a sample that is not zero.
+    dirty: Vec<bool>,
 }
 
 impl<const R: usize> History<R> {
@@ -806,12 +922,36 @@ impl<const R: usize> History<R> {
     /// cache set. (At exactly RING, a power of two, a tile of every input
     /// mapped to the same few sets: the gain kernel reading delayed inputs in
     /// place lost them to conflict misses, measured +30 % on 64 inputs.)
-    const STRIDE: usize = R + 16;
+    ///
+    /// On aarch64 one page more (1024 floats): at R + 16 the rings of an instance's 64 inputs
+    /// lie 32 pages apart, which is 8 sets of a 4-way second-level TLB of 1024 entries (the
+    /// phone's Cortex-A55): a pass that reads a tile of every ring walks the page table for
+    /// most of them (measured: 1171 second-level TLB refills a 20 ms cycle in Master Objects'
+    /// gain path alone). At 33 pages every ring has a set of its own.
+    const STRIDE: usize = R + 16 + if cfg!(target_arch = "aarch64") { 1024 } else { 0 };
 
     pub fn new(n_ch: usize) -> Self {
         let mut data = vec![0.0; n_ch * Self::STRIDE];
         prefault(&mut data);
-        Self { data, zero_run: vec![R; n_ch], pos: 0, filled: R }
+        Self { data, zero_run: vec![R; n_ch], pos: 0, filled: R, lazy: false, dirty: vec![false; n_ch] }
+    }
+
+    /// As `new`, without touching the samples' pages: a channel's ring holds
+    /// no memory until it is written, and it is written only from the first
+    /// block in which the channel carries signal (a silent block is stored
+    /// only while the ring still holds something else; `restart` leaves a
+    /// ring of zeros known as one). For a host that says which channels it
+    /// may write (`render::HostCalls::lazy_history`): those channels' pages
+    /// are touched off the audio thread before they are written
+    /// (`channel_memory`, `populate_write`).
+    pub fn new_untouched(n_ch: usize) -> Self {
+        Self { data: vec![0.0; n_ch * Self::STRIDE], zero_run: vec![R; n_ch], pos: 0, filled: R, lazy: true, dirty: vec![false; n_ch] }
+    }
+
+    /// The samples' memory: where channel 0's ring starts, the floats from
+    /// one channel's ring to the next, and the floats of a ring.
+    pub fn channel_memory(&mut self) -> (*mut f32, usize, usize) {
+        (self.data.as_mut_ptr(), Self::STRIDE, R)
     }
 
     /// True when channel `c` is silent over the `len` samples ending `back`
@@ -829,7 +969,11 @@ impl<const R: usize> History<R> {
     /// reads as silence. O(channels), no allocation.
     pub fn restart(&mut self) {
         self.filled = 0;
-        self.zero_run.iter_mut().for_each(|z| *z = 0);
+        // (a lazy history's ring of zeros stays known as one: nothing has to be written to it)
+        let lazy = self.lazy;
+        for (z, d) in self.zero_run.iter_mut().zip(&self.dirty) {
+            *z = if lazy && !*d { R } else { 0 };
+        }
     }
 
     /// Appends n samples of every input (`active`: bit c set when input c has
@@ -859,6 +1003,7 @@ impl<const R: usize> History<R> {
                 k += run;
             }
             self.zero_run[c] = if silent { (self.zero_run[c] + n).min(R) } else { 0 };
+            self.dirty[c] = self.zero_run[c] < R;
         }
         self.pos = (self.pos + n) % R;
         self.filled = (self.filled + n).min(R);
@@ -897,6 +1042,7 @@ impl<const R: usize> History<R> {
             }
         }
         self.zero_run[c] = if any { 0 } else { (self.zero_run[c] + n).min(R) };
+        self.dirty[c] = self.zero_run[c] < R;
         scan
     }
 
@@ -912,6 +1058,34 @@ impl<const R: usize> History<R> {
             ring[..n - first].fill(0.0);
         }
         self.zero_run[c] = (self.zero_run[c] + n).min(R);
+        self.dirty[c] = self.zero_run[c] < R;
+    }
+
+    /// Channel `c`'s whole ring holds silence: `push_scan` writes nothing of a silent block.
+    pub fn ring_silent(&self, c: usize) -> bool {
+        self.zero_run[c] >= R
+    }
+
+    /// For a host that writes the samples itself (`fused::accept_written`):
+    /// where every channel's next `n` samples go, an index from the
+    /// channel's `base_mut`. None when they would wrap around the ring's
+    /// end: such a call's inputs go through `push_scan`.
+    pub fn next_run(&self, n: usize) -> Option<usize> {
+        (self.pos + n <= R).then_some(self.pos)
+    }
+
+    /// The start of channel `c`'s ring (R samples), to write `next_run`'s samples.
+    pub fn base_mut(&mut self, c: usize) -> *mut f32 {
+        self.data[c * Self::STRIDE..].as_mut_ptr()
+    }
+
+    /// After the host wrote channel `c`'s next `n` samples at `next_run`
+    /// (`busy`: one of them is not +-0): what `push_scan` keeps beside the
+    /// samples. Every channel (`push_silence` for one not written), then
+    /// `advance`.
+    pub fn pushed(&mut self, c: usize, n: usize, busy: bool) {
+        self.zero_run[c] = if busy { 0 } else { (self.zero_run[c] + n).min(R) };
+        self.dirty[c] = self.zero_run[c] < R;
     }
 
     /// After `push_scan` of every channel: the ring position moves on by `n`.
@@ -1072,29 +1246,39 @@ unsafe extern "C" fn map_object(info: *mut DlPhdrInfo, _size: usize, _data: *mut
     0
 }
 
-/// Touches every page of `v` (writing each back), so its first use in `run()`
-/// takes no page faults: fresh allocations are mapped lazily, and with
-/// transparent huge pages a first touch zeroes 2 MB at once. For buffers the
-/// audio thread uses, right after they are allocated (never in `run()`).
-/// Every page the buffer's bytes span, by address: a buffer that starts
-/// within a page (large allocations start 16 bytes in) and is a whole number
-/// of pages long ends on one more page.
-pub fn prefault<T: Copy>(v: &mut [T]) {
-    const PAGE: usize = 4096;
-    let size = std::mem::size_of::<T>();
-    if v.is_empty() || size == 0 {
+/// Makes the pages of `floats` floats at `p` hold memory without changing
+/// what they hold (`MADV_POPULATE_WRITE`, Linux 5.14: safe beside a thread
+/// that writes them), so their first use on the audio thread takes no page
+/// fault. Where the kernel has no such call each page's first float within
+/// the range is written back as it is: only for memory nobody else writes
+/// meanwhile (a history channel its host has not started writing).
+pub(crate) fn populate_write(p: *mut f32, floats: usize) {
+    if p.is_null() || floats == 0 {
         return;
     }
-    let base = v.as_ptr() as usize;
-    let end = base + v.len() * size;
-    let mut page = base & !(PAGE - 1);
-    while page < end {
-        // The element holding this page's first byte within the buffer.
-        let k = (page.max(base) - base) / size;
-        unsafe { std::ptr::write_volatile(&mut v[k], std::ptr::read_volatile(&v[k])) };
-        page += PAGE;
+    #[cfg(all(any(target_os = "linux", target_os = "android"), target_pointer_width = "64"))]
+    {
+        const MADV_POPULATE_WRITE: i32 = 23;
+        const AT_PAGESZ: std::ffi::c_ulong = 6;
+        let page = unsafe { getauxval(AT_PAGESZ) } as usize;
+        let page = if page.is_power_of_two() { page } else { 4096 };
+        let (a, b) = (p as usize, p as usize + 4 * floats);
+        let (start, end) = (a & !(page - 1), b.next_multiple_of(page));
+        if unsafe { madvise(start as *mut std::ffi::c_void, end - start, MADV_POPULATE_WRITE) } == 0 {
+            return;
+        }
+    }
+    let mut k = 0;
+    while k < floats {
+        unsafe { p.add(k).write_volatile(p.add(k).read_volatile()) };
+        // (to the first float of the next 4 KB page)
+        k += 1024 - (p as usize / 4 + k) % 1024;
     }
 }
+
+// (every page of a buffer touched before the audio thread uses it: `block`, which the
+// encoder shares)
+pub use crate::block::prefault;
 
 /// The last block boundary at or before `t` for blocks of `b` with this phase.
 fn boundary(phase: u64, b: usize, t: u64) -> u64 {
@@ -1235,6 +1419,20 @@ impl Fft {
             re[k] = c.re;
             im[k] = c.im;
         }
+    }
+
+    /// Forward transform of the window `x` (n samples) into `re`, `im`. The
+    /// port's own transform (aarch64) reads `x` where it lies; realfft works
+    /// in its input, so there `x` goes through `time` first.
+    fn forward_of(&mut self, lv: &Level, x: &[f32], re: &mut [f32], im: &mut [f32]) {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(plan) = &lv.own {
+            let bins = lv.bins();
+            plan.forward(&x[..lv.n], &mut self.work, &mut re[..bins], &mut im[..bins]);
+            return;
+        }
+        self.time[..lv.n].copy_from_slice(&x[..lv.n]);
+        self.forward(lv, re, im);
     }
 
     /// Inverse transform of `re`, `im` into `time[..n]`: the block's output
@@ -2036,6 +2234,7 @@ impl State {
                 let w0 = i * 2 * self.km + old + self.fill;
                 self.win[w0..w0 + len].copy_from_slice(src);
                 self.win_nz[i] |= new_bit;
+                probe::count(probe::count::WINDOW_SAMPLES, len);
             }
             let seg_end = now + (t + len) as u64;
             let block_end = self.fill + len == b;
@@ -2052,17 +2251,29 @@ impl State {
                         continue;
                     }
                 }
+                // The window is transformed where it lies: in the input
+                // history (a copy only when it wraps around the ring's end),
+                // or in this state's own windows.
+                let ci = i * (self.km + 1);
+                let (re, im) = (&mut self.cur_re[ci..ci + bins], &mut self.cur_im[ci..ci + bins]);
                 if direct {
-                    hist.copy_window(fir.inputs[i], back, &mut self.fft.time[..wn]);
+                    match hist.window(fir.inputs[i], back, wn) {
+                        Some(w) => self.fft.forward_of(lv, w, re, im),
+                        None => {
+                            hist.copy_window(fir.inputs[i], back, &mut self.fft.time[..wn]);
+                            self.fft.forward(lv, re, im);
+                        }
+                    }
                 } else {
                     let w0 = i * 2 * self.km;
-                    self.fft.time[..wn].copy_from_slice(&self.win[w0..w0 + wn]);
+                    self.fft.forward_of(lv, &self.win[w0..w0 + wn], re, im);
                 }
-                let ci = i * (self.km + 1);
-                self.fft.forward(lv, &mut self.cur_re[ci..ci + bins], &mut self.cur_im[ci..ci + bins]);
                 self.cur_nz[i] = true;
                 self.work += work_fft(b);
+                probe::count(probe::count::FORWARD, 1);
+                probe::count(probe::count::FORWARD_POINTS, wn);
             }
+            probe::mark(probe::stage::FIR_IN);
             let fill = self.fill;
             unsafe { self.block_output(fir, lv, outs, t, fill, len) };
             if let Some((f2, o2)) = second {
@@ -2072,14 +2283,17 @@ impl State {
             }
             self.fill += len;
             t += len;
+            probe::mark(probe::stage::FIR_OUT);
             if self.fill == b {
                 if parts > 1 {
                     self.push_cur(fir, &mut lane, seg_end);
                 }
                 for i in 0..if direct { 0 } else { ni } {
                     shift_window(&mut self.win[i * 2 * self.km..], b, wn, &mut self.win_nz[i]);
+                    probe::count(probe::count::WINDOW_SAMPLES, wn - b);
                 }
                 self.fill = 0;
+                probe::mark(probe::stage::FIR_IN);
             }
         }
         if self.on_big {
@@ -2356,6 +2570,7 @@ impl State {
                 if pair_mac(ar, ai, at(i), at(i2).map(|(r, m)| (r, m, neg)), &self.zero[..bins], &lv.hre[ho..ho + bins], &lv.him[ho..ho + bins]) {
                     self.work += work_mac(b);
                     any = true;
+                    probe::count(probe::count::PAIRS, 1);
                 }
             }
             if !any {
@@ -2363,6 +2578,7 @@ impl State {
             }
             self.fft.inverse(lv, &self.acc_re[..bins], &self.acc_im[..bins]);
             self.work += work_fft(b);
+            probe::count(probe::count::INVERSE, 1);
             let dst = unsafe { std::slice::from_raw_parts_mut(outs[fir.outputs[o]].add(at), len) };
             for (d, &s) in dst.iter_mut().zip(&self.fft.time[old + fill..old + fill + len]) {
                 *d += s;
@@ -3294,7 +3510,7 @@ mod tests {
             assert!(fixed.fir.whole_calls);
             check(&fixed.y, &want, 0, &format!("a fixed call of {call}"));
             // The same blocks and transform with the windows kept up (no fixed call declared).
-            let kept = drive(Fir::build(mk(&pairs), Timing::ZeroLatency, vec![call_block(call).unwrap()], 0, false, true).unwrap());
+            let kept = drive(Fir::build(mk(&pairs), Timing::ZeroLatency, vec![call_block(call).unwrap()], 0, false, true, (usize::MAX, 0)).unwrap());
             for (a, b) in fixed.y.iter().zip(&kept.y) {
                 assert!(a.iter().zip(b).all(|(p, q)| p == q), "call of {call}: windows from the history changed the output");
             }
@@ -3413,7 +3629,7 @@ mod tests {
                 }
                 let fixed = drive(fir);
                 check(&fixed, &want, 0, &format!("blocks of {b}, {taps} taps, {what}"));
-                let kept = drive(Fir::build(mk(pairs), Timing::ZeroLatency, vec![b], 0, false, true).unwrap());
+                let kept = drive(Fir::build(mk(pairs), Timing::ZeroLatency, vec![b], 0, false, true, (usize::MAX, 0)).unwrap());
                 for (a, k) in fixed.iter().zip(&kept) {
                     assert!(a.iter().zip(k).all(|(p, q)| p == q), "blocks of {b}, {taps} taps, {what}: windows from the history changed the output");
                 }

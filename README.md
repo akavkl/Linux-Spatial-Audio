@@ -16,7 +16,7 @@ What it does:
 - **A command and a GUI** for every setting; changes apply while audio plays, with a 20 ms crossfade.
 - **Real-time safe**: the renderers make no allocations and take no page faults on the audio thread; designs are built on a worker thread and cached.
 
-Version 3.0.7.
+Version 3.0.8.
 
 ## Requirements
 
