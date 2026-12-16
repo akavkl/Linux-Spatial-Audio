@@ -1,6 +1,6 @@
 [package]
 name = "lsa-core"
-version = "3.0.8"
+version = "3.0.9"
 edition = "2024"
 description = "Linux Spatial Audio's renderer, everything but the PipeWire, WirePlumber and LADSPA glue: HRTF and SOFA, the designs, the convolution engine and the fused passes; used by the LADSPA plugin and by the Android port (/mnt/User_data/Android_spatial_audio)"
 publish = false

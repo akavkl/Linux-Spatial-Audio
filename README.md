@@ -16,7 +16,7 @@ What it does:
 - **A command and a GUI** for every setting; changes apply while audio plays, with a 20 ms crossfade.
 - **Real-time safe**: the renderers make no allocations and take no page faults on the audio thread; designs are built on a worker thread and cached.
 
-Version 3.0.8.
+Version 3.0.9.
 
 ## Requirements
 
@@ -33,11 +33,13 @@ The build is tuned for the CPU it is built on (`-C target-cpu=native`): build it
 git clone https://github.com/akavkl/Linux-Spatial-Audio.git
 cd Linux-Spatial-Audio
 python3 generate.py
-systemctl --user daemon-reload
-systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
 ```
 
-The restart cuts the sound for a moment. `generate.py` builds everything and installs into your home directory only (no root; the files are listed under [Uninstall](#uninstall)). `python3 generate.py --intrinsics` installs the hand-written AVX2/FMA renderer instead of the portable one (checked at run time, with the portable one as fallback).
+`generate.py` builds everything, installs into your home directory only (no root; the files are listed under [Uninstall](#uninstall)) and restarts PipeWire, pipewire-pulse and WirePlumber so that the plugin and the sinks load; the restart cuts the sound for a moment. `python3 generate.py --intrinsics` installs the hand-written AVX2/FMA renderer instead of the portable one (checked at run time, with the portable one as fallback).
+
+It finds out by itself which kind of install it is. Over an earlier one (any installed file, or `~/.config/spatial-audio/`) it is a dirty install: your configuration is kept. With nothing there it is a clean one. `python3 generate.py --clean` forces a clean install: once everything is built and installed, it deletes `~/.config/spatial-audio/` (settings, EQ curves, the GUI's preferences; **no copy is kept**) before the restart. This project's own PipeWire, WirePlumber and systemd files are written new by every install; your other PipeWire and WirePlumber configuration is never touched.
+
+It works in stages: `check` (the maths' self-test), `plugin` (builds the plugin), `control` (builds the command and the GUI), `install`, `restart`. `--from STAGE` starts at one, `--only STAGE` runs one alone: `python3 generate.py --from install` installs what was built last and restarts, `python3 generate.py --only restart` just restarts. `--clean` needs the `install` stage and `--intrinsics` the `plugin` stage.
 
 Then make **Master (position based)** your default output, in your desktop's sound settings or with `wpctl set-default <id>` (the id `wpctl status` lists for `master_position`).
 
@@ -112,7 +114,7 @@ Once the Master is gone, WirePlumber picks another default output. Your settings
 
 | Path | What it is |
 | --- | --- |
-| `generate.py` | Builds and installs everything; the reference maths. Its docstring is the source of truth for what it builds and installs. `--check` runs the maths' self-test, `--build` builds without installing. |
+| `generate.py` | Builds and installs everything; the reference maths. Its docstring is the source of truth for what it builds and installs. `--check` runs the maths' self-test, `--build` builds without installing, `--from` and `--only` choose its stages, `--clean` resets the configuration (see [Install](#install)). |
 | `core/` | The renderer (`lsa-core`, Rust; its only dependency is realfft, which brings rustfft): everything but the LADSPA, PipeWire and WirePlumber glue, used by the plugin and by the Android port. |
 | `matrix-plugin/` | The LADSPA plugin: the descriptors and ports, the WirePlumber script's state file, settings.ini and the status file around `core/`'s renderer. |
 | `control/` | The `spatial-audio` command and `spatial-audio-gui` (eframe on wgpu). |
@@ -146,6 +148,6 @@ python3 -I tests/check_plugin.py <built .so>
 (cd control && SPATIAL_AUDIO_TEST_PLUGIN=<built .so> cargo test --release --test private_pipewire)
 ```
 
-The last one runs `generate.py`'s install into a temporary home, then a private PipeWire and WirePlumber (null sinks, no hardware) with the config and the script it installed.
+The last one runs `generate.py`'s install into a temporary home, then a private PipeWire and WirePlumber (null sinks, no hardware) with the config and the script it installed. The dirty and clean installs and the stages are tested in the same file, with stand-ins for the built files; the `systemctl` these tests see is a stand-in, so your own PipeWire is never restarted.
 
 After installing, `python3 -I tests/check_recording.py [--sink master|ambisonics|objects]` checks a sink live while something plays into it and nothing into the other two; it passes when every speaker's output matches the prediction to below -100 dB. Use quiet test signals: they play through your speakers.

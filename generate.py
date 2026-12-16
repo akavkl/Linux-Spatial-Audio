@@ -29,22 +29,51 @@ Directions are PipeWire's own (spa/param/audio/raw.h), azimuth positive to the
 left, except TSL/TSR: raw.h lists elevation 0 for these "top side" speakers;
 they are placed at elevation 30 (ITU-R BS.2051 U+090/U-090).
 
-Run: python3 generate.py [--check] [--build] [--intrinsics]
-  (no option)   build and install everything; reload systemd's user units
-                and restart PipeWire to apply (the command and the GUI need
-                no restart)
-  --check       self-test the reference maths only; write and build nothing
-  --build       write positions.rs, build the plugin, the command and the GUI
-                (no install)
-  --intrinsics  the hand-written AVX2/FMA kernel (runtime CPU check, portable
-                fallback) instead of the default portable kernel
+Run: python3 generate.py [--from STAGE | --only STAGE | --check | --build]
+                         [--clean] [--intrinsics]
+
+It works in stages, in this order:
+  check         self-test the reference maths
+  plugin        build the plugin (first positions.rs is written)
+  control       build the command and the GUI (first positions.rs is written)
+  install       copy the built files and write the configuration files into the
+                home directory. It finds out by itself which install it is:
+                with anything of Linux Spatial Audio's there (an installed file
+                or ~/.config/spatial-audio) a dirty one, which keeps the
+                configuration; with nothing there a clean one
+  restart       reload systemd's user units and restart PipeWire,
+                pipewire-pulse and WirePlumber, so that the plugin and the
+                sinks load (this cuts the sound for a moment)
+
+  (no option)   every stage
+  --from STAGE  that stage and the ones after it
+  --only STAGE  that stage alone
+                An install without the stages that build takes what they built
+                last (kept in target/generate of matrix-plugin/ and control/;
+                what cargo builds by other means is not taken) and says when
+                that was. With one of those files missing, or built from other
+                positions than this script has now, nothing is done
+  --check       the check stage: write and build nothing
+  --build       the stages up to control (nothing installed, deleted or
+                restarted)
+  --clean       force a clean install: at the end of the install stage, delete
+                ~/.config/spatial-audio (settings.ini, the EQ curves, the
+                GUI's preferences; no copy is kept). This project's own
+                PipeWire, WirePlumber and systemd files are written new by
+                every install; other PipeWire and WirePlumber configuration,
+                WirePlumber's state, the caches and the backups stay
+  --intrinsics  build the hand-written AVX2/FMA kernel (runtime CPU check,
+                portable fallback) instead of the default portable kernel
                 auto-vectorized for this CPU (-C target-cpu=native)
 """
+import argparse
+import fcntl
 import math
 import os
 import shutil
 import subprocess
 import sys
+import time
 
 N = 7                      # Ambisonics order
 NCH = (N + 1) ** 2         # 64
@@ -70,6 +99,22 @@ CLI_DEST = os.path.join(HOME, ".local/bin/spatial-audio")
 GUI_DEST = os.path.join(HOME, ".local/bin/spatial-audio-gui")
 DESKTOP_DEST = os.path.join(HOME, ".local/share/applications/spatial-audio.desktop")
 PW_SERVICE_DROPIN = os.path.join(HOME, ".config/systemd/user/pipewire.service.d/60-spatial-audio.conf")
+# The user's configuration: settings.ini, the EQ curves (eq/), the GUI's
+# preferences (gui.ini). Kept by a dirty install, deleted by --clean.
+SETTINGS_DIR = os.path.join(HOME, ".config/spatial-audio")
+# Everything an install writes outside the project.
+INSTALLED_FILES = [PLUGIN_SO, PW_CONF, WP_SCRIPT, WP_CONF, CLI_DEST, GUI_DEST, DESKTOP_DEST, PW_SERVICE_DROPIN]
+SERVICES = ["pipewire.service", "pipewire-pulse.service", "wireplumber.service"]
+# What a run does, in order (the docstring says what each one is).
+STAGES = ["check", "plugin", "control", "install", "restart"]
+# What each build stage built last, for the install: copies, because
+# target/release holds whatever cargo built last (its release tests build the
+# command and the GUI there without this CPU's tuning). The positions.rs a
+# build was made from is kept beside it.
+LAST = {
+    "plugin": [os.path.join(CRATE, "target", "generate", "libmaster_ambisonics.so")],
+    "control": [os.path.join(CONTROL, "target", "generate", f) for f in ("spatial-audio", "spatial-audio-gui")],
+}
 # v1's files, removed on install so only one script and one config are active.
 V1_FILES = [
     os.path.join(HOME, ".config/pipewire/pipewire.conf.d/60-master-ambisonics.conf"),
@@ -808,12 +853,28 @@ def write(path, text):
     print("wrote %s (%d bytes)" % (path, len(text)))
 
 
+def holds(path, text):
+    """Whether the file at `path` is there and holds `text`."""
+    try:
+        with open(path) as f:
+            return f.read() == text
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def write_source(path, text):
+    """`write`, unless the file already holds `text`: cargo builds everything
+    that depends on a source file again when it is written."""
+    if not holds(path, text):
+        write(path, text)
+
+
 def build_plugin(intrinsics, target_dir=None):
     """Build the crate (release); returns the built .so path."""
     env = dict(os.environ)
     cmd = ["cargo", "build", "--release", "--manifest-path", os.path.join(CRATE, "Cargo.toml")]
-    if target_dir:
-        cmd += ["--target-dir", target_dir]
+    # Named, so that a CARGO_TARGET_DIR does not move it from BUILT_SO.
+    cmd += ["--target-dir", target_dir or os.path.join(CRATE, "target")]
     if intrinsics:
         cmd += ["--features", "intrinsics"]
     else:
@@ -826,7 +887,8 @@ def build_control():
     """Build the command and the GUI (release, tuned for this CPU)."""
     env = dict(os.environ)
     env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -C target-cpu=native").strip()
-    subprocess.run(["cargo", "build", "--release", "--manifest-path", os.path.join(CONTROL, "Cargo.toml")], env=env, check=True)
+    subprocess.run(["cargo", "build", "--release", "--manifest-path", os.path.join(CONTROL, "Cargo.toml"),
+                    "--target-dir", os.path.join(CONTROL, "target")], env=env, check=True)
     return BUILT_CLI, BUILT_GUI
 
 
@@ -1006,18 +1068,118 @@ def install_file(src, dst, mode=None):
     print("installed %s" % dst)
 
 
-def main():
-    self_test()
-    if "--check" in sys.argv:
+def earlier_install():
+    """What is there of an earlier install (any version's files, or the
+    configuration one left): the first path found, or None."""
+    return next((p for p in INSTALLED_FILES + [SETTINGS_DIR] + V1_FILES if os.path.lexists(p)), None)
+
+
+def delete_settings():
+    """The user's configuration (a clean install). Under the lock its writers
+    (the command, the GUI) hold, so none is writing while it goes. A link is
+    deleted, not what it points at."""
+    if os.path.islink(SETTINGS_DIR):
+        os.remove(SETTINGS_DIR)
+    elif os.path.isdir(SETTINGS_DIR):
+        lock = os.open(SETTINGS_DIR, os.O_RDONLY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            shutil.rmtree(SETTINGS_DIR)
+        finally:
+            os.close(lock)
+    else:
         return
-    write(POSITIONS_RS, positions_rs())
-    built = build_plugin("--intrinsics" in sys.argv)
-    print("built %s" % built)
-    built_cli, built_gui = build_control()
-    print("built %s and %s" % (built_cli, built_gui))
-    if "--build" in sys.argv:
-        return
-    # Build first: if it fails, the running configuration is left untouched.
+    print("deleted %s" % SETTINGS_DIR)
+
+
+def restart_services():
+    """PipeWire loads the plugin and makes the sinks when it starts; the
+    reload reads its service drop-in."""
+    commands = [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "restart"] + SERVICES]
+    try:
+        for cmd in commands:
+            subprocess.run(cmd, check=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        sys.exit("not restarted (%s); to apply: %s" % (e, " && ".join(" ".join(c) for c in commands)))
+    print("restarted %s" % ", ".join(SERVICES))
+
+
+def parse_args():
+    """The stages to run, and the options."""
+    p = argparse.ArgumentParser(
+        usage="python3 generate.py [--from STAGE | --only STAGE | --check | --build] [--clean] [--intrinsics]",
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    # The docstring explains them.
+    for option in ("--from", "--only"):
+        p.add_argument(option, dest=option[2:] + "_stage", choices=STAGES, help=argparse.SUPPRESS)
+    for option in ("--check", "--build", "--clean", "--intrinsics"):
+        p.add_argument(option, action="store_true", help=argparse.SUPPRESS)
+    args = p.parse_args()
+    chosen = [o for o, on in (("--from", args.from_stage), ("--only", args.only_stage)) if on]
+    chosen += [o for o, on in (("--check", args.check), ("--build", args.build)) if on and chosen]
+    if len(chosen) > 1:
+        p.error("%s do not go together" % " and ".join(chosen))
+    if args.only_stage:
+        stages = [args.only_stage]
+    elif args.from_stage:
+        stages = STAGES[STAGES.index(args.from_stage):]
+    elif args.check:
+        stages = ["check"]
+    elif args.build:
+        stages = ["check", "plugin", "control"]
+    else:
+        stages = STAGES
+    if args.clean and "install" not in stages and not args.build:
+        p.error("--clean needs the install stage")
+    if args.intrinsics and "plugin" not in stages:
+        p.error("--intrinsics needs the plugin stage")
+    return stages, args
+
+
+def last_positions(stage):
+    return os.path.join(os.path.dirname(LAST[stage][0]), "positions.rs")
+
+
+def keep(stage, built):
+    """Copy what a build stage built to `LAST` (with the time it was built)."""
+    os.makedirs(os.path.dirname(LAST[stage][0]), exist_ok=True)
+    for src, dst in zip(built, LAST[stage], strict=True):
+        tmp = dst + ".tmp"
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    write_source(last_positions(stage), positions_rs())
+
+
+def built_before(stages):
+    """The built files an install in `stages` takes from an earlier run; ends
+    the run if one is missing, or was built from other positions than the
+    configuration this run writes (PipeWire drops a sink whose plugin lacks a
+    port the configuration names)."""
+    if "install" not in stages:
+        return []
+    files = []
+    for stage in LAST:
+        if stage in stages:
+            continue
+        first = "first run python3 generate.py --only %s" % stage
+        for path in LAST[stage]:
+            if not os.path.isfile(path):
+                sys.exit("not built yet: %s; %s" % (path, first))
+        if not holds(last_positions(stage), positions_rs()):
+            sys.exit("built from other positions than generate.py has now: %s; %s" % (" ".join(LAST[stage]), first))
+        files += LAST[stage]
+    return files
+
+
+def install(clean):
+    (built,), (built_cli, built_gui) = LAST["plugin"], LAST["control"]
+    found = earlier_install()
+    if clean:
+        print("clean install (--clean): the configuration is reset")
+    elif found:
+        print("dirty install: the configuration is kept (found %s)" % found)
+    else:
+        print("clean install: nothing of an earlier one found")
     install_plugin(built)
     write(PW_CONF, pipewire_conf())
     install_file(LUA_TEMPLATE, WP_SCRIPT)
@@ -1030,7 +1192,37 @@ def main():
         if os.path.exists(old):
             os.remove(old)
             print("removed v1 file %s" % old)
-    print("restart to apply: systemctl --user daemon-reload && systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service")
+    # Last: an interrupted run leaves a whole install, old or new.
+    if clean:
+        delete_settings()
+
+
+def main():
+    stages, args = parse_args()
+    earlier = built_before(stages)
+    if "check" in stages:
+        self_test()
+    # Both builds compile positions.rs.
+    if "plugin" in stages or "control" in stages:
+        write_source(POSITIONS_RS, positions_rs())
+    if "plugin" in stages:
+        built = build_plugin(args.intrinsics)
+        keep("plugin", [built])
+        print("built %s" % built)
+    if "control" in stages:
+        built = build_control()
+        keep("control", built)
+        print("built %s and %s" % built)
+    # Build first: if it fails, the running configuration is left untouched.
+    if "install" in stages:
+        for path in earlier:
+            print("using the last build, built %s: %s" % (
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path))), path))
+        install(args.clean)
+        if "restart" not in stages:
+            print("not restarted: it loads at PipeWire's next start (python3 generate.py --only restart)")
+    if "restart" in stages:
+        restart_services()
 
 
 if __name__ == "__main__":

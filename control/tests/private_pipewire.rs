@@ -13,6 +13,12 @@
 //! child processes, each given an environment of its own (nothing of the
 //! user's session), so it runs beside the other. Needs a built plugin:
 //! `SPATIAL_AUDIO_TEST_PLUGIN=<built .so>`; skipped without it.
+//!
+//! `installs_keep_the_configuration_unless_clean`: generate.py's dirty and
+//! clean installs into a temporary HOME, with stand-ins for everything built.
+//! `stages_run_from_one_on_or_alone`: its `--from` and `--only`, the same way.
+//! In all three, the `systemctl` generate.py restarts the services with is a
+//! stand-in that logs its calls.
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -230,13 +236,14 @@ fn destroy_metadata() {
 /// files and positions.rs written to a path of the test's.
 const INSTALL: &str = "\
 import sys
-project, so, cli, gui, positions = sys.argv[1:6]
+project, so, cli, gui, positions, last = sys.argv[1:7]
 sys.path.insert(0, project)
 import generate as g
 g.build_plugin = lambda intrinsics, target_dir=None: so
 g.build_control = lambda: (cli, gui)
 g.POSITIONS_RS = positions
-sys.argv = ['generate.py']
+g.LAST = {'plugin': [last + '/plugin/p.so'], 'control': [last + '/control/cli', last + '/control/gui']}
+sys.argv = ['generate.py'] + sys.argv[7:]
 g.main()
 ";
 
@@ -244,7 +251,7 @@ g.main()
 /// written into `pipewire.conf.d/` gets half its text, then the run stops.
 const INTERRUPTED_INSTALL: &str = "\
 import sys
-project, so, cli, gui, positions = sys.argv[1:6]
+project, so, cli, gui, positions, last = sys.argv[1:7]
 sys.path.insert(0, project)
 import generate as g
 g.build_plugin = lambda intrinsics, target_dir=None: so
@@ -266,9 +273,39 @@ def interrupted_open(path, mode='r', *args, **kwargs):
     f = open(path, mode, *args, **kwargs)
     return Half(f) if 'w' in mode and '/pipewire.conf.d/' in str(path) else f
 g.open = interrupted_open
-sys.argv = ['generate.py']
+g.LAST = {'plugin': [last + '/plugin/p.so'], 'control': [last + '/control/cli', last + '/control/gui']}
+sys.argv = ['generate.py'] + sys.argv[7:]
 g.main()
 ";
+
+/// `INSTALL` with a build that fails.
+const FAILED_BUILD: &str = "\
+import sys
+project, so, cli, gui, positions, last = sys.argv[1:7]
+sys.path.insert(0, project)
+import generate as g
+def failed(intrinsics, target_dir=None):
+    raise RuntimeError('the build failed')
+g.build_plugin = failed
+g.POSITIONS_RS = positions
+g.LAST = {'plugin': [last + '/plugin/p.so'], 'control': [last + '/control/cli', last + '/control/gui']}
+sys.argv = ['generate.py'] + sys.argv[7:]
+g.main()
+";
+
+/// The `systemctl` generate.py finds in these tests: it logs its arguments,
+/// and whether the PipeWire config was in place by then, to `systemctl.log`
+/// beside it, and fails if a file `fail` is there.
+const SYSTEMCTL: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+[ -e "$HOME/.config/pipewire/pipewire.conf.d/60-spatial-audio.conf" ] && conf=installed || conf=missing
+echo "$* ($conf)" >> "$here/systemctl.log"
+[ ! -e "$here/fail" ]
+"#;
+
+/// What an install runs at its end, as `SYSTEMCTL` logs it.
+const RESTART: &str = "--user daemon-reload (installed)\n\
+    --user restart pipewire.service pipewire-pulse.service wireplumber.service (installed)\n";
 
 /// The private daemon's socket name (`session-pipewire.conf`).
 const REMOTE: &str = "session-0";
@@ -353,6 +390,43 @@ impl PrivateSession {
         let o = self.cmd(program).args(args).output().unwrap_or_else(|e| panic!("{program} runs: {e}"));
         assert!(o.status.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    /// Runs generate.py's `main()` (`INSTALL` or a variant of it) in this
+    /// session's HOME with `options`: the built files are `so` and stand-ins
+    /// for the command and the GUI (`built/`), `systemctl` is `SYSTEMCTL`.
+    fn generate(&self, code: &str, so: &Path, options: &[&str]) -> std::process::Output {
+        let (bin, built) = (self.dir.join("bin"), self.dir.join("built"));
+        for d in [&bin, &built] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let systemctl = bin.join("systemctl");
+        if !systemctl.exists() {
+            std::fs::write(&systemctl, SYSTEMCTL).unwrap();
+            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(built.join("spatial-audio"), "#!/bin/sh\necho the command's stand-in\n").unwrap();
+            std::fs::write(built.join("spatial-audio-gui"), "#!/bin/sh\necho the GUI's stand-in\n").unwrap();
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+        self.cmd("python3")
+            .env("PATH", path)
+            // Bytecode only in the session's dir: none read from or left in the project.
+            .args(["-I", "-X", &format!("pycache_prefix={}", self.dir.join("pycache").display()), "-c", code])
+            .args([Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(), so])
+            .args(["spatial-audio", "spatial-audio-gui", "positions.rs"].map(|f| built.join(f)))
+            .arg(self.dir.join("last"))
+            .args(options)
+            .output()
+            .expect("python3 runs")
+    }
+
+    /// The `systemctl` calls logged since the last look.
+    fn systemctl_calls(&self) -> String {
+        let log = self.dir.join("bin/systemctl.log");
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        calls
     }
 
     /// Starts `program`, its output to `log` in the session's dir; its index
@@ -558,6 +632,310 @@ fn write_silence(path: &Path, secs: u32) {
     std::fs::write(path, w).unwrap();
 }
 
+/// Dirty and clean installs: a plain run keeps the configuration of an
+/// install it finds, `--clean` resets it, and neither touches anyone else's.
+#[test]
+fn installs_keep_the_configuration_unless_clean() {
+    let dir = std::env::temp_dir().join(format!("sa-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["home", "run"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let s = PrivateSession { dir: dir.clone(), children: Vec::new() };
+    let home = s.home();
+    let so = dir.join("plugin.so");
+    std::fs::write(&so, "the plugin's stand-in\n").unwrap();
+    let put = |files: &[&str]| {
+        for f in files {
+            let p = home.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, format!("the user's {f}\n")).unwrap();
+        }
+    };
+    let kept = |files: &[&str], when: &str| {
+        for f in files {
+            let text = std::fs::read_to_string(home.join(f)).unwrap_or_default();
+            assert_eq!(text, format!("the user's {f}\n"), "{f} {when}");
+        }
+    };
+    // A run that succeeds: its output.
+    let run = |options: &[&str]| {
+        let o = s.generate(INSTALL, &so, options);
+        assert!(o.status.success(), "generate.py {options:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    const CONFIG: [&str; 3] = [
+        ".config/spatial-audio/settings.ini",
+        ".config/spatial-audio/gui.ini",
+        ".config/spatial-audio/eq/some device/graphic/FL.txt",
+    ];
+    // LSA's own PipeWire and WirePlumber files.
+    const OWN: [&str; 4] = [
+        ".config/pipewire/pipewire.conf.d/60-spatial-audio.conf",
+        ".config/wireplumber/wireplumber.conf.d/60-spatial-audio.conf",
+        ".local/share/wireplumber/scripts/spatial-audio.lua",
+        ".config/systemd/user/pipewire.service.d/60-spatial-audio.conf",
+    ];
+    const OTHERS: [&str; 7] = [
+        ".config/pipewire/pipewire.conf.d/10-allowed-rates.conf",
+        ".config/pipewire/pipewire-pulse.conf.d/60-default-7.1.conf",
+        ".config/wireplumber/wireplumber.conf.d/20-bluetooth-audio.conf",
+        ".config/systemd/user/pipewire.service.d/10-other.conf",
+        ".local/state/wireplumber/default-nodes",
+        ".cache/spatial-audio/a.set",
+        ".local/share/spatial-audio/backups/v0/settings.ini",
+    ];
+    let own = || OWN.map(|f| std::fs::read_to_string(home.join(f)).unwrap_or_else(|e| panic!("{f}: {e}")));
+
+    // Nothing of LSA's there: a clean install, found by itself.
+    put(&OTHERS);
+    let out = run(&[]);
+    assert!(out.contains("clean install") && !out.contains("dirty install"), "{out}");
+    let fresh = own();
+    assert_eq!(s.systemctl_calls(), RESTART);
+    let positions = dir.join("built/positions.rs");
+    let written = || std::fs::metadata(&positions).map(|m| (m.ino(), m.modified().unwrap())).expect("positions.rs");
+    let first = written();
+
+    // An install there: a dirty one, the configuration kept, LSA's own
+    // PipeWire files written over.
+    put(&CONFIG);
+    put(&OWN);
+    let out = run(&[]);
+    assert!(out.contains("dirty install") && !out.contains("clean install"), "{out}");
+    kept(&CONFIG, "after a dirty install");
+    // Written again, cargo would build everything again.
+    assert_eq!(written(), first, "positions.rs left alone while its text is the same");
+    assert!(own() == fresh, "LSA's PipeWire files written over");
+    assert_eq!(s.systemctl_calls(), RESTART);
+
+    // Uninstalled as the README says, the settings left: still a dirty one.
+    for f in OWN.iter().chain(&[
+        ".local/lib/ladspa/master-ambisonics.so",
+        ".local/bin/spatial-audio",
+        ".local/bin/spatial-audio-gui",
+        ".local/share/applications/spatial-audio.desktop",
+    ]) {
+        std::fs::remove_file(home.join(f)).unwrap();
+    }
+    let out = run(&[]);
+    assert!(out.contains("dirty install"), "{out}");
+    kept(&CONFIG, "after an install over left settings");
+    assert_eq!(s.systemctl_calls(), RESTART);
+
+    // --clean deletes nothing when nothing is installed: --build, a build
+    // that fails.
+    run(&["--clean", "--build"]);
+    let o = s.generate(FAILED_BUILD, &so, &["--clean"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("the build failed"));
+    kept(&CONFIG, "after --clean without an install");
+    assert!(own() == fresh, "LSA's PipeWire files after --clean without an install");
+    assert_eq!(s.systemctl_calls(), "", "nothing restarted without an install");
+
+    // Nor when it is interrupted (here half-way through the PipeWire config):
+    // every file there is whole, the Master's still there at the next start.
+    let o = s.generate(INTERRUPTED_INSTALL, &so, &["--clean"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("Interrupted: half of"), "{err}");
+    assert!(own() == fresh, "LSA's PipeWire files after an interrupted --clean");
+    kept(&CONFIG, "after an interrupted --clean");
+    assert_eq!(s.systemctl_calls(), "", "an interrupted --clean restarts nothing");
+
+    // An option it does not know: refused before anything is done. --help
+    // only prints.
+    for options in [&["--claen"][..], &["--clean", "--bulid"], &["clean"]] {
+        let o = s.generate(INSTALL, &so, options);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains("unrecognized arguments") && err.contains("--clean"), "{options:?}: {err}");
+        assert!(o.stdout.is_empty(), "{options:?}: {}", String::from_utf8_lossy(&o.stdout));
+    }
+    let out = run(&["--help"]);
+    assert!(out.contains("--clean") && !out.contains("\ninstalled "), "{out}");
+    kept(&CONFIG, "after refused options");
+    assert_eq!(s.systemctl_calls(), "", "refused options restart nothing");
+
+    // --clean waits for a settings writer (the command, the GUI: a lock on
+    // the directory for each read-modify-write), then deletes what it wrote.
+    let settings_dir = home.join(".config/spatial-audio");
+    let lock = std::fs::File::open(&settings_dir).unwrap();
+    lock.lock().unwrap();
+    std::thread::scope(|t| {
+        let clean = t.spawn(|| s.generate(INSTALL, &so, &["--clean"]));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!clean.is_finished(), "--clean waits for the settings' lock");
+        kept(&CONFIG, "while a writer holds the lock");
+        std::fs::write(settings_dir.join(".settings.ini.1.0.tmp"), "half written").unwrap();
+        lock.unlock().unwrap();
+        let o = clean.join().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    });
+    assert!(!settings_dir.exists(), "deleted once the writer is done");
+    assert_eq!(s.systemctl_calls(), RESTART);
+
+    // --clean: the configuration gone, LSA's PipeWire files new.
+    put(&CONFIG);
+    put(&OWN);
+    let out = run(&["--clean"]);
+    assert!(out.contains("clean install") && !out.contains("dirty install"), "{out}");
+    assert!(!home.join(".config/spatial-audio").exists(), "LSA's configuration deleted");
+    assert!(own() == fresh, "LSA's PipeWire files written fresh");
+    assert_eq!(s.systemctl_calls(), RESTART);
+
+    // A settings directory that is a link (dotfiles): the link goes, not what
+    // it points at.
+    let target = home.join("dotfiles/spatial-audio");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("settings.ini"), "mode = speakers\n").unwrap();
+    std::os::unix::fs::symlink(&target, home.join(".config/spatial-audio")).unwrap();
+    run(&["--clean"]);
+    assert!(std::fs::symlink_metadata(home.join(".config/spatial-audio")).is_err(), "the link deleted");
+    assert!(target.join("settings.ini").exists(), "what it points at kept");
+    s.systemctl_calls();
+
+    // A restart that fails: the run says so, with the files in place.
+    std::fs::write(dir.join("bin/fail"), "").unwrap();
+    let o = s.generate(INSTALL, &so, &[]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("not restarted") && err.contains("systemctl --user restart pipewire.service"), "{err}");
+    assert!(own() == fresh);
+
+    kept(&OTHERS, "after every install");
+}
+
+/// generate.py's stages: all of them, those from one on (`--from`), one alone
+/// (`--only`).
+#[test]
+fn stages_run_from_one_on_or_alone() {
+    const STAGES: [&str; 5] = ["check", "plugin", "control", "install", "restart"];
+    let dir = std::env::temp_dir().join(format!("sa-stages-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["home", "run"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let s = PrivateSession { dir: dir.clone(), children: Vec::new() };
+    let home = s.home();
+    let so = dir.join("plugin.so");
+    std::fs::write(&so, "the plugin's stand-in\n").unwrap();
+    let (cli, gui) = (dir.join("built/spatial-audio"), dir.join("built/spatial-audio-gui"));
+    let (positions, settings) = (dir.join("built/positions.rs"), home.join(".config/spatial-audio/settings.ini"));
+    let installed_so = home.join(".local/lib/ladspa/master-ambisonics.so");
+    // Where the build stages keep what they built.
+    let [last_so, last_cli, last_gui] = ["plugin/p.so", "control/cli", "control/gui"].map(|f| dir.join("last").join(f));
+    // A run that succeeds: the stages it ran, by what each one leaves, and
+    // its output.
+    let ran = |options: &[&str]| {
+        for f in [&positions, &installed_so] {
+            let _ = std::fs::remove_file(f);
+        }
+        let o = s.generate(INSTALL, &so, options);
+        assert!(o.status.success(), "generate.py {options:?}: {}", String::from_utf8_lossy(&o.stderr));
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let calls = s.systemctl_calls();
+        assert!(calls.is_empty() || calls.replace("missing", "installed") == RESTART, "{options:?}: {calls}");
+        let did = [
+            out.contains("self-test:"),
+            out.contains(&format!("built {}\n", so.display())),
+            out.contains(&format!("built {} and {}\n", cli.display(), gui.display())),
+            installed_so.exists(),
+            !calls.is_empty(),
+        ];
+        assert_eq!(positions.exists(), did[1] || did[2], "both build stages compile positions.rs: {options:?}");
+        (STAGES.iter().zip(did).filter(|(_, d)| *d).map(|(s, _)| *s).collect::<Vec<_>>(), out)
+    };
+
+    assert_eq!(ran(&[]).0, STAGES);
+    assert_eq!(ran(&["--check"]).0, ["check"]);
+    assert_eq!(ran(&["--build"]).0, ["check", "plugin", "control"]);
+    for (i, stage) in STAGES.into_iter().enumerate() {
+        let (only, only_out) = ran(&["--only", stage]);
+        assert_eq!(only, [stage], "--only {stage}");
+        let (from, from_out) = ran(&["--from", stage]);
+        assert_eq!(from, STAGES[i..], "--from {stage}");
+        // An install says which files it did not build itself, and when they
+        // were built; one without a restart says that it is not in use yet.
+        for (out, stages) in [(&only_out, &only), (&from_out, &from)] {
+            let installs = stages.contains(&"install");
+            for (file, by) in [(&last_so, "plugin"), (&last_cli, "control"), (&last_gui, "control")] {
+                let uses = out.lines().any(|l| l.starts_with("using ") && l.contains(", built 20") && l.ends_with(&*file.to_string_lossy()));
+                assert_eq!(uses, installs && !stages.contains(&by), "{stages:?}, {}: {out}", file.display());
+            }
+            assert_eq!(out.contains("--only restart"), installs && !stages.contains(&"restart"), "{stages:?}: {out}");
+        }
+    }
+
+    // What cargo builds later in the same place (its tests do) is not what an
+    // install takes: that is what the build stages built.
+    let texts = [&so, &cli, &gui].map(|f| std::fs::read(f).unwrap());
+    for f in [&so, &cli, &gui] {
+        std::fs::write(f, "built by cargo test\n").unwrap();
+    }
+    for options in [["--only", "install"], ["--from", "install"]] {
+        ran(&options);
+        for (f, text) in [".local/lib/ladspa/master-ambisonics.so", ".local/bin/spatial-audio", ".local/bin/spatial-audio-gui"].iter().zip(&texts) {
+            assert!(std::fs::read(home.join(f)).unwrap() == *text, "{options:?}: {f} is what the build stage built");
+        }
+    }
+    for (f, text) in [&so, &cli, &gui].iter().zip(&texts) {
+        std::fs::write(f, text).unwrap();
+    }
+
+    // --clean goes with the install stage, with or without the others.
+    for options in [&["--clean", "--only", "install"][..], &["--from", "install", "--clean"]] {
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "[global]\n").unwrap();
+        ran(&["--from", "install"]);
+        assert!(settings.exists(), "the configuration kept without --clean");
+        ran(options);
+        assert!(!settings.parent().unwrap().exists(), "{options:?}");
+    }
+
+    // Refused before anything is done: options that do not go together, a
+    // stage it does not know, a built file that is not there.
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "[global]\n").unwrap();
+    std::fs::write(&installed_so, "the one before\n").unwrap();
+    let refused = |options: &[&str], why: &str| {
+        let _ = std::fs::remove_file(&positions);
+        let o = s.generate(INSTALL, &so, options);
+        let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(!o.status.success() && err.contains(why), "{options:?}: {err}");
+        assert!(!err.contains("Traceback"), "{options:?}: {err}");
+        assert!(out.is_empty() && !positions.exists(), "{options:?}: {out}");
+        assert_eq!(std::fs::read_to_string(&installed_so).unwrap(), "the one before\n", "{options:?}");
+        assert!(settings.exists(), "{options:?}");
+        assert_eq!(s.systemctl_calls(), "", "{options:?}");
+    };
+    refused(&["--from"], "--from");
+    refused(&["--only", "instal"], "instal");
+    refused(&["--from", "install", "--only", "install"], "--only");
+    for one in ["--from", "--only"] {
+        refused(&[one, "install", "--check"], "--check");
+        refused(&[one, "install", "--build"], "--build");
+        refused(&[one, "control", "--intrinsics"], "--intrinsics needs the plugin stage");
+        refused(&[one, "restart", "--clean"], "--clean needs the install stage");
+    }
+    refused(&["--only", "plugin", "--clean"], "--clean needs the install stage");
+    refused(&["--check", "--clean"], "--clean needs the install stage");
+    refused(&["--check", "--intrinsics"], "--intrinsics needs the plugin stage");
+    // Built from other positions than the configuration about to be written:
+    // PipeWire would find ports the plugin does not have, and no Master.
+    for (file, stage) in [(&last_gui, "control"), (&last_so, "plugin")] {
+        let table = file.with_file_name("positions.rs");
+        let text = std::fs::read_to_string(&table).expect("the positions a build was made from");
+        std::fs::write(&table, text.replace("\"BLC\"", "\"XXX\"")).unwrap();
+        refused(&["--only", "install", "--clean"], &format!("--only {stage}"));
+        refused(&["--from", "install"], &format!("--only {stage}"));
+        std::fs::write(&table, text).unwrap();
+    }
+    for (file, stage) in [(&last_gui, "control"), (&last_so, "plugin")] {
+        std::fs::remove_file(file).unwrap();
+        refused(&["--only", "install", "--clean"], &format!("--only {stage}"));
+        refused(&["--from", "install"], &format!("--only {stage}"));
+    }
+    // The plugin is what is missing: not after building the rest.
+    refused(&["--from", "control"], "--only plugin");
+}
+
 #[test]
 fn the_script_and_generated_config_in_a_private_session() {
     let Some(plugin) = std::env::var_os("SPATIAL_AUDIO_TEST_PLUGIN") else {
@@ -583,18 +961,11 @@ fn the_script_and_generated_config_in_a_private_session() {
         std::fs::write(&p, "v1\n").unwrap();
     }
     let (cli, gui, positions) = (dir.join("built/spatial-audio"), dir.join("built/spatial-audio-gui"), dir.join("built/positions.rs"));
-    std::fs::write(&cli, "#!/bin/sh\necho the command's stand-in\n").unwrap();
-    std::fs::write(&gui, "#!/bin/sh\necho the GUI's stand-in\n").unwrap();
     let project_positions = project.join("core/src/positions.rs");
     let positions_mtime = std::fs::metadata(&project_positions).unwrap().modified().unwrap();
-    let o = s
-        .cmd("python3")
-        // Bytecode only in the session's dir: none read from or left in the project.
-        .args(["-I", "-X", &format!("pycache_prefix={}", dir.join("pycache").display()), "-c", INSTALL])
-        .args([&project, &plugin, &cli, &gui, &positions])
-        .output()
-        .expect("python3 runs");
+    let o = s.generate(INSTALL, &plugin, &[]);
     assert!(o.status.success(), "generate.py's main(): {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(s.systemctl_calls(), RESTART, "the services restarted after the install");
     let same = |a: &Path, b: &Path| matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y);
     let installed_so = home.join(".local/lib/ladspa/master-ambisonics.so");
     assert!(same(&installed_so, &plugin), "the plugin installed");
@@ -624,15 +995,11 @@ fn the_script_and_generated_config_in_a_private_session() {
     // here the PipeWire config's write stops half-way.
     let conf = home.join(".config/pipewire/pipewire.conf.d/60-spatial-audio.conf");
     let before = std::fs::read(&conf).unwrap();
-    let o = s
-        .cmd("python3")
-        .args(["-I", "-X", &format!("pycache_prefix={}", dir.join("pycache").display()), "-c", INTERRUPTED_INSTALL])
-        .args([&project, &plugin, &cli, &gui, &positions])
-        .output()
-        .expect("python3 runs");
+    let o = s.generate(INTERRUPTED_INSTALL, &plugin, &[]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success() && err.contains("Interrupted: half of"), "the run is interrupted in a config write: {err}");
     assert!(std::fs::read(&conf).unwrap() == before, "the PipeWire config is whole after an interrupted run");
+    assert_eq!(s.systemctl_calls(), "", "an interrupted run restarts nothing");
 
     // A private PipeWire with what generate.py wrote, and WirePlumber with the
     // script it installed (no hardware monitors, no session bus).
